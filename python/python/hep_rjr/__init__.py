@@ -55,6 +55,7 @@ __all__ = [
     "override_jets_leps_isr",
     "to_awkward",
     "to_arrow",
+    "diagnostics",
 ]
 
 
@@ -961,3 +962,13 @@ def solve_jets_leps_isr(
         cartesian=cartesian,
         jet_is_btag=jet_is_btag,
     )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "diagnostics":
+        import importlib
+
+        mod = importlib.import_module(f"{__name__}.diagnostics")
+        globals()["diagnostics"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

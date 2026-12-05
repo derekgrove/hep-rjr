@@ -99,8 +99,8 @@ jobs:
       - run: pip install --no-index --no-deps --find-links dist hep-rjr && pip install numpy
       - run: python -m unittest discover -v tests
         working-directory: python
-      # Then install optional ecosystem packages and run the full parity suite.
-      - run: pip install awkward pyarrow
+      # Then install optional ecosystem packages and run the full parity + diagnostics suite.
+      - run: pip install awkward pyarrow "hep-fig>=1.0"
       - run: python -m unittest discover -v tests
         working-directory: python
 

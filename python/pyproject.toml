@@ -35,7 +35,8 @@ Documentation = "https://github.com/derekgrove/hep-rjr/blob/main/python/README.m
 Issues = "https://github.com/derekgrove/hep-rjr/issues"
 
 [project.optional-dependencies]
-all = ["awkward", "pyarrow"]
+plots = ["hep-fig>=1.0"]
+all = ["awkward", "pyarrow", "hep-fig>=1.0"]
 
 [tool.maturin]
 python-source = "python"

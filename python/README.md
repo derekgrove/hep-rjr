@@ -32,8 +32,9 @@ Array**, and **PyArrow**.
 ## Installation
 
 ```bash
-pip install hep-rjr           # NumPy only (zero awkward/pyarrow requirement)
-pip install "hep-rjr[all]"    # With Awkward Array and PyArrow
+pip install hep-rjr           # NumPy only (zero awkward/pyarrow/hep-fig requirement)
+pip install "hep-rjr[plots]"  # With publication-grade diagnostic plots via hep-fig>=1.0
+pip install "hep-rjr[all]"    # With Awkward Array, PyArrow, and hep-fig
 ```
 
 Requires Python 3.11 or later.
@@ -159,4 +160,42 @@ solved, trace = tree.analyze_traced(
 )
 print(solved.mass("Xa"), solved.mass("Xb"), solved.edge_boost("Xa"))
 print(solved.cos_decay_angle("X"), solved.four_vector_in("Va", "Xa"))
+```
+
+### Diagnostic Plots (`hep-fig`)
+
+Install the optional plotting extra (`pip install "hep-rjr[plots]"`) to generate publication-grade
+RJR diagnostic figures powered by `hep-fig` (`>=1.0`). All builders accept NumPy, Awkward Array,
+or PyArrow outputs from `hep_rjr`, return live customizable `hep_fig.Figure` objects (with
+`experiment="none"` by default, or pass `experiment="cms"`, `status=...`, `lumi=...`), and save
+directly to `.png`, `.pdf`, or `.svg` when `out=...` is supplied:
+
+```python
+import hep_rjr
+from hep_rjr import diagnostics
+
+res = hep_rjr.jets_leps_isr(jets, leptons, met)
+traces = [hep_rjr.trace_jets_leps_isr(jets[i], leptons[i], met[i]) for i in range(len(met))]
+
+# 1. R_ISR recoil plateau with IQR band, bin-median profile, and optional mass-ratio line
+diagnostics.isr_plateau(res, reference_ratio=0.80, reference_label="m_{X1}/m_{X2} = 0.80", out="plateau.png")
+
+# 2. Combinatoric decision margin stratified by jet multiplicity
+diagnostics.combinatoric_margin(traces, ambiguous_threshold=0.03, out="margin.png")
+
+# 3. Jigsaw rule comparison with optional lower Rule / Baseline ratio pad
+diagnostics.jigsaw_comparison({"ContraBoost": m_cb, "MinMassesSq": m_mm}, out="jigsaws.png")
+
+# 4. Pearson / Spearman observable correlation matrix with block dividers
+diagnostics.correlation_matrix(res, traces=traces, method="pearson", out="corr.png")
+
+# 5. Per-edge Lorentz boost ladder (EventTrace or SolvedTree)
+diagnostics.boost_ladder(traces, quantity="gamma", warn_gamma=20.0, out="boosts.png")
+
+# 6. Runner-up candidate sensitivity (Delta R_ISR and relative Delta M_perp)
+diagnostics.candidate_sensitivity(traces, rank=1, out="sensitivity.png")
+
+# 7. One-line 2x2 diagnostic overview dashboard (works with or without traces)
+fig = diagnostics.overview(res, traces=traces, reference_ratio=0.80)
+fig.save("overview.pdf")
 ```

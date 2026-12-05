@@ -186,12 +186,14 @@ The standalone PyO3/maturin package under [`python/`](python/) exposes GIL-free 
 
 ```bash
 pip install hep-rjr           # NumPy only
-pip install "hep-rjr[all]"    # With Awkward Array and PyArrow
+pip install "hep-rjr[plots]"  # With hep-fig >= 1.0 diagnostic plots
+pip install "hep-rjr[all]"    # With Awkward Array, PyArrow, and hep-fig
 ```
 
 ```python
 import awkward as ak
 import hep_rjr
+from hep_rjr import diagnostics as diag
 
 # Columnar batch — pass Awkward record arrays (e.g. from CMS NanoAOD), PyArrow, or NumPy tuples
 res = hep_rjr.jets_leps_isr(events.Jet, events.Lepton, events.PuppiMET, parallel=True)
@@ -207,6 +209,10 @@ payload = trace.to_json(pretty=True)
 # Interactive "what-if" flip to the runner-up combinatoric partition in one call
 alt = trace.select_candidate(1)
 print(alt.observables().pt_isr, alt.observables().m_perp)
+
+# Customizable hep-fig v1.0 diagnostic plots (returns live hep_fig.Figure builders)
+fig = diag.isr_plateau(res, reference_ratio=0.90)
+fig.save("isr_plateau.pdf")             # or .png / .svg, or display inline in Jupyter
 
 # General composable tree
 tree = hep_rjr.LabTree.jets_leps_isr()

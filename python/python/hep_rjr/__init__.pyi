@@ -6,6 +6,8 @@ from typing import Any, Literal, NamedTuple, TypeAlias
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from . import diagnostics as diagnostics
+
 __version__: str
 
 FrameRef: TypeAlias = int | str
