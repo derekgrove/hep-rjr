@@ -1,6 +1,6 @@
 [package]
 name = "hep-rjr"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) in pure Rust, numerically matching RestFrames without ROOT"
 keywords = ["hep", "physics", "rjr", "restframes", "kinematics"]
 categories = ["science", "mathematics"]

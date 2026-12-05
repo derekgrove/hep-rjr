@@ -104,7 +104,7 @@ checksum = "7477b267bb19d2e0c7ac53d7b0d32b9bd1ea0ef2e364ceecbb49ce9f0c013d44"
 
 [[package]]
 name = "hep-rjr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hep-columns",
  "hep-root",

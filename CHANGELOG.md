@@ -2,6 +2,12 @@
 
 All notable changes to `hep-rjr` (both the Rust crate and the Python package) are documented in this file.
 
+## [0.1.1] - 2026-12-05
+
+### Changed
+- Added an unofficial `RestFrames` reimplementation disclaimer at the top of `README.md`, `python/README.md`, and crate-level rustdoc (`src/lib.rs`).
+- Clarified ISR-recoil physics terminology across documentation and docstrings (replacing `"compressed-ISR"` and internal tree-index labels with explicit `JetsLeps_ISR` / `Leps_ISR` ISR-recoil descriptions).
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
