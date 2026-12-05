@@ -10,7 +10,7 @@ Minimum Rust version: `1.88` (edition `2021`). MIT licensed.
 
 ## Two-Layer Architecture
 
-`hep-rjr` separates general decay-tree reconstruction from specialized high-throughput compressed-ISR kernels while enforcing bit-for-bit equivalence between the two layers:
+`hep-rjr` separates general decay-tree reconstruction from specialized high-throughput solvers for Initial-State Radiation (ISR) recoil topologies while enforcing bit-for-bit equivalence between the two layers:
 
 1. **Layer 1 — General Composable Engine (`hep_rjr::engine`)**
    A full pure-Rust implementation of the `RestFrames` graph model supporting arbitrary user-defined decay topologies:
@@ -20,11 +20,11 @@ Minimum Rust version: `1.88` (edition `2021`). MIT licensed.
    - **Scheduling & Frame Transport**: Automatic dependency analysis and cycle-breaking nested jigsaw execution, exact `State::SetFourVector` mass clamping, step-by-step lowest-common-ancestor (LCA) boost chains (`four_vector_in`), per-edge $(\vec{\beta}, \gamma)$ boost vectors, Wigner-free `transverse_four_vector`, decay angles, full tracing (`analyze_traced`), and interactive overrides (`analyze_with_override`).
    - **Prebuilt Factories**: `LabTree::jets_leps_isr()` and `LabTree::leps_isr()`.
 
-2. **Layer 2 — Fast Compressed-ISR Solvers & Five-Phase Introspection (`hep_rjr::isr`)**
-   Zero-allocation hot-path solvers for the compressed-spectrum Initial-State Radiation (ISR) RJR topologies:
-   - `jets_leps_isr`: combined jet + lepton + MET ISR topology computing `PTISR`, `RISR`, `Mperp`, `gammaT`, `PTCM`, `PzCM`, `dphiCMI`, `dphiMET_V`, `lephad_e_ratio`, `MS`, `MX2a/b`, `MVa/b`, `MJa/b`, `MLa/b`, decay angles, hemisphere object indices, and b-tag multiplicities.
-   - `leps_isr`: leptonic ISR topology (hadronic recoil fixed to the ISR frame, leptons partitioned between hemispheres $a$ and $b$).
-   - `trace`: captures the entire reconstruction in a five-phase, serde-serializable `EventTrace` (`schema: "hep-rjr.trace.v1"`) with `CandidateOverride` re-evaluation.
+2. **Layer 2 — Fast ISR-Recoil Solvers & Five-Phase Introspection (`hep_rjr::isr`)**
+   Zero-allocation hot-path solvers for the ISR-recoil decay topologies (`CM -> ISR + S`, commonly used for compressed mass spectra; [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)):
+   - `jets_leps_isr`: jet + lepton + MET ISR-recoil topology computing `PTISR`, `RISR`, `Mperp`, `gammaT`, `PTCM`, `PzCM`, `dphiCMI`, `dphiMET_V`, `lephad_e_ratio`, `MS`, `MX2a/b`, `MVa/b`, `MJa/b`, `MLa/b`, decay angles, hemisphere object indices, and b-tag multiplicities.
+   - `leps_isr`: leptonic ISR-recoil topology (all jets assigned to the `ISR` recoil frame; leptons partitioned between hemispheres $a$ and $b$ of `S`).
+   - `trace`: captures the entire `JetsLeps_ISR` reconstruction in a five-phase, serde-serializable `EventTrace` (`schema: "hep-rjr.trace.v1"`) with `CandidateOverride` re-evaluation.
 
 ## Inside the Box: Five-Phase Introspection & 3D Visualization
 
@@ -217,7 +217,7 @@ See [`python/README.md`](python/README.md) for the full Python API reference.
 ## Verification & Testing
 
 - **Bit-exact `RestFrames` parity**: Cross-checked offline against a curated 31-event reference fixture (`tests/fixtures/golden_events.json`) spanning 1–10 jets, 2–5 leptons, exact equal-mass ties, sub-$10^{-13}$ GeV near-tie hemisphere relabelings, and `SelfAssembling` subtrees, achieving `0 ULP` agreement on algebraic observables and `<= 4.4e-16` rad on angles.
-- **Cross-layer equivalence**: `tests/engine_vs_isr.rs` verifies bitwise (`0 ULP`) agreement between the general composable `engine::LabTree` and the fast-path `isr` solvers across all golden events, synthetic stress cases, and non-winning candidate overrides.
+- **Cross-layer equivalence**: `tests/engine_vs_isr.rs` verifies bitwise (`0 ULP`) agreement between the general composable `engine::LabTree` and the specialized `hep_rjr::isr` fast-path solvers (`JetsLeps_ISR`, `Leps_ISR`) across all golden events, synthetic stress cases, and non-winning candidate overrides.
 
 ```bash
 # Offline unit, integration, and doc tests

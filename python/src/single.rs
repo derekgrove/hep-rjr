@@ -14,7 +14,7 @@ use crate::convert::{
     PyFourVector, PyVec3,
 };
 
-/// Single-event output of the compressed-ISR `JetsLeps_ISR` (`t = 0`) RJR solver.
+/// Single-event output of the `JetsLeps_ISR` ISR-recoil RJR solver.
 #[pyclass(module = "hep_rjr._hep_rjr", name = "JetsLepsIsrEvent", frozen)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PyJetsLepsIsrEvent {
@@ -383,7 +383,7 @@ impl PyJetsLepsIsrEvent {
     }
 }
 
-/// Single-event output of the compressed-ISR `Leps_ISR` (`t = 1` / `*_LEP`) RJR solver.
+/// Single-event output of the leptonic `Leps_ISR` ISR-recoil RJR solver.
 #[pyclass(module = "hep_rjr._hep_rjr", name = "LepsIsrEvent", frozen)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PyLepsIsrEvent {
@@ -532,7 +532,7 @@ impl PyLepsIsrEvent {
     }
 }
 
-/// Five-phase "inside-the-box" introspection trace for `JetsLeps_ISR` (`t = 0`),
+/// Five-phase "inside-the-box" introspection trace for `JetsLeps_ISR`,
 /// schema `"hep-rjr.trace.v1"`.
 #[pyclass(module = "hep_rjr._hep_rjr", name = "EventTrace", frozen)]
 #[derive(Debug, Clone)]

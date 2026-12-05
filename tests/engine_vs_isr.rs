@@ -37,7 +37,7 @@ fn remove_parallel_boost(v: FourVector, b: Vec3) -> FourVector {
     }
 }
 
-/// Evaluates all compressed-ISR `t = 0` observables directly from a Layer 1 `SolvedTree`.
+/// Evaluates all `JetsLeps_ISR` observables directly from a Layer 1 `SolvedTree`.
 struct EngineT0Observables {
     b_side_is_a: bool,
     index_jet_isr: Vec<usize>,

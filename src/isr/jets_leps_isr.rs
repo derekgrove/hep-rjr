@@ -1,12 +1,12 @@
-//! Fast, zero-allocation bit-exact solver for the compressed-ISR inclusive
-//! `JetsLeps_ISR` (`t = 0`) Recursive Jigsaw Reconstruction tree.
+//! Fast, zero-allocation bit-exact solver for the `JetsLeps_ISR` Initial-State
+//! Radiation (ISR) recoil Recursive Jigsaw Reconstruction tree (`CM -> ISR + S`).
 //!
 //! This module implements the exact frame topology, combinatoric/invisible jigsaw
 //! rules, state-boundary normalizations, self-assembling subtrees, and observable
-//! definitions of the compressed-ISR RJR tree (arXiv:1607.08307, arXiv:1705.10733)
-//! paired with Chris Rogan's `RestFrames` C++ library.
+//! definitions of the `JetsLeps_ISR` recoil tree (C. Rogan, arXiv:1607.08307,
+//! arXiv:1705.10733), numerically matching `RestFrames`.
 //!
-//! # Tree Topology (`t = 0`: `JetsLeps_ISR`)
+//! # Tree Topology (`JetsLeps_ISR`)
 //!
 //! ```text
 //! LAB
@@ -145,7 +145,7 @@ pub enum ObjectSide {
     SideB,
 }
 
-/// Owned event inputs for the compressed-ISR RJR solvers.
+/// Owned event inputs for the ISR-recoil RJR solvers (`JetsLeps_ISR`, `Leps_ISR`).
 ///
 /// Objects should be sorted in descending $p_T$ order so insertion order
 /// matches standard collider object ordering (insertion order controls tie-breaking
@@ -323,11 +323,11 @@ impl<'a> EventInputRef<'a> {
 }
 
 /// Complete `t = 0` (`JetsLeps_ISR`) output covering primary and extended
-/// compressed-ISR kinematic observables.
+/// RJR kinematic observables of the `JetsLeps_ISR` decay tree.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct JetsLepsIsrOutput {
-    // ---- Primary compressed-ISR kinematics ----
+    // ---- Primary RJR kinematics ----
     /// Transverse momentum of `S` in `CM` via `S->GetTransverseFourVector(*CM).Vect().Mag()` (`PTISR`).
     pub pt_isr: f64,
     /// Projection of `(X1a + X1b)` onto `S` in `CM` divided by `|p_S(CM)|` (`RISR`).
@@ -518,7 +518,7 @@ impl JetsLepsIsrWorkspace {
     }
 }
 
-/// Fast, reusable solver for the compressed-ISR `JetsLeps_ISR` (`t = 0`) RJR tree.
+/// Fast, reusable solver for the `JetsLeps_ISR` ISR-recoil RJR tree.
 #[derive(Debug, Default, Clone)]
 pub struct JetsLepsIsrSolver {
     workspace: JetsLepsIsrWorkspace,

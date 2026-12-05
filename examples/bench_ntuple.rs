@@ -1,4 +1,4 @@
-//! Pure-Rust CLI benchmark and reference checker for ISR RJR ROOT ntuple files
+//! Pure-Rust CLI benchmark and reference checker for ROOT kinematic ntuples
 //! and CMS NanoAOD files using `hep-rjr`'s optional `root` and `rayon` features.
 //!
 //! Usage:

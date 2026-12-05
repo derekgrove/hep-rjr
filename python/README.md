@@ -13,9 +13,10 @@ Array**, and **PyArrow**.
 
 - **One-liner columnar batches:** Pass Awkward record arrays (`jets`, `leptons`, `met`), PyArrow
   `ListArray`/`LargeListArray`, or raw NumPy `(offsets, pt, eta, phi, m)` tuples directly to
-  `jets_leps_isr(...)` (`t = 0`) and `leps_isr(...)` (`t = 1` / `*_LEP`). Kernels release the Python
-  GIL (`py.detach`), widen contiguous `float32` NanoAOD buffers to `float64` in registers without
-  copying, and scale across CPU cores with Rayon (`parallel=True`).
+  `jets_leps_isr(...)` and `leps_isr(...)` (the `CM -> ISR + S` recoil topologies for compressed
+  mass spectra). Kernels release the Python GIL (`py.detach`), widen contiguous `float32` NanoAOD
+  buffers to `float64` in registers without copying, and scale across CPU cores with Rayon
+  (`parallel=True`).
 - **Effortless single-event introspection:** Pass single-event Awkward slices (`ev.Jet`,
   `ev.Lepton`, `ev.PuppiMET`), attribute objects (`vector` / dataclasses / `SimpleNamespace`),
   dicts, `(N, 4)` NumPy arrays, or 4-tuples straight into `trace_jets_leps_isr(...)`. Inspect

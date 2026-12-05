@@ -1,5 +1,5 @@
 //! Optional `hep-columns` integration: lossless vector conversions and columnar
-//! batch runners for compressed-ISR RJR topologies.
+//! batch runners for ISR-recoil RJR topologies (`JetsLeps_ISR`, `Leps_ISR`).
 //!
 //! All batch entry points accept zero-copy [`hep_columns::vectors::Particles`]
 //! views generic over [`hep_columns::Float`] (handling both `f32` NanoAOD and
@@ -76,7 +76,7 @@ impl From<Vec3> for Transverse {
 // Columnar output containers
 // ---------------------------------------------------------------------------
 
-/// Columnar output table for a batch of `t = 0` (`JetsLeps_ISR`) events.
+/// Columnar output table for a batch of `JetsLeps_ISR` events.
 ///
 /// Every flat vector has length `self.len()`, and every [`Jagged<i32>`] index
 /// column has `self.len()` events (`offsets.len() == self.len() + 1`).
@@ -396,7 +396,7 @@ impl JetsLepsIsrColumns {
     }
 }
 
-/// Columnar output table for a batch of `t = 1` (`Leps_ISR` / `*_LEP`) events.
+/// Columnar output table for a batch of `Leps_ISR` events.
 ///
 /// Rows with `valid[i] == false` (for example `Nlep < 2` events or masked-out
 /// events) carry `f64::NAN` in float columns, `false` in `b_side_is_a`, `0` in
@@ -866,7 +866,7 @@ fn run_t1_par<F: Float>(
 // Public columnar batch runners
 // ---------------------------------------------------------------------------
 
-/// Solves a columnar batch of `t = 0` (`JetsLeps_ISR`) events sequentially.
+/// Solves a columnar batch of `JetsLeps_ISR` events sequentially.
 ///
 /// Events with zero jets (`Njet == 0`) are marked `valid[i] = false` with
 /// `NaN` floats, `false` flags, `0` counts, and empty index lists.
@@ -894,7 +894,7 @@ pub fn solve_jets_leps_isr_columns<F: Float>(
     )
 }
 
-/// Solves a columnar batch of `t = 0` (`JetsLeps_ISR`) events sequentially,
+/// Solves a columnar batch of `JetsLeps_ISR` events sequentially,
 /// skipping any row where `mask[i] == false` (in addition to `Njet == 0`).
 ///
 /// # Errors
@@ -920,7 +920,7 @@ pub fn solve_jets_leps_isr_columns_masked<F: Float>(
     )
 }
 
-/// Solves a columnar batch of `t = 0` (`JetsLeps_ISR`) events sequentially
+/// Solves a columnar batch of `JetsLeps_ISR` events sequentially
 /// using Cartesian [`Transverse`] MET vectors (`px`, `py`).
 ///
 /// # Errors
@@ -935,7 +935,7 @@ pub fn solve_jets_leps_isr_columns_transverse<F: Float>(
     run_t0_seq(jets, jet_is_btag, leptons, MetColumn::Transverse(met), None)
 }
 
-/// Solves a columnar batch of `t = 0` (`JetsLeps_ISR`) events in parallel
+/// Solves a columnar batch of `JetsLeps_ISR` events in parallel
 /// using Rayon.
 ///
 /// Results are deterministic and identical to [`solve_jets_leps_isr_columns`].
@@ -963,7 +963,7 @@ pub fn solve_jets_leps_isr_columns_par<F: Float>(
     )
 }
 
-/// Solves a masked columnar batch of `t = 0` (`JetsLeps_ISR`) events in
+/// Solves a masked columnar batch of `JetsLeps_ISR` events in
 /// parallel using Rayon.
 ///
 /// # Errors
@@ -990,7 +990,7 @@ pub fn solve_jets_leps_isr_columns_masked_par<F: Float>(
     )
 }
 
-/// Solves a columnar batch of `t = 0` (`JetsLeps_ISR`) events in parallel
+/// Solves a columnar batch of `JetsLeps_ISR` events in parallel
 /// using Cartesian [`Transverse`] MET vectors.
 ///
 /// # Errors
@@ -1006,8 +1006,7 @@ pub fn solve_jets_leps_isr_columns_transverse_par<F: Float>(
     run_t0_par(jets, jet_is_btag, leptons, MetColumn::Transverse(met), None)
 }
 
-/// Solves a columnar batch of `t = 1` (`Leps_ISR` / `*_LEP`) events
-/// sequentially.
+/// Solves a columnar batch of leptonic `Leps_ISR` events sequentially.
 ///
 /// Events with fewer than two leptons (`Nlep < 2`) are marked
 /// `valid[i] = false` with `NaN` floats, `false` flags, `0` counts, and empty
@@ -1034,7 +1033,7 @@ pub fn solve_leps_isr_columns<F: Float>(
     )
 }
 
-/// Solves a masked columnar batch of `t = 1` (`Leps_ISR` / `*_LEP`) events
+/// Solves a masked columnar batch of leptonic `Leps_ISR` events
 /// sequentially, skipping rows where `mask[i] == false` or `Nlep < 2`.
 ///
 /// # Errors
@@ -1058,7 +1057,7 @@ pub fn solve_leps_isr_columns_masked<F: Float>(
     )
 }
 
-/// Solves a columnar batch of `t = 1` (`Leps_ISR` / `*_LEP`) events
+/// Solves a columnar batch of leptonic `Leps_ISR` events
 /// sequentially using Cartesian [`Transverse`] MET vectors.
 ///
 /// # Errors
@@ -1072,7 +1071,7 @@ pub fn solve_leps_isr_columns_transverse<F: Float>(
     run_t1_seq(jets, leptons, MetColumn::Transverse(met), None)
 }
 
-/// Solves a columnar batch of `t = 1` (`Leps_ISR` / `*_LEP`) events in
+/// Solves a columnar batch of leptonic `Leps_ISR` events in
 /// parallel using Rayon.
 ///
 /// Results are deterministic and identical to [`solve_leps_isr_columns`].
@@ -1098,7 +1097,7 @@ pub fn solve_leps_isr_columns_par<F: Float>(
     )
 }
 
-/// Solves a masked columnar batch of `t = 1` (`Leps_ISR` / `*_LEP`) events in
+/// Solves a masked columnar batch of leptonic `Leps_ISR` events in
 /// parallel using Rayon.
 ///
 /// # Errors
@@ -1123,7 +1122,7 @@ pub fn solve_leps_isr_columns_masked_par<F: Float>(
     )
 }
 
-/// Solves a columnar batch of `t = 1` (`Leps_ISR` / `*_LEP`) events in
+/// Solves a columnar batch of leptonic `Leps_ISR` events in
 /// parallel using Cartesian [`Transverse`] MET vectors.
 ///
 /// # Errors

@@ -1,5 +1,5 @@
 //! Five-phase "inside-the-box" introspection and candidate-override API for the
-//! compressed-ISR `JetsLeps_ISR` (`t = 0`) RJR solver.
+//! `JetsLeps_ISR` ISR-recoil RJR solver.
 //!
 //! Every intermediate state from raw lab four-vectors through the full combinatoric
 //! search landscape, invisible mass/rapidity/split jigsaw evaluation, hierarchical

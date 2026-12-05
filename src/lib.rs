@@ -18,8 +18,9 @@
 //!    `MinMassesSqCombJigsaw`, `MinMassesCombJigsaw`), arbitrary-frame LCA boost queries,
 //!    per-edge boost vectors, and phase-by-phase tracing + candidate overrides.
 //! 2. **[`isr`]**: Zero-allocation fast-path solvers and a rich 5-phase "inside-the-box"
-//!    introspection API for compressed-spectrum Initial-State Radiation (ISR) RJR topologies
-//!    (`JetsLeps_ISR` and `Leps_ISR`), verified bit-for-bit against `RestFrames`.
+//!    introspection API for Initial-State Radiation (ISR) recoil topologies (`CM -> ISR + S`,
+//!    used in compressed-mass-spectrum searches: `JetsLeps_ISR` and `Leps_ISR`), verified
+//!    bit-for-bit against `RestFrames`.
 //!
 //! Optional Cargo features integrate cleanly with the rest of the `hep-*` ecosystem:
 //! - `columns`: lossless conversions and columnar batch runners for `hep-columns`.

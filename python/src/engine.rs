@@ -1147,14 +1147,14 @@ impl PyLabTree {
 
 #[pymethods]
 impl PyLabTree {
-    /// Constructs the prebuilt compressed-ISR `JetsLeps_ISR` (`t = 0`) decay tree.
+    /// Constructs the prebuilt `JetsLeps_ISR` ISR-recoil decay tree (`CM -> ISR + S`).
     #[staticmethod]
     fn jets_leps_isr() -> Self {
         let (tree, _handles) = LabTree::jets_leps_isr();
         Self { inner: tree }
     }
 
-    /// Constructs the prebuilt compressed-ISR `Leps_ISR` (`t = 1`) decay tree.
+    /// Constructs the prebuilt leptonic `Leps_ISR` ISR-recoil decay tree (`CM -> ISR + S`).
     #[staticmethod]
     fn leps_isr() -> Self {
         let (tree, _handles) = LabTree::leps_isr();

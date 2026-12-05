@@ -1,5 +1,5 @@
 //! Event inputs, solved tree queries, phase-by-phase engine tracing,
-//! combinatoric candidate overrides, and prebuilt compressed-ISR
+//! combinatoric candidate overrides, and prebuilt ISR-recoil
 //! (`JetsLeps_ISR` and `Leps_ISR`) factory builders.
 
 #[cfg(feature = "serde")]
@@ -782,7 +782,7 @@ impl LabTree {
         Ok((solved, engine_trace))
     }
 
-    /// Constructs the compressed-ISR `JetsLeps_ISR` (jets + leptons + ISR) RJR
+    /// Constructs the `JetsLeps_ISR` ISR-recoil (jets + leptons + MET) RJR
     /// decay tree directly via [`TreeBuilder`].
     pub fn jets_leps_isr() -> (Self, JetsLepsIsrHandles) {
         let mut b = TreeBuilder::new("LAB");
@@ -915,7 +915,7 @@ impl LabTree {
         (tree, handles)
     }
 
-    /// Constructs the compressed-ISR `Leps_ISR` (leptons + ungrouped ISR recoil)
+    /// Constructs the leptonic `Leps_ISR` ISR-recoil (leptons + ungrouped ISR jet recoil)
     /// RJR decay tree directly via [`TreeBuilder`].
     pub fn leps_isr() -> (Self, LepsIsrHandles) {
         let mut b = TreeBuilder::new("LAB");

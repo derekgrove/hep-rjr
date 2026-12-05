@@ -229,7 +229,7 @@ impl NtupleEventBatch {
         self.runnum.is_empty()
     }
 
-    /// Runs the `t = 0` (`JetsLeps_ISR`) columnar solver over this batch.
+    /// Runs the `JetsLeps_ISR` columnar solver over this batch.
     ///
     /// # Errors
     /// Returns [`RjrError`] if any event fails validation.
@@ -243,7 +243,7 @@ impl NtupleEventBatch {
         )
     }
 
-    /// Runs the `t = 0` (`JetsLeps_ISR`) columnar solver in parallel using Rayon.
+    /// Runs the `JetsLeps_ISR` columnar solver in parallel using Rayon.
     ///
     /// # Errors
     /// Returns [`RjrError`] if any event fails validation.
@@ -258,7 +258,7 @@ impl NtupleEventBatch {
         )
     }
 
-    /// Runs the `t = 1` (`Leps_ISR` / `*_LEP`) columnar solver over this batch.
+    /// Runs the leptonic `Leps_ISR` columnar solver over this batch.
     ///
     /// # Errors
     /// Returns [`RjrError`] if any event fails validation.
@@ -271,7 +271,7 @@ impl NtupleEventBatch {
         )
     }
 
-    /// Runs the `t = 1` (`Leps_ISR` / `*_LEP`) columnar solver in parallel using Rayon.
+    /// Runs the leptonic `Leps_ISR` columnar solver in parallel using Rayon.
     ///
     /// # Errors
     /// Returns [`RjrError`] if any event fails validation.

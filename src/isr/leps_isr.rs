@@ -1,11 +1,11 @@
-//! Fast, bit-exact solver for the compressed-ISR leptonic `Leps_ISR` (`t = 1`,
-//! `*_LEP` observables) Recursive Jigsaw Reconstruction tree.
+//! Fast, bit-exact solver for the leptonic `Leps_ISR` Initial-State Radiation (ISR)
+//! recoil Recursive Jigsaw Reconstruction tree (`CM -> ISR + S`).
 //!
-//! Reproduces the `RestFrames` leptonic-ISR decay tree where all reconstructed jets
+//! Reproduces the `RestFrames` leptonic ISR-recoil decay tree where all reconstructed jets
 //! recoil as a single ungrouped `ISR` visible frame and leptons are partitioned across
 //! two hemispheres via `MinMassesSqCombJigsaw`.
 //!
-//! # Tree Topology (`t = 1`: `Leps_ISR`)
+//! # Tree Topology (`Leps_ISR`)
 //!
 //! ```text
 //! LAB
@@ -137,7 +137,7 @@ impl LepsIsrWorkspace {
     }
 }
 
-/// Fast, reusable solver for the compressed-ISR `Leps_ISR` (`t = 1`) RJR tree.
+/// Fast, reusable solver for the leptonic `Leps_ISR` ISR-recoil RJR tree.
 #[derive(Debug, Default, Clone)]
 pub struct LepsIsrSolver {
     workspace: LepsIsrWorkspace,

@@ -1,9 +1,11 @@
-//! Layer 2: Fast, bit-exact compressed-ISR Recursive Jigsaw Reconstruction solvers
-//! and full five-phase introspection / candidate-override API.
+//! Layer 2: Fast, bit-exact solvers and five-phase introspection for Initial-State
+//! Radiation (ISR) recoil RJR topologies (`CM -> ISR + S`, [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)).
 //!
-//! - [`jets_leps_isr`]: Inclusive `t = 0` (`JetsLeps_ISR`) tree providing both primary
-//!   and extended compressed-ISR kinematic observables (arXiv:1607.08307, arXiv:1705.10733).
-//! - [`leps_isr`]: Leptonic `t = 1` (`Leps_ISR` / `*_LEP`) tree with all jets grouped into `ISR`.
+//! - [`jets_leps_isr`]: Inclusive `JetsLeps_ISR` tree (jets partitioned between `ISR` and
+//!   the decay system `S`, leptons partitioned across `S` hemispheres `a`/`b`) providing
+//!   primary and extended RJR kinematic observables.
+//! - [`leps_isr`]: Leptonic `Leps_ISR` tree (all jets grouped into the `ISR` recoil frame;
+//!   leptons partitioned across `S` hemispheres `a`/`b`).
 //! - [`trace`]: Five-phase "inside-the-box" trace (`EventTrace`, schema `"hep-rjr.trace.v1"`)
 //!   with interactive frame-to-frame LCA boost queries and [`CandidateOverride`] re-evaluation.
 

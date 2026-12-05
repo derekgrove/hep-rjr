@@ -176,7 +176,7 @@ _T1_JAGGED_FIELDS = (
 
 
 class JetsLepsIsrResult(NamedTuple):
-    """Columnar output bundle for the compressed-ISR ``JetsLeps_ISR`` (``t = 0``) tree."""
+    """Columnar output bundle for the ``JetsLeps_ISR`` ISR-recoil topology."""
 
     valid: Any
     # Primary kinematics
@@ -264,7 +264,7 @@ class JetsLepsIsrResult(NamedTuple):
 
 
 class LepsIsrResult(NamedTuple):
-    """Columnar output bundle for the compressed-ISR ``Leps_ISR`` (``t = 1`` / ``*_LEP``) tree."""
+    """Columnar output bundle for the leptonic ``Leps_ISR`` ISR-recoil topology."""
 
     valid: Any
     pt_isr: Any
@@ -777,7 +777,7 @@ def jets_leps_isr_batch(
     jet_is_btag=None,
     parallel: bool = True,
 ) -> JetsLepsIsrResult:
-    """GIL-released columnar ``JetsLeps_ISR`` (``t = 0``) batch solver on raw NumPy arrays.
+    """GIL-released columnar ``JetsLeps_ISR`` batch solver on raw NumPy arrays.
 
     Zero-copy borrows contiguous ``float32`` and ``float64`` NumPy arrays and widens ``float32``
     to ``float64`` in registers. Events with ``Njet == 0`` are handled gracefully with
@@ -817,7 +817,7 @@ def leps_isr_batch(
     met_phi,
     parallel: bool = True,
 ) -> LepsIsrResult:
-    """GIL-released columnar ``Leps_ISR`` (``t = 1`` / ``*_LEP``) batch solver on raw NumPy arrays.
+    """GIL-released columnar ``Leps_ISR`` batch solver on raw NumPy arrays.
 
     Events with ``Nlep < 2`` are handled gracefully with ``valid[i] = False``, ``NaN`` float
     observables, ``0`` counts, and empty index lists.
@@ -850,7 +850,7 @@ def jets_leps_isr(
     parallel: bool = True,
     output_format: Literal["auto", "numpy", "awkward", "arrow"] = "auto",
 ) -> JetsLepsIsrResult:
-    """High-level columnar ``JetsLeps_ISR`` (``t = 0``) solver for NumPy, Awkward Array, and PyArrow.
+    """High-level columnar ``JetsLeps_ISR`` solver for NumPy, Awkward Array, and PyArrow.
 
     ``jets`` and ``leptons`` may each be:
       - an Awkward ``Array`` with ``pt``/``eta``/``phi``/(``mass`` or ``m``) fields,
@@ -913,8 +913,7 @@ def leps_isr(
     parallel: bool = True,
     output_format: Literal["auto", "numpy", "awkward", "arrow"] = "auto",
 ) -> LepsIsrResult:
-    """High-level columnar ``Leps_ISR`` (``t = 1`` / ``*_LEP``) solver for NumPy, Awkward Array,
-    and PyArrow.
+    """High-level columnar ``Leps_ISR`` solver for NumPy, Awkward Array, and PyArrow.
 
     Accepts the same container formats as :func:`jets_leps_isr`; ``jets`` may also be ``None``
     when evaluating events without hadronic recoil.
@@ -952,7 +951,7 @@ def solve_jets_leps_isr(
     cartesian: bool = False,
     jet_is_btag=None,
 ) -> JetsLepsIsrEvent:
-    """Single-event ``JetsLeps_ISR`` (``t = 0``) convenience wrapper accepting either
+    """Single-event ``JetsLeps_ISR`` convenience wrapper accepting either
     ``(jets, leptons, met)`` or ``(jets, leptons, met_pt, met_phi)``."""
     met_arg = (met, met_phi) if met_phi is not None else met
     return jets_leps_isr_event(
