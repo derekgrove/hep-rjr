@@ -1,8 +1,15 @@
 # hep-rjr (Python)
 
+> **Disclaimer:** `hep-rjr` is an independent, unofficial reimplementation of Recursive Jigsaw
+> Reconstruction (RJR) built on a pure-Rust backend with a Python API, inspired by
+> [RestFrames](http://restframes.com/) (C. Rogan,
+> [arXiv:1607.08307](https://arxiv.org/abs/1607.08307),
+> [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)). It is not affiliated with or endorsed by
+> the official RestFrames project.
+
 Fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) in pure Rust, numerically
-matching C++ `RestFrames` (arXiv:1607.08307, arXiv:1705.10733), with zero-copy Python bindings for
-**NumPy**, **Awkward Array**, and **PyArrow**.
+matching C++ `RestFrames` without ROOT, with zero-copy Python bindings for **NumPy**, **Awkward
+Array**, and **PyArrow**.
 
 - **One-liner columnar batches:** Pass Awkward record arrays (`jets`, `leptons`, `met`), PyArrow
   `ListArray`/`LargeListArray`, or raw NumPy `(offsets, pt, eta, phi, m)` tuples directly to

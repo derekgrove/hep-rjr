@@ -2,9 +2,14 @@
 #![deny(missing_docs)]
 //! Fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) in pure Rust.
 //!
-//! `hep-rjr` implements the Recursive Jigsaw Reconstruction method (C. Rogan,
-//! [arXiv:1607.08307](https://arxiv.org/abs/1607.08307),
-//! [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)) in a two-layer architecture:
+//! > **Disclaimer:** `hep-rjr` is an independent, unofficial reimplementation of Recursive Jigsaw
+//! > Reconstruction (RJR) built on a pure-Rust backend with a Python API, inspired by
+//! > [RestFrames](http://restframes.com/) (C. Rogan,
+//! > [arXiv:1607.08307](https://arxiv.org/abs/1607.08307),
+//! > [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)). It is not affiliated with or endorsed
+//! > by the official RestFrames project.
+//!
+//! `hep-rjr` provides a two-layer architecture:
 //!
 //! 1. **[`engine`]**: A general composable RJR / `RestFrames` graph engine supporting arbitrary
 //!    decay trees (`Lab`, `Decay`, `Visible`, `Invisible`, `SelfAssembling`), combinatoric and

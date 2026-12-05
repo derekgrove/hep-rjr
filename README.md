@@ -1,8 +1,10 @@
 # hep-rjr
 
+> **Disclaimer:** `hep-rjr` is an independent, unofficial reimplementation of Recursive Jigsaw Reconstruction (RJR) built on a pure-Rust backend with a Python API, inspired by [RestFrames](http://restframes.com/) (C. Rogan, [arXiv:1607.08307](https://arxiv.org/abs/1607.08307), [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)). It is not affiliated with or endorsed by the official RestFrames project.
+
 Fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) in pure safe Rust (`#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`), numerically matching C++ `RestFrames` without ROOT.
 
-Based on the Recursive Jigsaw Reconstruction formalism (C. Rogan, [arXiv:1607.08307](https://arxiv.org/abs/1607.08307), [arXiv:1705.10733](https://arxiv.org/abs/1705.10733)). All floating-point kinematics run in 64 bits (`f64`) using vendored IEEE-754 `libm` transcendental kernels, giving cross-platform bit-for-bit (`0 ULP`) reproducibility across Linux and macOS with zero default dependencies.
+All floating-point kinematics run in 64 bits (`f64`) using vendored IEEE-754 `libm` transcendental kernels, giving cross-platform bit-for-bit (`0 ULP`) reproducibility across Linux and macOS with zero default dependencies.
 
 Minimum Rust version: `1.88` (edition `2021`). MIT licensed.
 
