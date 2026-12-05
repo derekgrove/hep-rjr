@@ -1,0 +1,43 @@
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hep-rjr"
+dynamic = ["version"]
+description = "Fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) in pure Rust, numerically matching RestFrames for NumPy, Awkward Array, and PyArrow."
+readme = "README.md"
+license = "MIT"
+# PEP 639 auto-discovers `LICENSE` for wheels without colliding with the parent crate's `LICENSE` in `maturin sdist`.
+authors = [{ name = "Derek Grove", email = "derek.william.grove@cern.ch" }]
+keywords = ["hep", "physics", "cms", "rjr", "restframes", "awkward", "numpy", "pyarrow"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Typing :: Typed",
+]
+requires-python = ">=3.11"
+dependencies = ["numpy"]
+
+[project.urls]
+Homepage = "https://github.com/derekgrove/hep-rjr"
+Repository = "https://github.com/derekgrove/hep-rjr"
+Documentation = "https://github.com/derekgrove/hep-rjr/blob/main/python/README.md"
+Issues = "https://github.com/derekgrove/hep-rjr/issues"
+
+[project.optional-dependencies]
+all = ["awkward", "pyarrow"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "hep_rjr._hep_rjr"
+features = ["pyo3/extension-module"]

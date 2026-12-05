@@ -1,0 +1,12 @@
+/target
+/python/target
+/python/build
+/python/dist
+/python/*.egg-info
+/python/python/hep_rjr/*.so
+/python/python/hep_rjr/*.pyd
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.root

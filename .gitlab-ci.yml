@@ -1,0 +1,27 @@
+# Build, lint, and test `hep-rjr` on every push using CERN's Docker Hub mirror.
+default:
+  image: registry.cern.ch/docker.io/library/rust:1.91
+
+test:
+  before_script:
+    - rustup component add clippy
+  script:
+    - cargo clippy --all-targets --locked -- -D warnings
+    - cargo clippy --all-targets --all-features --locked -- -D warnings
+    - cargo test --all-targets --locked
+    - cargo test --doc --locked
+    - cargo test --all-targets --all-features --locked
+    - cargo test --doc --all-features --locked
+
+# Build the Python abi3 wheel with maturin and run its test suite.
+python:
+  before_script:
+    - rustup component add clippy
+  script:
+    - apt-get update -qq && apt-get install -y -qq python3-pip > /dev/null
+    - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
+    - pip install --quiet maturin==1.15.0 numpy awkward pyarrow
+    - cargo clippy --manifest-path python/Cargo.toml --features pyo3/extension-module --locked -- -D warnings
+    - maturin build --release --locked --out python/dist -m python/Cargo.toml
+    - pip install --quiet python/dist/*.whl
+    - python3 -m unittest discover -v python/tests

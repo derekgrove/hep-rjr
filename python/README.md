@@ -1,0 +1,154 @@
+# hep-rjr (Python)
+
+Fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) in pure Rust, numerically
+matching C++ `RestFrames` (arXiv:1607.08307, arXiv:1705.10733), with zero-copy Python bindings for
+**NumPy**, **Awkward Array**, and **PyArrow**.
+
+- **One-liner columnar batches:** Pass Awkward record arrays (`jets`, `leptons`, `met`), PyArrow
+  `ListArray`/`LargeListArray`, or raw NumPy `(offsets, pt, eta, phi, m)` tuples directly to
+  `jets_leps_isr(...)` (`t = 0`) and `leps_isr(...)` (`t = 1` / `*_LEP`). Kernels release the Python
+  GIL (`py.detach`), widen contiguous `float32` NanoAOD buffers to `float64` in registers without
+  copying, and scale across CPU cores with Rayon (`parallel=True`).
+- **Effortless single-event introspection:** Pass single-event Awkward slices (`ev.Jet`,
+  `ev.Lepton`, `ev.PuppiMET`), attribute objects (`vector` / dataclasses / `SimpleNamespace`),
+  dicts, `(N, 4)` NumPy arrays, or 4-tuples straight into `trace_jets_leps_isr(...)`. Inspect
+  human-readable summaries (`trace.summary()`), flip to runner-up configurations in one line
+  (`trace.select_candidate(1)`), query per-edge boosts (`trace.edge_boost("S")`) and arbitrary
+  rest-frame four-vectors (`trace.four_vector_in("S", "S")`), and export versioned JSON
+  (`hep-rjr.trace.v1`).
+- **General composable RJR engine:** Build arbitrary decay trees in Python with `TreeBuilder`,
+  `LabTree`, and `SolvedTree` — including `ContraBoostInvJigsaw`, `MinMassesSqInvJigsaw`,
+  `MinMassesCombJigsaw`, `SelfAssembling` frames, and prebuilt `LabTree.jets_leps_isr()` /
+  `LabTree.leps_isr()` topologies.
+
+## Installation
+
+```bash
+pip install hep-rjr           # NumPy only (zero awkward/pyarrow requirement)
+pip install "hep-rjr[all]"    # With Awkward Array and PyArrow
+```
+
+Requires Python 3.11 or later.
+
+## Quick Start
+
+### Awkward Array / NanoEvents Columnar One-Liner
+
+```python
+import awkward as ak
+import hep_rjr
+
+# Zero-copy from Awkward / uproot / NanoEvents record arrays (float32 widened in registers!)
+jets = ak.zip({
+    "pt":   ak.Array([[321.4, 71.4], []]),
+    "eta":  ak.Array([[0.84, 0.85], []]),
+    "phi":  ak.Array([[1.19, 0.59], []]),
+    "mass": ak.Array([[22.4, 8.9], []]),
+})
+leptons = ak.zip({
+    "pt":   ak.Array([[46.1, 26.1, 6.26], [30.0]]),
+    "eta":  ak.Array([[0.12, -0.36, -0.54], [0.2]]),
+    "phi":  ak.Array([[0.95, -1.91, -2.06], [-1.5]]),
+    "mass": ak.Array([[0.0005, 0.1057, 0.1057], [0.1057]]),
+})
+met = ak.zip({"pt": ak.Array([466.5, 120.0]), "phi": ak.Array([-2.09, 0.5])})
+
+res = hep_rjr.jets_leps_isr(jets, leptons, met)
+print(res.valid)           # [True, False]  (Njet == 0 handled gracefully)
+print(res.pt_isr)          # [413.7..., nan]
+print(res.r_isr)           # [1.003..., nan]
+print(res.m_perp)          # [38.17..., nan]
+print(res.lephad_e_ratio)  # [1.0, nan]
+
+# Jagged indices index directly back into your Awkward jet/lepton collections!
+isr_jets = jets[res.index_jet_isr]
+s_jets   = jets[res.index_jet_s]
+```
+
+### Single-Event Five-Phase Introspection & Candidate Flipping
+
+```python
+# Pass single-event Awkward slices (ev_jets = jets[0], ...), SimpleNamespace/vector objects, or tuples!
+trace = hep_rjr.trace_jets_leps_isr(jets[0], leptons[0], met[0], include_inner_trials=True)
+print(trace.summary())
+
+# Flip directly to the runner-up ISR/S configuration in one line
+alt = trace.select_candidate(1)
+print("Winner PTISR:", trace.observables().pt_isr, "-> Runner-up PTISR:", alt.observables().pt_isr)
+
+# Query per-edge Lorentz boosts and arbitrary rest-frame four-vectors
+beta_s, gamma_s = trace.edge_boost("S")
+s_in_s = trace.four_vector_in("S", "S")  # rest frame: |p| ~ 0
+payload = trace.to_json(pretty=True)     # schema "hep-rjr.trace.v1"
+
+# Or force any explicit (isr_mask, lep_mask, sjet_mask) partition
+custom = trace.override(isr_mask=1, lep_mask=0, sjet_mask=0)
+```
+
+### NumPy Jagged Tuples (Zero Extra Dependencies)
+
+```python
+import numpy as np
+import hep_rjr
+
+jet_offsets = np.array([0, 2, 2], dtype=np.int64)
+jet_pt  = np.array([321.4, 71.4], dtype=np.float32)
+jet_eta = np.array([0.84, 0.85], dtype=np.float32)
+jet_phi = np.array([1.19, 0.59], dtype=np.float32)
+jet_m   = np.array([22.4, 8.9], dtype=np.float32)
+
+lep_offsets = np.array([0, 3, 3], dtype=np.int64)
+lep_pt  = np.array([46.1, 26.1, 6.26], dtype=np.float32)
+lep_eta = np.array([0.12, -0.36, -0.54], dtype=np.float32)
+lep_phi = np.array([0.95, -1.91, -2.06], dtype=np.float32)
+lep_m   = np.array([0.0005, 0.1057, 0.1057], dtype=np.float32)
+
+met_pt  = np.array([466.5, 100.0], dtype=np.float32)
+met_phi = np.array([-2.09, 0.5], dtype=np.float32)
+
+res = hep_rjr.jets_leps_isr(
+    (jet_offsets, jet_pt, jet_eta, jet_phi, jet_m),
+    (lep_offsets, lep_pt, lep_eta, lep_phi, lep_m),
+    met_pt,
+    met_phi,
+    parallel=True,
+)
+print(res.valid, res.pt_isr, res.r_isr, res.m_perp)
+```
+
+### General Composable RJR Engine (`TreeBuilder` / `LabTree` / `SolvedTree`)
+
+```python
+import hep_rjr
+
+b = hep_rjr.TreeBuilder("LAB")
+x = b.add_decay_frame("X", b.lab_frame)
+xa = b.add_decay_frame("Xa", x)
+xb = b.add_decay_frame("Xb", x)
+va = b.add_visible_frame("Va", xa)
+vb = b.add_visible_frame("Vb", xb)
+ia = b.add_invisible_frame("Ia", xa)
+ib = b.add_invisible_frame("Ib", xb)
+b.set_invisible_min_mass(ia, 10.0)
+b.set_invisible_min_mass(ib, 10.0)
+
+inv = b.add_invisible_group("INV")
+b.add_frame_to_group(inv, ia)
+b.add_frame_to_group(inv, ib)
+b.add_set_mass_inv_jigsaw("InvM", inv)
+eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv)
+b.add_inv_visible_frame(eta, x, 0)
+cb = b.add_contra_boost_inv_jigsaw("CB", inv)
+b.add_inv_visible_frame(cb, va, 0)
+b.add_inv_visible_frame(cb, vb, 1)
+b.add_inv_invisible_frame(cb, ia, 0)
+b.add_inv_invisible_frame(cb, ib, 1)
+
+tree = b.build()
+solved, trace = tree.analyze_traced(
+    visible={va: (90.0, 0.4, 0.3, 25.0), vb: (85.0, -0.5, -2.4, 30.0)},
+    invisible_met={inv: hep_rjr.Vec3(-50.0, 40.0, 0.0)},
+)
+print(solved.mass("Xa"), solved.mass("Xb"), solved.edge_boost("Xa"))
+print(solved.cos_decay_angle("X"), solved.four_vector_in("Va", "Xa"))
+```
