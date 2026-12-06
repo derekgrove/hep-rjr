@@ -1,11 +1,11 @@
 use hep_rjr::engine::{
-    EngineTrace, EngineTraceOptions, EventData, FrameId, FrameKind, GroupId, JigsawId,
-    JigsawOverride, LabTree, SolvedTree, TreeBuilder,
+    EngineTrace, EngineTraceOptions, EventData, FrameId, FrameKind, Group, GroupId, JigsawId,
+    JigsawKind, JigsawOverride, LabTree, SolvedTree, TreeBuilder,
 };
 use hep_rjr::Vec3;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 use crate::convert::{
     extract_four_vector, extract_four_vectors, extract_met, extract_vec3_cartesian, json_str_to_py,
@@ -19,6 +19,26 @@ fn frame_kind_str(k: FrameKind) -> &'static str {
         FrameKind::Visible => "Visible",
         FrameKind::Invisible => "Invisible",
         FrameKind::SelfAssembling => "SelfAssembling",
+    }
+}
+
+fn jigsaw_kind_str(k: &JigsawKind) -> &'static str {
+    match k {
+        JigsawKind::SetMassInv => "SetMassInv",
+        JigsawKind::SetRapidityInv { .. } => "SetRapidityInv",
+        JigsawKind::MinMassesSqInv { .. } => "MinMassesSqInv",
+        JigsawKind::ContraBoostInv => "ContraBoostInv",
+        JigsawKind::CombinedCBInv { .. } => "CombinedCBInv",
+        JigsawKind::MinMassesSqComb { .. } => "MinMassesSqComb",
+        JigsawKind::MinMassesComb { .. } => "MinMassesComb",
+    }
+}
+
+fn jigsaw_is_transverse(k: &JigsawKind) -> bool {
+    match k {
+        JigsawKind::MinMassesSqComb { transverse, .. }
+        | JigsawKind::MinMassesComb { transverse, .. } => *transverse,
+        _ => false,
     }
 }
 
@@ -1204,6 +1224,103 @@ impl PyLabTree {
 
     fn jigsaw_by_name(&self, name: &str) -> Option<usize> {
         self.inner.jigsaw_by_name(name).map(|j| j.0)
+    }
+
+    /// Returns a complete static dictionary describing all frames, groups,
+    /// multiplicity/mass constraints, jigsaw rules, and scheduled execution order.
+    fn topology<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let root = PyDict::new(py);
+        root.set_item("lab_frame", self.inner.lab_frame().0)?;
+        let exec_order: Vec<usize> = self.inner.execution_order().iter().map(|j| j.0).collect();
+        root.set_item("execution_order", exec_order)?;
+
+        let frames_list = PyList::empty(py);
+        for f in self.inner.frames() {
+            let d = PyDict::new(py);
+            d.set_item("id", f.id.0)?;
+            d.set_item("name", &f.name)?;
+            d.set_item("title", &f.title)?;
+            d.set_item("kind", frame_kind_str(f.kind))?;
+            d.set_item("parent", f.parent.map(|p| p.0))?;
+            let children: Vec<usize> = f.children.iter().map(|c| c.0).collect();
+            d.set_item("children", children)?;
+            d.set_item("group", f.group.map(|g| g.0))?;
+            d.set_item("min_mass", f.min_mass)?;
+            d.set_item("charge", f.charge)?;
+            frames_list.append(d)?;
+        }
+        root.set_item("frames", frames_list)?;
+
+        let groups_list = PyList::empty(py);
+        for g in self.inner.groups() {
+            let d = PyDict::new(py);
+            match g {
+                Group::Combinatoric(cg) => {
+                    d.set_item("id", cg.id.0)?;
+                    d.set_item("name", &cg.name)?;
+                    d.set_item("title", &cg.title)?;
+                    d.set_item("kind", "Combinatoric")?;
+                    let fids: Vec<usize> = cg.frames.iter().map(|f| f.0).collect();
+                    d.set_item("frames", fids)?;
+                    let c_list = PyList::empty(py);
+                    for c in &cg.constraints {
+                        let cd = PyDict::new(py);
+                        cd.set_item("min_elements", c.min_elements)?;
+                        cd.set_item("exclusive", c.exclusive)?;
+                        c_list.append(cd)?;
+                    }
+                    d.set_item("constraints", c_list)?;
+                    let jids: Vec<usize> = cg.jigsaws.iter().map(|j| j.0).collect();
+                    d.set_item("jigsaws", jids)?;
+                }
+                Group::Invisible(ig) => {
+                    d.set_item("id", ig.id.0)?;
+                    d.set_item("name", &ig.name)?;
+                    d.set_item("title", &ig.title)?;
+                    d.set_item("kind", "Invisible")?;
+                    let fids: Vec<usize> = ig.frames.iter().map(|f| f.0).collect();
+                    d.set_item("frames", fids)?;
+                    d.set_item("constraints", PyList::empty(py))?;
+                    let jids: Vec<usize> = ig.jigsaws.iter().map(|j| j.0).collect();
+                    d.set_item("jigsaws", jids)?;
+                }
+            }
+            groups_list.append(d)?;
+        }
+        root.set_item("groups", groups_list)?;
+
+        let jigsaws_list = PyList::empty(py);
+        for j in self.inner.jigsaws() {
+            let d = PyDict::new(py);
+            d.set_item("id", j.id.0)?;
+            d.set_item("name", &j.name)?;
+            d.set_item("title", &j.title)?;
+            d.set_item("group", j.group.0)?;
+            d.set_item("kind", jigsaw_kind_str(&j.kind))?;
+            d.set_item("transverse", jigsaw_is_transverse(&j.kind))?;
+            let child_frames: Vec<Vec<usize>> = j
+                .child_frames
+                .iter()
+                .map(|slot| slot.iter().map(|f| f.0).collect())
+                .collect();
+            let dep_frames: Vec<Vec<usize>> = j
+                .dep_frames
+                .iter()
+                .map(|slot| slot.iter().map(|f| f.0).collect())
+                .collect();
+            let dep_jigsaws: Vec<usize> = j.dependency_jigsaws.iter().map(|x| x.0).collect();
+            let exec_jigsaws: Vec<usize> = j.execute_jigsaws.iter().map(|x| x.0).collect();
+            d.set_item("child_frames", child_frames)?;
+            d.set_item("dep_frames", dep_frames)?;
+            d.set_item("dependency_jigsaws", dep_jigsaws)?;
+            d.set_item("execute_jigsaws", exec_jigsaws)?;
+            d.set_item("min_for_child", &j.min_for_child)?;
+            d.set_item("excl_for_child", &j.excl_for_child)?;
+            jigsaws_list.append(d)?;
+        }
+        root.set_item("jigsaws", jigsaws_list)?;
+
+        Ok(root)
     }
 
     #[allow(clippy::too_many_arguments)]

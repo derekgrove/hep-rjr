@@ -198,4 +198,7 @@ diagnostics.candidate_sensitivity(traces, rank=1, out="sensitivity.png")
 # 7. One-line 2x2 diagnostic overview dashboard (works with or without traces)
 fig = diagnostics.overview(res, traces=traces, reference_ratio=0.80)
 fig.save("overview.pdf")
+
+# 8. Static decay-tree, group-membership, and jigsaw-schedule schematic
+diagnostics.tree_diagram(hep_rjr.LabTree.jets_leps_isr(), out="tree.png")
 ```

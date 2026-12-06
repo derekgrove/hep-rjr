@@ -4,7 +4,16 @@ from collections.abc import Callable, Mapping, Sequence
 import os
 from typing import Any, Literal, TypeAlias
 
-from . import EventTrace, JetsLepsIsrEvent, JetsLepsIsrResult, LabTree, LepsIsrEvent, LepsIsrResult, SolvedTree
+from . import (
+    EventTrace,
+    JetsLepsIsrEvent,
+    JetsLepsIsrResult,
+    LabTree,
+    LepsIsrEvent,
+    LepsIsrResult,
+    SolvedTree,
+    TreeBuilder,
+)
 
 PathLike: TypeAlias = str | os.PathLike[str]
 ResultLike: TypeAlias = (
@@ -14,6 +23,7 @@ ResultLike: TypeAlias = (
     | Sequence[JetsLepsIsrEvent | LepsIsrEvent | EventTrace]
 )
 TraceLike: TypeAlias = EventTrace | SolvedTree
+TreeLike: TypeAlias = LabTree | TreeBuilder | Mapping[str, Any]
 TreeSeriesEntry: TypeAlias = tuple[LabTree, Sequence[Any], str | int | Callable[[SolvedTree], float]]
 JigsawSeriesValue: TypeAlias = Sequence[float] | Any | TreeSeriesEntry
 
@@ -25,13 +35,14 @@ __all__ = [
     "boost_ladder",
     "candidate_sensitivity",
     "overview",
+    "tree_diagram",
 ]
 
 def isr_plateau(
     result: ResultLike,
     *,
     pt_range: tuple[float, float] | None = None,
-    risr_range: tuple[float, float] = (0.45, 1.15),
+    risr_range: tuple[float, float] | None = None,
     bins: int | tuple[int, int] = (36, 36),
     reference_ratio: float | None = None,
     reference_label: str | None = None,
@@ -52,7 +63,7 @@ def combinatoric_margin(
     groups: Mapping[str, Sequence[EventTrace]] | None = None,
     bins: int = 30,
     x_range: tuple[float, float] = (-4.0, 2.0),
-    ambiguous_threshold: float = 0.03,
+    ambiguous_threshold: float | None = 0.03,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,
@@ -119,8 +130,8 @@ def candidate_sensitivity(
     *,
     rank: int = 1,
     bins: int = 32,
-    risr_range: tuple[float, float] = (-0.4, 0.4),
-    mperp_rel_range: tuple[float, float] = (-1.0, 1.0),
+    risr_range: tuple[float, float] | None = None,
+    mperp_rel_range: tuple[float, float] | None = None,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,
@@ -134,6 +145,20 @@ def overview(
     *,
     traces: Sequence[EventTrace] | None = None,
     reference_ratio: float | None = None,
+    experiment: str = "none",
+    status: str | None = None,
+    lumi: str | None = None,
+    title: str | None = None,
+    out: PathLike | None = None,
+    dpi: float = 200.0,
+) -> Any: ...
+
+def tree_diagram(
+    tree: TreeLike,
+    *,
+    show_groups: bool = True,
+    show_jigsaws: bool = True,
+    show_constraints: bool = True,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,

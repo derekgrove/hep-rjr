@@ -197,8 +197,31 @@ class TestDiagnosticsLazyImport(unittest.TestCase):
                 "boost_ladder",
                 "candidate_sensitivity",
                 "overview",
+                "tree_diagram",
             },
         )
+
+    def test_topology_and_fast_trace_getters(self) -> None:
+        """``LabTree.topology()`` and O(1) ``EventTrace`` getters work without ``hep-fig``."""
+        topo = hep_rjr.LabTree.jets_leps_isr().topology()
+        self.assertEqual(topo["lab_frame"], 0)
+        self.assertEqual(len(topo["frames"]), 16)
+        self.assertEqual(len(topo["groups"]), 3)
+        self.assertEqual(len(topo["jigsaws"]), 6)
+        self.assertEqual(len(topo["execution_order"]), 2)
+
+        _, traces, _ = _make_synthetic_sample(n_events=6, seed=11)
+        tr = traces[0]
+        self.assertEqual(tr.n_recorded_candidates, len(tr.candidates()))
+        self.assertIsInstance(tr.m_i, float)
+        self.assertTrue(math.isfinite(tr.m_i))
+        if tr.n_recorded_candidates >= 2:
+            self.assertIsNotNone(tr.runner_up_margin)
+            self.assertGreaterEqual(tr.runner_up_margin, 0.0)
+
+        one_jet = hep_rjr.trace_jets_leps_isr([(220.0, 0.3, 0.5, 12.0)], [], (180.0, -2.6))
+        self.assertEqual(one_jet.n_recorded_candidates, 1)
+        self.assertIsNone(one_jet.runner_up_margin)
 
     def test_helpful_import_error_when_hep_fig_missing(self) -> None:
         """Calling any builder without ``hep_fig`` raises a clear ImportError."""
@@ -218,6 +241,8 @@ class TestDiagnosticsLazyImport(unittest.TestCase):
                 diagnostics.correlation_matrix(res)
             with self.assertRaises(ImportError):
                 diagnostics.overview(res)
+            with self.assertRaises(ImportError):
+                diagnostics.tree_diagram(hep_rjr.LabTree.jets_leps_isr())
 
     def test_top_level_import_does_not_pull_hep_fig(self) -> None:
         """Reloading ``hep_rjr`` in isolation never imports ``hep_fig`` eagerly."""
@@ -577,6 +602,130 @@ class TestDiagnosticsRendering(unittest.TestCase):
             check_save=False,
         )
         self._assert_renderable_figure(diagnostics.overview(res_ak), check_save=False)
+
+    def test_8_tree_diagram(self) -> None:
+        from hep_rjr import diagnostics
+
+        # Prebuilt JetsLeps_ISR & Leps_ISR LabTrees
+        fig_jl = diagnostics.tree_diagram(
+            hep_rjr.LabTree.jets_leps_isr(),
+            title="JetsLeps_ISR Schematic",
+        )
+        self.assertIn("sidebar", fig_jl.to_dict())
+        self._assert_renderable_figure(fig_jl)
+
+        fig_l = diagnostics.tree_diagram(hep_rjr.LabTree.leps_isr())
+        self._assert_renderable_figure(fig_l, check_save=False)
+
+        # Accepts unbuilt TreeBuilder and raw topology dict + toggle options
+        b = hep_rjr.TreeBuilder("LAB")
+        cm = b.add_decay_frame("CM", b.lab_frame)
+        b.add_visible_frame("Va", cm)
+        b.add_visible_frame("Vb", cm)
+        fig_builder = diagnostics.tree_diagram(
+            b,
+            show_groups=False,
+            show_jigsaws=False,
+            experiment="cms",
+            status="Simulation",
+            lumi="138 fb^{-1} (13 TeV)",
+        )
+        self.assertIn("CMS", fig_builder.to_dict().get("header_left", ""))
+        self._assert_renderable_figure(fig_builder, check_save=False)
+
+        # Synthetic wide 12-leaf topology dict
+        frames = [
+            {"id": 0, "name": "LAB", "kind": "Lab", "parent": None, "children": [1], "group": None, "min_mass": 0.0},
+            {"id": 1, "name": "CM", "kind": "Decay", "parent": 0, "children": list(range(2, 14)), "group": None, "min_mass": 0.0},
+        ]
+        for idx in range(2, 14):
+            frames.append({
+                "id": idx,
+                "name": f"Leaf_{idx}",
+                "kind": "Invisible" if idx % 3 == 0 else "Visible",
+                "parent": 1,
+                "children": [],
+                "group": None,
+                "min_mass": 0.0,
+            })
+        fig_wide = diagnostics.tree_diagram({"lab_frame": 0, "frames": frames, "groups": [], "jigsaws": []})
+        self._assert_renderable_figure(fig_wide, check_save=False)
+
+    def test_limit_cases_sidebars_dense_matrices_and_validation(self) -> None:
+        from hep_rjr import diagnostics
+
+        rng = np.random.default_rng(321)
+
+        # 1. Many groups -> auto right sidebar on combinatoric_margin
+        many_groups = {
+            f"MultiplicityGroup_{i}_LongName": self.traces[i * 6 : (i + 1) * 6]
+            for i in range(8)
+        }
+        fig_mg = diagnostics.combinatoric_margin(groups=many_groups)
+        self.assertIn("sidebar", fig_mg.to_dict())
+        self._assert_renderable_figure(fig_mg, check_save=False)
+
+        # 2. Many rules + close reference lines -> auto sidebar + staggered callouts
+        many_rules = {f"Rule_{i}_LongVariant": rng.normal(120 + 15 * i, 25, size=200) for i in range(7)}
+        fig_jr = diagnostics.jigsaw_comparison(
+            many_rules,
+            reference_lines={f"Ref_{k}": 110.0 + 12.0 * k for k in range(6)},
+        )
+        self.assertIn("sidebar", fig_jr.to_dict())
+        self._assert_renderable_figure(fig_jr, check_save=False)
+
+        # 3. Dense 18x18 correlation matrix (auto disables text above 16x16) + all-NaN partial dict
+        obs_18 = {f"Var_{i:02d}": rng.normal(0, 1, size=80) for i in range(18)}
+        fig_18 = diagnostics.correlation_matrix(None, observables=obs_18, dividers=[6, 12])
+        self._assert_renderable_figure(fig_18, expect_builder_json=False, check_save=False)
+        fig_nan = diagnostics.correlation_matrix({"pt_isr": [math.nan], "r_isr": [math.nan]})
+        self._assert_renderable_figure(fig_nan, expect_builder_json=False, check_save=False)
+
+        # 4. High-combinatorics 10-jet event (1023 candidates) + LAB single-bin spike
+        jets_10 = [(320.0 if j == 0 else 45.0 + j, 0.2 * (j - 4), 0.5 * j - 2.0, 8.0) for j in range(10)]
+        tr_10 = hep_rjr.trace_jets_leps_isr(jets_10, [(25.0, 0.1, -2.1, 0.10566)], (250.0, -2.5))
+        self.assertEqual(tr_10.n_outer_candidates, 1023)
+        self._assert_renderable_figure(diagnostics.combinatoric_margin([tr_10]), check_save=False)
+        self._assert_renderable_figure(diagnostics.candidate_sensitivity([tr_10], rank=1), check_save=False)
+        self._assert_renderable_figure(diagnostics.boost_ladder([tr_10], frames=("LAB",)), check_save=False)
+
+        # 5. Low R_ISR auto-range + LepsIsrResult overview with CMS header
+        fig_low = diagnostics.isr_plateau(
+            {"pt_isr": rng.uniform(100, 600, size=100), "r_isr": rng.normal(0.20, 0.05, size=100)},
+            reference_ratio=0.20,
+        )
+        self._assert_renderable_figure(fig_low, check_save=False)
+
+        j_off = np.arange(0, 21, dtype=np.int64)
+        l_off = np.arange(0, 42, 2, dtype=np.int64)
+        leps_res = hep_rjr.leps_isr_batch(
+            j_off, rng.uniform(150, 450, 20), rng.uniform(-2, 2, 20), rng.uniform(-3, 3, 20), np.full(20, 10.0),
+            l_off, rng.uniform(15, 50, 40), rng.uniform(-2, 2, 40), rng.uniform(-3, 3, 40), np.full(40, 0.1057),
+            rng.uniform(150, 400, 20), rng.uniform(-3, 3, 20),
+        )
+        fig_leps = diagnostics.overview(
+            leps_res,
+            traces=None,
+            experiment="cms",
+            status="Simulation",
+            lumi="138 fb^{-1} (13 TeV)",
+        )
+        self.assertIn("CMS", fig_leps.to_dict().get("header_left", ""))
+        self._assert_renderable_figure(fig_leps, check_save=False)
+
+        # 6. Validation errors for inverted/invalid arguments
+        with self.assertRaises(ValueError):
+            diagnostics.isr_plateau(self.res, pt_range=(500.0, 100.0))
+        with self.assertRaises(ValueError):
+            diagnostics.combinatoric_margin(self.traces, x_range=(2.0, -4.0))
+        with self.assertRaises(ValueError):
+            diagnostics.jigsaw_comparison({"A": [1.0, 2.0]}, bins=[0.0, 2.0, 1.0])
+        with self.assertRaises(ValueError):
+            diagnostics.boost_ladder(self.traces, x_range=(-1.0, 10.0), log_x=True)
+        with self.assertRaises(ValueError):
+            diagnostics.candidate_sensitivity(self.traces, rank=0)
+        with self.assertRaises(ValueError):
+            diagnostics.tree_diagram({"lab_frame": 0, "frames": []})
 
 
 if __name__ == "__main__":

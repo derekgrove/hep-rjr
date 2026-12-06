@@ -213,6 +213,7 @@ print(alt.observables().pt_isr, alt.observables().m_perp)
 # Customizable hep-fig v1.0 diagnostic plots (returns live hep_fig.Figure builders)
 fig = diag.isr_plateau(res, reference_ratio=0.90)
 fig.save("isr_plateau.pdf")             # or .png / .svg, or display inline in Jupyter
+diag.tree_diagram(hep_rjr.LabTree.jets_leps_isr(), out="tree.png")
 
 # General composable tree
 tree = hep_rjr.LabTree.jets_leps_isr()

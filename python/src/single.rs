@@ -604,6 +604,31 @@ impl PyEventTrace {
     }
 
     #[getter]
+    fn n_recorded_candidates(&self) -> usize {
+        self.inner.phase1_search.candidates.len()
+    }
+
+    #[getter]
+    fn runner_up_margin(&self) -> Option<f64> {
+        let cands = &self.inner.phase1_search.candidates;
+        if cands.len() < 2 {
+            return None;
+        }
+        let winner = cands[0].outer_metric;
+        let delta = cands[1].delta_outer_from_winner;
+        if !(winner.is_finite() && delta.is_finite()) {
+            return None;
+        }
+        let denom = winner.abs().max(1e-30);
+        Some(delta.max(0.0) / denom)
+    }
+
+    #[getter]
+    fn m_i(&self) -> f64 {
+        self.inner.phase2_invisible_split.m_i
+    }
+
+    #[getter]
     fn total_inner_trials(&self) -> usize {
         self.inner.phase1_search.total_inner_trials
     }
