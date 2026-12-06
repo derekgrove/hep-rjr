@@ -2,6 +2,23 @@
 
 All notable changes to `hep-rjr` (both the Rust crate and the Python package) are documented in this file.
 
+## [0.2.0] - 2026-12-05
+
+### Added
+- **Optional `hep_rjr.diagnostics` plotting suite (`pip install "hep-rjr[plots]"`, powered by `hep-fig>=1.0`)**:
+  - `tree_diagram`: `RestFrames::TreePlot`-inspired static decay-tree, group-membership, multiplicity/mass-constraint, and nested jigsaw execution-schedule schematic accepting `LabTree`, `TreeBuilder`, or `LabTree.topology()` dicts.
+  - `isr_plateau`: 2D $R_{\text{ISR}}$ vs $p_T^{\text{ISR}}$ heatmap with 25–75% IQR band, bin-median profile, optional mass-ratio reference line, flexible 2D bin counts / explicit bin edges, and independent `profile_bins`.
+  - `combinatoric_margin`: $\log_{10}(\Delta M_T^2 / M_{T,\text{winner}}^2)$ stratified by jet multiplicity (or custom `groups`) with shaded ambiguous threshold and automatic right-sidebar overflow for many groups.
+  - `jigsaw_comparison`: overlaid distributions across competing rules (1D arrays or `(LabTree, events, frame)` specs) with stacked `Rule / Baseline` ratio pad and collision-free staggered reference callouts.
+  - `correlation_matrix`: pure-NumPy Pearson / average-rank Spearman heatmap via `hep_fig.table2d` with block dividers and adaptive label/text scaling up to dense 20×20 matrices.
+  - `boost_ladder`: per-edge Lorentz $\gamma$ or $|\vec{\beta}|$ distributions across `EventTrace` or `SolvedTree` sequences with extreme-boost alert bands.
+  - `candidate_sensitivity`: 1×2 side-by-side $\Delta R_{\text{ISR}}$ and relative $\Delta M_\perp / M_\perp^{\text{win}}$ distributions via `trace.select_candidate(rank)` with per-panel binning and quiet-corner stats boxes.
+  - `overview`: one-call 2×2 diagnostic dashboard supporting both traced and batch-only (`traces=None`) modes plus global or per-panel `bins` and `profile_bins`.
+- **Fast Python introspection helpers**:
+  - `LabTree.topology()` returning the full static frame/group/constraint/jigsaw/schedule graph dictionary.
+  - O(1) zero-JSON `EventTrace` getters (`n_recorded_candidates`, `runner_up_margin`, `m_i`) for instant high-multiplicity diagnostics.
+- **Side-by-side Rust, Python, and C++ `RestFrames` examples** under [`examples/side_by_side/`](examples/side_by_side/README.md) (`examples/isr_recoil.rs` and `examples/custom_pair_contraboost.rs`) numerically verified against upstream C++ `RestFrames v1.0.0` (ROOT `6.38.04`) to machine precision (`< 1e-10`–`< 1e-14` relative diff).
+
 ## [0.1.1] - 2026-12-05
 
 ### Changed

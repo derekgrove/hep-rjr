@@ -219,7 +219,13 @@ diag.tree_diagram(hep_rjr.LabTree.jets_leps_isr(), out="tree.png")
 tree = hep_rjr.LabTree.jets_leps_isr()
 ```
 
-See [`python/README.md`](python/README.md) for the full Python API reference.
+See [`python/README.md`](python/README.md) for the full Python API reference, and [`examples/side_by_side/README.md`](examples/side_by_side/README.md) for complete side-by-side **Python**, **Rust**, and **C++ `RestFrames`** examples verified numerically against upstream `RestFrames v1.0.0`:
+
+```bash
+# Runnable Rust examples (also mirrored in Python and C++ RestFrames)
+cargo run --example isr_recoil
+cargo run --example custom_pair_contraboost
+```
 
 ## Verification & Testing
 

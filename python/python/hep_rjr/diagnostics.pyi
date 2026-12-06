@@ -27,6 +27,9 @@ TreeLike: TypeAlias = LabTree | TreeBuilder | Mapping[str, Any]
 TreeSeriesEntry: TypeAlias = tuple[LabTree, Sequence[Any], str | int | Callable[[SolvedTree], float]]
 JigsawSeriesValue: TypeAlias = Sequence[float] | Any | TreeSeriesEntry
 
+Bins1D: TypeAlias = int | Sequence[float]
+Bins2D: TypeAlias = int | tuple[Bins1D, Bins1D]
+
 __all__ = [
     "isr_plateau",
     "combinatoric_margin",
@@ -43,7 +46,8 @@ def isr_plateau(
     *,
     pt_range: tuple[float, float] | None = None,
     risr_range: tuple[float, float] | None = None,
-    bins: int | tuple[int, int] = (36, 36),
+    bins: Bins2D = (36, 36),
+    profile_bins: Bins1D | None = None,
     reference_ratio: float | None = None,
     reference_label: str | None = None,
     show_profile: bool = True,
@@ -61,8 +65,8 @@ def combinatoric_margin(
     traces: Sequence[EventTrace] | None = None,
     *,
     groups: Mapping[str, Sequence[EventTrace]] | None = None,
-    bins: int = 30,
-    x_range: tuple[float, float] = (-4.0, 2.0),
+    bins: Bins1D = 30,
+    x_range: tuple[float, float] | None = None,
     ambiguous_threshold: float | None = 0.03,
     experiment: str = "none",
     status: str | None = None,
@@ -112,7 +116,7 @@ def boost_ladder(
     *,
     frames: Sequence[str] = ("CM", "S", "X2a", "X2b"),
     quantity: Literal["gamma", "beta"] = "gamma",
-    bins: int = 36,
+    bins: Bins1D = 36,
     x_range: tuple[float, float] | None = None,
     log_x: bool | None = None,
     log_y: bool | None = None,
@@ -129,7 +133,7 @@ def candidate_sensitivity(
     traces: Sequence[EventTrace],
     *,
     rank: int = 1,
-    bins: int = 32,
+    bins: Bins1D | tuple[Bins1D, Bins1D] = 32,
     risr_range: tuple[float, float] | None = None,
     mperp_rel_range: tuple[float, float] | None = None,
     experiment: str = "none",
@@ -145,6 +149,8 @@ def overview(
     *,
     traces: Sequence[EventTrace] | None = None,
     reference_ratio: float | None = None,
+    bins: int | Mapping[str, Any] | None = None,
+    profile_bins: Bins1D | None = None,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,

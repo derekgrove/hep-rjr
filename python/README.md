@@ -177,28 +177,37 @@ from hep_rjr import diagnostics
 res = hep_rjr.jets_leps_isr(jets, leptons, met)
 traces = [hep_rjr.trace_jets_leps_isr(jets[i], leptons[i], met[i]) for i in range(len(met))]
 
-# 1. R_ISR recoil plateau with IQR band, bin-median profile, and optional mass-ratio line
-diagnostics.isr_plateau(res, reference_ratio=0.80, reference_label="m_{X1}/m_{X2} = 0.80", out="plateau.png")
+# 1. R_ISR recoil plateau (supports custom 2D bins / explicit edges & profile_bins)
+diagnostics.isr_plateau(res, bins=(40, 32), profile_bins=16, reference_ratio=0.80, out="plateau.png")
 
-# 2. Combinatoric decision margin stratified by jet multiplicity
-diagnostics.combinatoric_margin(traces, ambiguous_threshold=0.03, out="margin.png")
+# 2. Combinatoric decision margin stratified by jet multiplicity (int or explicit edges)
+diagnostics.combinatoric_margin(traces, bins=30, ambiguous_threshold=0.03, out="margin.png")
 
 # 3. Jigsaw rule comparison with optional lower Rule / Baseline ratio pad
-diagnostics.jigsaw_comparison({"ContraBoost": m_cb, "MinMassesSq": m_mm}, out="jigsaws.png")
+diagnostics.jigsaw_comparison({"ContraBoost": m_cb, "MinMassesSq": m_mm}, bins=36, out="jigsaws.png")
 
 # 4. Pearson / Spearman observable correlation matrix with block dividers
 diagnostics.correlation_matrix(res, traces=traces, method="pearson", out="corr.png")
 
 # 5. Per-edge Lorentz boost ladder (EventTrace or SolvedTree)
-diagnostics.boost_ladder(traces, quantity="gamma", warn_gamma=20.0, out="boosts.png")
+diagnostics.boost_ladder(traces, quantity="gamma", bins=36, warn_gamma=20.0, out="boosts.png")
 
-# 6. Runner-up candidate sensitivity (Delta R_ISR and relative Delta M_perp)
-diagnostics.candidate_sensitivity(traces, rank=1, out="sensitivity.png")
+# 6. Runner-up candidate sensitivity (int, edges, or per-panel (risr_bins, mperp_bins))
+diagnostics.candidate_sensitivity(traces, rank=1, bins=(32, 32), out="sensitivity.png")
 
-# 7. One-line 2x2 diagnostic overview dashboard (works with or without traces)
-fig = diagnostics.overview(res, traces=traces, reference_ratio=0.80)
+# 7. One-line 2x2 diagnostic overview (accepts global int bins or per-panel dict)
+fig = diagnostics.overview(res, traces=traces, reference_ratio=0.80, bins=32, profile_bins=14)
 fig.save("overview.pdf")
 
 # 8. Static decay-tree, group-membership, and jigsaw-schedule schematic
 diagnostics.tree_diagram(hep_rjr.LabTree.jets_leps_isr(), out="tree.png")
 ```
+
+### Side-by-Side Examples (Python, Rust & C++ `RestFrames`)
+
+Complete runnable examples comparing Python `hep_rjr`, Rust `hep-rjr`, and traditional C++
+`RestFrames` on identical events (with verified numerical parity tables) live in
+[`examples/side_by_side/`](https://github.com/derekgrove/hep-rjr/tree/main/examples/side_by_side):
+
+- [`01_isr_recoil/run.py`](https://github.com/derekgrove/hep-rjr/blob/main/examples/side_by_side/01_isr_recoil/run.py) — ISR-recoil `JetsLeps_ISR` single-event, `EventTrace` runner-up flip, parallel batch, and optional `--plots-dir` diagnostics.
+- [`02_custom_pair_contraboost/run.py`](https://github.com/derekgrove/hep-rjr/blob/main/examples/side_by_side/02_custom_pair_contraboost/run.py) — custom `TreeBuilder` decay tree comparing `ContraBoostInv` and `MinMassesSqInv`.

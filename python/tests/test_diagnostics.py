@@ -727,6 +727,64 @@ class TestDiagnosticsRendering(unittest.TestCase):
         with self.assertRaises(ValueError):
             diagnostics.tree_diagram({"lab_frame": 0, "frames": []})
 
+    def test_custom_binning_options_across_builders(self) -> None:
+        from hep_rjr import diagnostics
+
+        # isr_plateau: explicit (x_edges, y_count) + independent profile_bins
+        fig_p = diagnostics.isr_plateau(
+            self.res,
+            bins=([100.0, 200.0, 350.0, 500.0, 750.0], 20),
+            profile_bins=[100.0, 250.0, 450.0, 750.0],
+        )
+        self._assert_renderable_figure(fig_p, check_save=False)
+
+        # combinatoric_margin: explicit variable edges without needing x_range
+        fig_m = diagnostics.combinatoric_margin(
+            self.traces,
+            bins=[-4.0, -2.5, -1.5, -0.5, 0.5, 2.0],
+        )
+        self._assert_renderable_figure(fig_m, check_save=False)
+
+        # boost_ladder: explicit log-spaced edges
+        fig_b = diagnostics.boost_ladder(
+            self.traces,
+            bins=[1.0, 1.5, 2.5, 5.0, 10.0, 25.0, 60.0],
+        )
+        self._assert_renderable_figure(fig_b, check_save=False)
+
+        # candidate_sensitivity: per-panel (risr_bins, mperp_bins) counts and explicit edges
+        fig_s1 = diagnostics.candidate_sensitivity(self.traces, bins=(20, 40))
+        self._assert_renderable_figure(fig_s1, check_save=False)
+        fig_s2 = diagnostics.candidate_sensitivity(
+            self.traces,
+            bins=([-0.4, -0.1, 0.0, 0.1, 0.4], [-1.0, -0.4, 0.0, 0.4, 1.0]),
+        )
+        self._assert_renderable_figure(fig_s2, check_save=False)
+
+        # overview: global int bins AND per-panel dict + profile_bins
+        fig_o1 = diagnostics.overview(self.res, traces=self.traces, bins=20, profile_bins=10)
+        self._assert_renderable_figure(fig_o1, check_save=False)
+        fig_o2 = diagnostics.overview(
+            self.res,
+            traces=None,
+            bins={
+                "plateau": (20, 16),
+                "m_perp": 18,
+                "angular": 16,
+                "asymmetry": [-1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 1.0],
+            },
+            profile_bins=8,
+        )
+        self._assert_renderable_figure(fig_o2, check_save=False)
+
+        # Invalid overview bins keys / negative counts
+        with self.assertRaises(ValueError):
+            diagnostics.overview(self.res, bins={"nonexistent_panel": 10})
+        with self.assertRaises(ValueError):
+            diagnostics.overview(self.res, bins=0)
+        with self.assertRaises(ValueError):
+            diagnostics.boost_ladder(self.traces, bins=[-1.0, 2.0, 5.0], log_x=True)
+
 
 if __name__ == "__main__":
     unittest.main()

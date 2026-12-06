@@ -228,6 +228,117 @@ def _dynamic_headroom(
     return min(2.35, base + 0.12 * rows)
 
 
+def _is_edge_sequence(obj: Any) -> bool:
+    """Return True if *obj* is a non-string 1D sequence / ndarray of bin edges."""
+    if isinstance(obj, (str, bytes, Mapping)):
+        return False
+    if isinstance(obj, np.ndarray):
+        return obj.ndim == 1
+    return isinstance(obj, Sequence)
+
+
+def _validate_edges(edges_like: Any, *, name: str = "bins", strictly_positive: bool = False) -> np.ndarray:
+    edges = np.asarray(edges_like, dtype=np.float64)
+    if edges.ndim != 1 or len(edges) < 2:
+        raise ValueError(f"{name} edge sequence must be 1D with at least 2 bin edges")
+    if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0.0):
+        raise ValueError(f"{name} edge sequence must be finite and strictly increasing")
+    if strictly_positive and float(edges[0]) <= 0.0:
+        raise ValueError(f"{name} edges must be strictly positive for log scale (got min={edges[0]})")
+    return edges
+
+
+def _resolve_1d_edges(
+    bins: int | Sequence[float],
+    axis_range: tuple[float, float] | None,
+    *,
+    default_range: tuple[float, float],
+    log: bool = False,
+    bins_name: str = "bins",
+    range_name: str = "x_range",
+) -> tuple[np.ndarray, tuple[float, float]]:
+    """Resolve an integer count or explicit edge sequence into ``(edges, (lo, hi))``."""
+    if _is_edge_sequence(bins):
+        edges = _validate_edges(bins, name=bins_name, strictly_positive=log)
+        eff_range = (
+            _validate_range(range_name, axis_range, strictly_positive=log)
+            if axis_range is not None
+            else (float(edges[0]), float(edges[-1]))
+        )
+        return edges, eff_range
+
+    n_bins = int(bins)
+    if n_bins < 1:
+        raise ValueError(f"{bins_name} must be >= 1 (got {bins!r})")
+    eff_range = (
+        _validate_range(range_name, axis_range, strictly_positive=log)
+        if axis_range is not None
+        else default_range
+    )
+    lo, hi = eff_range
+    if log:
+        if lo <= 0.0 or hi <= lo:
+            raise ValueError(f"{range_name} must satisfy 0 < lo < hi for log scale (got {eff_range!r})")
+        edges = np.geomspace(lo, hi, n_bins + 1)
+    else:
+        edges = np.linspace(lo, hi, n_bins + 1)
+    return edges, eff_range
+
+
+def _resolve_2d_bins_spec(
+    bins: int | tuple[Any, Any],
+) -> tuple[int | np.ndarray, int | np.ndarray]:
+    """Parse ``bins`` for a 2D heatmap: ``int``, ``(nx, ny)``, or ``(x_edges, y_edges)``."""
+    if isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
+        n = int(bins)
+        if n < 1:
+            raise ValueError(f"bins must be >= 1 (got {bins!r})")
+        return n, n
+    if isinstance(bins, Sequence) and not isinstance(bins, (str, bytes)) and len(bins) == 2:
+        bx, by = bins[0], bins[1]
+        rx: int | np.ndarray = (
+            _validate_edges(bx, name="bins[0]")
+            if _is_edge_sequence(bx)
+            else int(bx)
+        )
+        ry: int | np.ndarray = (
+            _validate_edges(by, name="bins[1]")
+            if _is_edge_sequence(by)
+            else int(by)
+        )
+        if isinstance(rx, int) and rx < 1:
+            raise ValueError(f"bins[0] must be >= 1 (got {bx!r})")
+        if isinstance(ry, int) and ry < 1:
+            raise ValueError(f"bins[1] must be >= 1 (got {by!r})")
+        return rx, ry
+    raise ValueError(
+        "bins must be a positive int or a 2-tuple of (nx, ny) counts / explicit edge sequences"
+    )
+
+
+def _split_pair_bins(
+    bins: int | Sequence[float] | tuple[Any, Any],
+) -> tuple[int | Sequence[float], int | Sequence[float]]:
+    """Parse ``candidate_sensitivity`` ``bins`` into ``(risr_bins, mperp_bins)``."""
+    if isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
+        n = int(bins)
+        if n < 1:
+            raise ValueError(f"bins must be >= 1 (got {bins!r})")
+        return n, n
+    if isinstance(bins, tuple) and len(bins) == 2:
+        a, b = bins
+        a_is_int = isinstance(a, (int, np.integer)) and not isinstance(a, bool)
+        b_is_int = isinstance(b, (int, np.integer)) and not isinstance(b, bool)
+        a_is_seq = _is_edge_sequence(a)
+        b_is_seq = _is_edge_sequence(b)
+        if (a_is_int and b_is_int) or a_is_seq or b_is_seq:
+            return a, b
+    if _is_edge_sequence(bins):
+        edges = _validate_edges(bins, name="bins")
+        return edges, edges
+    raise ValueError("bins must be an int, an edge sequence, or a 2-tuple (risr_bins, mperp_bins)")
+
+
 def _choose_quiet_corner(values: np.ndarray, edges: np.ndarray) -> str:
     """Return ``'top-left'`` or ``'top-right'`` preferring whichever side has lower bin heights."""
     if values.size < 2:
@@ -601,7 +712,8 @@ def _populate_isr_plateau(
     *,
     pt_range: tuple[float, float] | None = None,
     risr_range: tuple[float, float] | None = None,
-    bins: int | tuple[int, int] = (36, 36),
+    bins: int | tuple[Any, Any] = (36, 36),
+    profile_bins: int | Sequence[float] | None = None,
     reference_ratio: float | None = None,
     reference_label: str | None = None,
     show_profile: bool = True,
@@ -609,25 +721,27 @@ def _populate_isr_plateau(
     palette: str = "viridis",
     compact: bool = False,
 ) -> None:
-    if isinstance(bins, int):
-        nx = ny = max(1, int(bins))
-    else:
-        nx, ny = max(1, int(bins[0])), max(1, int(bins[1]))
+    bx, by = _resolve_2d_bins_spec(bins)
 
     if pt_range is None:
-        eff_pt_range = _auto_range(
-            pt_isr,
-            lo_pct=1.0,
-            hi_pct=99.0,
-            pad_frac=0.05,
-            clamp_min=0.0,
-            fallback=(0.0, 1000.0),
-        )
+        if isinstance(bx, np.ndarray):
+            eff_pt_range = (float(bx[0]), float(bx[-1]))
+        else:
+            eff_pt_range = _auto_range(
+                pt_isr,
+                lo_pct=1.0,
+                hi_pct=99.0,
+                pad_frac=0.05,
+                clamp_min=0.0,
+                fallback=(0.0, 1000.0),
+            )
     else:
         eff_pt_range = _validate_range("pt_range", pt_range)
 
     if risr_range is not None:
         eff_risr_range = _validate_range("risr_range", risr_range)
+    elif isinstance(by, np.ndarray):
+        eff_risr_range = (float(by[0]), float(by[-1]))
     else:
         default_r = (0.45, 1.15)
         ref_ok = (
@@ -656,6 +770,10 @@ def _populate_isr_plateau(
                     hi_r = max(hi_r, rv + pad)
                 eff_risr_range = (lo_r, hi_r)
 
+    x_edges = bx if isinstance(bx, np.ndarray) else np.linspace(eff_pt_range[0], eff_pt_range[1], bx + 1)
+    y_edges = by if isinstance(by, np.ndarray) else np.linspace(eff_risr_range[0], eff_risr_range[1], by + 1)
+    nx = len(x_edges) - 1
+
     panel.set_x_axis(
         title="p_{T}^{ISR} [GeV]",
         range=eff_pt_range,
@@ -664,11 +782,10 @@ def _populate_isr_plateau(
     panel.set_y_axis(title="R_{ISR}", range=eff_risr_range)
     panel.set_grid(x=True, y=True, style="dotted", over_heatmap=False)
 
-    h2d, x_edges, y_edges = np.histogram2d(
+    h2d, _, _ = np.histogram2d(
         pt_isr,
         r_isr,
-        bins=(nx, ny),
-        range=[eff_pt_range, eff_risr_range],
+        bins=(x_edges, y_edges),
     )
     z_max = float(np.max(h2d)) if h2d.size > 0 else 0.0
     hm_kwargs: dict[str, Any] = {
@@ -687,8 +804,18 @@ def _populate_isr_plateau(
     legend_count = 0
     # Compute binned median and IQR (25-75%) profile along pT^ISR.
     if (show_profile or show_iqr) and len(pt_isr) > 0:
-        n_prof = min(nx, 14 if compact else 18)
-        prof_edges = np.linspace(eff_pt_range[0], eff_pt_range[1], n_prof + 1)
+        if profile_bins is not None:
+            prof_edges, _ = _resolve_1d_edges(
+                profile_bins,
+                eff_pt_range,
+                default_range=eff_pt_range,
+                bins_name="profile_bins",
+                range_name="pt_range",
+            )
+            n_prof = len(prof_edges) - 1
+        else:
+            n_prof = min(nx, 14 if compact else 18)
+            prof_edges = np.linspace(eff_pt_range[0], eff_pt_range[1], n_prof + 1)
         in_win = (
             (pt_isr >= eff_pt_range[0])
             & (pt_isr <= eff_pt_range[1])
@@ -828,15 +955,20 @@ def _populate_combinatoric_margin(
     *,
     groups: Mapping[str, Sequence[Any]] | None = None,
     grouped_rel: list[tuple[str, np.ndarray]] | None = None,
-    bins: int = 30,
-    x_range: tuple[float, float] = (-4.0, 2.0),
+    bins: int | Sequence[float] = 30,
+    x_range: tuple[float, float] | None = None,
     ambiguous_threshold: float | None = 0.03,
     compact: bool = False,
     external_legend: bool = False,
 ) -> list[str]:
-    x_lo, x_hi = _validate_range("x_range", x_range)
-    n_bins = max(1, int(bins))
-    edges = np.linspace(x_lo, x_hi, n_bins + 1)
+    edges, (x_lo, x_hi) = _resolve_1d_edges(
+        bins,
+        x_range,
+        default_range=(-4.0, 2.0),
+        log=False,
+        bins_name="bins",
+        range_name="x_range",
+    )
 
     panel.set_x_axis(
         title="log_{10}(#Delta M_{T}^{2} / M_{T,winner}^{2})",
@@ -1034,7 +1166,7 @@ def _populate_boost_ladder(
     frames: Sequence[str] = ("CM", "S", "X2a", "X2b"),
     per_frame: list[tuple[str, np.ndarray]] | None = None,
     quantity: str = "gamma",
-    bins: int = 36,
+    bins: int | Sequence[float] = 36,
     x_range: tuple[float, float] | None = None,
     log_x: bool | None = None,
     log_y: bool | None = None,
@@ -1048,7 +1180,6 @@ def _populate_boost_ladder(
 
     eff_log_x = (qty == "gamma") if log_x is None else bool(log_x)
     eff_log_y = (qty == "gamma") if log_y is None else bool(log_y)
-    n_bins = max(1, int(bins))
 
     if per_frame is None:
         per_frame = _collect_boost_ladder_data(traces, frames, qty)
@@ -1056,25 +1187,40 @@ def _populate_boost_ladder(
     non_empty = [arr for _, arr in per_frame if len(arr) > 0]
     pooled = np.concatenate(non_empty) if non_empty else np.empty(0, dtype=np.float64)
 
-    if x_range is not None:
-        x_lo, x_hi = _validate_range("x_range", x_range, strictly_positive=eff_log_x)
-    elif qty == "gamma":
-        x_lo = 1.0
-        hi_data = float(np.percentile(pooled, 99.5)) * 1.4 if len(pooled) > 0 else 30.0
-        hi_warn = float(warn_gamma) * 2.0 if (warn_gamma is not None and math.isfinite(float(warn_gamma))) else 10.0
-        x_hi = max(hi_data, hi_warn, 5.0)
+    if _is_edge_sequence(bins):
+        edges, (x_lo, x_hi) = _resolve_1d_edges(
+            bins,
+            x_range,
+            default_range=(1.0, 30.0) if qty == "gamma" else (0.0, 1.0),
+            log=eff_log_x,
+            bins_name="bins",
+            range_name="x_range",
+        )
     else:
-        x_lo, x_hi = (1e-3, 1.0) if eff_log_x else (0.0, 1.0)
+        if x_range is not None:
+            x_lo, x_hi = _validate_range("x_range", x_range, strictly_positive=eff_log_x)
+        elif qty == "gamma":
+            x_lo = 1.0
+            hi_data = float(np.percentile(pooled, 99.5)) * 1.4 if len(pooled) > 0 else 30.0
+            hi_warn = float(warn_gamma) * 2.0 if (warn_gamma is not None and math.isfinite(float(warn_gamma))) else 10.0
+            x_hi = max(hi_data, hi_warn, 5.0)
+        else:
+            x_lo, x_hi = (1e-3, 1.0) if eff_log_x else (0.0, 1.0)
 
-    if eff_log_x:
-        x_lo = max(x_lo, 1e-3 if qty == "beta" else 1.0)
-        if x_hi <= x_lo:
-            x_hi = x_lo * 10.0
-        edges = np.geomspace(x_lo, x_hi, n_bins + 1)
-    else:
-        if x_hi <= x_lo:
+        if eff_log_x:
+            x_lo = max(x_lo, 1e-3 if qty == "beta" else 1.0)
+            if x_hi <= x_lo:
+                x_hi = x_lo * 10.0
+        elif x_hi <= x_lo:
             x_hi = x_lo + 1.0
-        edges = np.linspace(x_lo, x_hi, n_bins + 1)
+        edges, (x_lo, x_hi) = _resolve_1d_edges(
+            bins,
+            (x_lo, x_hi),
+            default_range=(x_lo, x_hi),
+            log=eff_log_x,
+            bins_name="bins",
+            range_name="x_range",
+        )
 
     x_title = "Edge Lorentz factor #gamma" if qty == "gamma" else "Edge boost |#beta|"
     panel.set_x_axis(title=x_title, range=(x_lo, x_hi), log=eff_log_x)
@@ -1208,7 +1354,8 @@ def isr_plateau(
     *,
     pt_range: tuple[float, float] | None = None,
     risr_range: tuple[float, float] | None = None,
-    bins: int | tuple[int, int] = (36, 36),
+    bins: int | tuple[Any, Any] = (36, 36),
+    profile_bins: int | Sequence[float] | None = None,
     reference_ratio: float | None = None,
     reference_label: str | None = None,
     show_profile: bool = True,
@@ -1236,7 +1383,11 @@ def isr_plateau(
         data overlaps the compressed-spectrum window, automatically expanding if
         most events (or ``reference_ratio``) lie outside that interval.
     bins:
-        ``(nx, ny)`` bin counts (or single integer for square binning).
+        Square bin count ``int``, ``(nx, ny)`` counts, or ``(x_edges, y_edges)``
+        combining counts and/or explicit 1D bin-edge sequences.
+    profile_bins:
+        Optional bin count or explicit ``pT^ISR`` edge sequence for the overlaid
+        bin-median and IQR band (defaults to ``min(nx, 18)``).
     reference_ratio:
         Optional horizontal reference value (e.g. compressed mass ratio ``m_{X1}/m_{X2}``).
     reference_label:
@@ -1271,6 +1422,7 @@ def isr_plateau(
         pt_range=pt_range,
         risr_range=risr_range,
         bins=bins,
+        profile_bins=profile_bins,
         reference_ratio=reference_ratio,
         reference_label=reference_label,
         show_profile=show_profile,
@@ -1285,8 +1437,8 @@ def combinatoric_margin(
     traces: Sequence[Any] | None = None,
     *,
     groups: Mapping[str, Sequence[Any]] | None = None,
-    bins: int = 30,
-    x_range: tuple[float, float] = (-4.0, 2.0),
+    bins: int | Sequence[float] = 30,
+    x_range: tuple[float, float] | None = None,
     ambiguous_threshold: float | None = 0.03,
     experiment: str = "none",
     status: str | None = None,
@@ -1300,12 +1452,13 @@ def combinatoric_margin(
     Evaluates the separation between rank-1 and rank-0 outer ISR/S partition candidates
     from :class:`hep_rjr.EventTrace` objects (skipping single-jet events with fewer than
     two candidates).  Automatically stratifies by jet multiplicity (``N_jet = 2``,
-    ``N_jet = 3``, ``N_jet >= 4``) unless explicit ``groups`` are supplied.  When many
-    groups or long group labels are provided, the legend automatically moves into a
-    clean right sidebar so histogram peaks are never obscured.
+    ``N_jet = 3``, ``N_jet >= 4``) unless explicit ``groups`` are supplied.  ``bins``
+    accepts either a bin count or an explicit 1D bin-edge sequence.  When many groups or
+    long group labels are provided, the legend automatically moves into a clean right
+    sidebar so histogram peaks are never obscured.
     """
     hf = _import_hep_fig()
-    _validate_range("x_range", x_range)
+    _resolve_1d_edges(bins, x_range, default_range=(-4.0, 2.0), log=False)
     grouped_rel = _collect_combinatoric_margin_groups(traces, groups)
     est_labels = [lbl for lbl, _ in grouped_rel]
     if ambiguous_threshold is not None and math.isfinite(float(ambiguous_threshold)) and float(ambiguous_threshold) > 0.0:
@@ -1813,7 +1966,7 @@ def boost_ladder(
     *,
     frames: Sequence[str] = ("CM", "S", "X2a", "X2b"),
     quantity: str = "gamma",
-    bins: int = 36,
+    bins: int | Sequence[float] = 36,
     x_range: tuple[float, float] | None = None,
     log_x: bool | None = None,
     log_y: bool | None = None,
@@ -1828,14 +1981,19 @@ def boost_ladder(
     """Plot per-edge Lorentz boost ``gamma`` (or ``|beta|``) distributions across tree edges.
 
     Accepts a sequence of :class:`hep_rjr.EventTrace` or :class:`hep_rjr.SolvedTree`
-    objects and queries ``edge_boost(frame)`` for each requested tree frame.  When many
-    frames are supplied, the legend automatically moves to a right sidebar.
+    objects and queries ``edge_boost(frame)`` for each requested tree frame.  ``bins``
+    accepts either a bin count or an explicit 1D bin-edge sequence.  When many frames
+    are supplied, the legend automatically moves to a right sidebar.
     """
     hf = _import_hep_fig()
     qty = quantity.strip().lower()
     if qty not in ("gamma", "beta"):
         raise ValueError(f"quantity must be 'gamma' or 'beta' (got {quantity!r})")
     eff_log_x = (qty == "gamma") if log_x is None else bool(log_x)
+    if _is_edge_sequence(bins):
+        _validate_edges(bins, name="bins", strictly_positive=eff_log_x)
+    elif int(bins) < 1:
+        raise ValueError(f"bins must be >= 1 (got {bins!r})")
     if x_range is not None:
         _validate_range("x_range", x_range, strictly_positive=eff_log_x)
 
@@ -1892,29 +2050,41 @@ def _populate_shift_panel(
     x_title: str,
     user_range: tuple[float, float] | None,
     default_range: tuple[float, float],
-    n_bins: int,
+    bins_spec: int | Sequence[float],
     color: str,
     empty_text: str,
 ) -> None:
-    if user_range is not None:
-        x_lo, x_hi = _validate_range("range", user_range)
+    if _is_edge_sequence(bins_spec):
+        edges, (x_lo, x_hi) = _resolve_1d_edges(
+            bins_spec,
+            user_range,
+            default_range=default_range,
+            log=False,
+            bins_name="bins",
+            range_name="range",
+        )
     else:
-        x_lo, x_hi = default_range
-        if len(values) > 0:
-            in_def = int(np.sum((values >= x_lo) & (values <= x_hi)))
-            if in_def == 0:
-                x_lo, x_hi = _auto_range(
-                    values,
-                    lo_pct=1.0,
-                    hi_pct=99.0,
-                    pad_frac=0.08,
-                    fallback=default_range,
-                )
-                # Keep 0 visible as reference anchor when auto-expanding.
-                x_lo = min(x_lo, -0.05 * max(abs(x_hi), 1.0))
-                x_hi = max(x_hi, 0.05 * max(abs(x_lo), 1.0))
-
-    edges = np.linspace(x_lo, x_hi, n_bins + 1)
+        n_bins = int(bins_spec)
+        if n_bins < 1:
+            raise ValueError(f"bins must be >= 1 (got {bins_spec!r})")
+        if user_range is not None:
+            x_lo, x_hi = _validate_range("range", user_range)
+        else:
+            x_lo, x_hi = default_range
+            if len(values) > 0:
+                in_def = int(np.sum((values >= x_lo) & (values <= x_hi)))
+                if in_def == 0:
+                    x_lo, x_hi = _auto_range(
+                        values,
+                        lo_pct=1.0,
+                        hi_pct=99.0,
+                        pad_frac=0.08,
+                        fallback=default_range,
+                    )
+                    # Keep 0 visible as reference anchor when auto-expanding.
+                    x_lo = min(x_lo, -0.05 * max(abs(x_hi), 1.0))
+                    x_hi = max(x_hi, 0.05 * max(abs(x_lo), 1.0))
+        edges = np.linspace(x_lo, x_hi, n_bins + 1)
     panel.set_title(panel_title)
     panel.set_x_axis(title=x_title, range=(x_lo, x_hi))
     panel.set_y_axis(title="Fraction of events / bin")
@@ -1998,7 +2168,7 @@ def candidate_sensitivity(
     traces: Sequence[Any],
     *,
     rank: int = 1,
-    bins: int = 32,
+    bins: int | Sequence[float] | tuple[Any, Any] = 32,
     risr_range: tuple[float, float] | None = None,
     mperp_rel_range: tuple[float, float] | None = None,
     experiment: str = "none",
@@ -2012,11 +2182,13 @@ def candidate_sensitivity(
 
     Calls ``trace.select_candidate(rank)`` across all traced events having more than
     *rank* recorded outer ISR/S candidates, displaying a 2-panel side-by-side summary
-    of ``Delta R_ISR`` and relative ``Delta M_perp / M_perp^(win)``.
+    of ``Delta R_ISR`` and relative ``Delta M_perp / M_perp^(win)``.  ``bins`` accepts
+    an integer count, an explicit edge sequence, or a 2-tuple ``(risr_bins, mperp_bins)``.
     """
     hf = _import_hep_fig()
     if int(rank) < 1:
         raise ValueError(f"rank must be >= 1 (got {rank})")
+    risr_bins, mperp_bins = _split_pair_bins(bins)
     if risr_range is not None:
         _validate_range("risr_range", risr_range)
     if mperp_rel_range is not None:
@@ -2054,7 +2226,6 @@ def candidate_sensitivity(
         grid_header=True,
     )
     p_risr, p_mperp = fig.grid(1, 2, col_gap=26.0)
-    n_bins = max(1, int(bins))
 
     _populate_shift_panel(
         p_risr,
@@ -2063,7 +2234,7 @@ def candidate_sensitivity(
         x_title=f"#Delta R_{{ISR}} = R_{{ISR}}^{{({rank})}} #minus R_{{ISR}}^{{(win)}}",
         user_range=risr_range,
         default_range=(-0.4, 0.4),
-        n_bins=n_bins,
+        bins_spec=risr_bins,
         color=_PALETTE[0],
         empty_text=f"No events with > {rank} candidates",
     )
@@ -2074,7 +2245,7 @@ def candidate_sensitivity(
         x_title="#Delta M_{#perp} / M_{#perp}^{(win)}",
         user_range=mperp_rel_range,
         default_range=(-1.0, 1.0),
-        n_bins=n_bins,
+        bins_spec=mperp_bins,
         color=_PALETTE[2],
         empty_text=f"No events with > {rank} candidates",
     )
@@ -2087,6 +2258,8 @@ def overview(
     *,
     traces: Sequence[Any] | None = None,
     reference_ratio: float | None = None,
+    bins: int | Mapping[str, Any] | None = None,
+    profile_bins: int | Sequence[float] | None = None,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,
@@ -2095,6 +2268,23 @@ def overview(
     dpi: float = 200.0,
 ) -> Any:
     """Render a 2x2 RJR diagnostic overview dashboard in one call.
+
+    Parameters
+    ----------
+    result:
+        Columnar or per-event RJR output.
+    traces:
+        Optional sequence of :class:`hep_rjr.EventTrace` objects to populate the
+        combinatoric margin and boost ladder panels.
+    reference_ratio:
+        Optional horizontal reference ratio on the ISR plateau panel.
+    bins:
+        Optional global bin count ``int`` applied to all four panels, OR a dict of
+        per-panel overrides keyed by ``"plateau"``, ``"margin"``, ``"m_perp"``,
+        ``"angular"``, ``"boost"``, and/or ``"asymmetry"`` (accepting counts or
+        explicit bin-edge sequences).
+    profile_bins:
+        Optional bin count or edge sequence for the ISR plateau median/IQR profile.
 
     Panels:
       - ``(0, 0)``: ``R_ISR`` vs ``pT^ISR`` plateau heatmap + IQR band + median profile.
@@ -2107,6 +2297,42 @@ def overview(
         (when *traces* is ``None``).
     """
     hf = _import_hep_fig()
+    valid_bin_keys = {"plateau", "margin", "m_perp", "angular", "boost", "asymmetry"}
+    if bins is None:
+        b_plateau: Any = (28, 28)
+        b_margin: Any = 26
+        b_mperp: Any = 28
+        b_angular: Any = 24
+        b_boost: Any = 28
+        b_asym: Any = 28
+    elif isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
+        n_all = int(bins)
+        if n_all < 1:
+            raise ValueError(f"bins must be >= 1 (got {bins!r})")
+        b_plateau = (n_all, n_all)
+        b_margin = n_all
+        b_mperp = n_all
+        b_angular = n_all
+        b_boost = n_all
+        b_asym = n_all
+    elif isinstance(bins, Mapping):
+        unknown = set(bins.keys()) - valid_bin_keys
+        if unknown:
+            raise ValueError(
+                f"Unknown overview bins keys {sorted(unknown)!r}; "
+                f"valid keys are {sorted(valid_bin_keys)!r}"
+            )
+        b_plateau = bins.get("plateau", (28, 28))
+        b_margin = bins.get("margin", 26)
+        b_mperp = bins.get("m_perp", 28)
+        b_angular = bins.get("angular", 24)
+        b_boost = bins.get("boost", 28)
+        b_asym = bins.get("asymmetry", 28)
+    else:
+        raise TypeError(
+            "overview bins must be None, an int, or a mapping of panel names to bin specs"
+        )
+
     fig = _make_figure(
         hf,
         experiment=experiment,
@@ -2126,7 +2352,8 @@ def overview(
         p00,
         pt_isr,
         r_isr,
-        bins=(28, 28),
+        bins=b_plateau,
+        profile_bins=profile_bins,
         reference_ratio=reference_ratio,
         compact=True,
     )
@@ -2134,7 +2361,7 @@ def overview(
     # Panel (0, 1): Combinatoric margin (with traces) OR M_perp & gamma_perp (without traces)
     if traces is not None:
         p01.set_title("Combinatoric Decision Margin")
-        _populate_combinatoric_margin(p01, traces, bins=26, compact=True)
+        _populate_combinatoric_margin(p01, traces, bins=b_margin, compact=True)
     else:
         p01.set_title("Transverse Mass & Boost Scale")
         m_perp, gamma_t = _extract_valid_pair(result, "m_perp", "gamma_t")
@@ -2146,8 +2373,13 @@ def overview(
             clamp_min=0.0,
             fallback=(0.0, 500.0),
         )
-        m_edges = np.linspace(m_range[0], m_range[1], 29)
-        p01.set_x_axis(title="M_{#perp} [GeV]", range=m_range)
+        m_edges, eff_m_range = _resolve_1d_edges(
+            b_mperp,
+            None if _is_edge_sequence(b_mperp) else m_range,
+            default_range=m_range,
+            bins_name="bins['m_perp']",
+        )
+        p01.set_x_axis(title="M_{#perp} [GeV]", range=eff_m_range)
         p01.set_y_axis(title="Fraction of events / bin")
         p01.set_grid(x=True, y=True, style="dotted")
 
@@ -2197,14 +2429,19 @@ def overview(
     p10.set_title("Angular Decorrelation")
     has_cos = _has_field(result, "cos_cm") and _has_field(result, "cos_s")
     ang_range = (-1.0, 1.0) if has_cos else (0.0, 1.0)
-    ang_edges = np.linspace(ang_range[0], ang_range[1], 25)
+    ang_edges, eff_ang_range = _resolve_1d_edges(
+        b_angular,
+        None if _is_edge_sequence(b_angular) else ang_range,
+        default_range=ang_range,
+        bins_name="bins['angular']",
+    )
     if has_cos:
         ang_x_title = "cos#theta  or  #Delta#phi / #pi"
     elif _has_field(result, "dphi_cm_i"):
         ang_x_title = "#Delta#phi_{CM,I} / #pi"
     else:
         ang_x_title = "#Delta#phi_{MET,V} / #pi"
-    p10.set_x_axis(title=ang_x_title, range=ang_range, label_size=0.028)
+    p10.set_x_axis(title=ang_x_title, range=eff_ang_range, label_size=0.028)
     p10.set_y_axis(title="Probability density")
     p10.set_grid(x=True, y=True, style="dotted")
 
@@ -2223,13 +2460,14 @@ def overview(
 
     max_ang_y = 0.0
     any_ang = False
+    n_ang_sub = max(2, (len(ang_edges) - 1) // 2)
     for idx, (lbl, arr) in enumerate(ang_series):
         if len(arr) == 0:
             continue
         any_ang = True
         if lbl.startswith("#Delta#phi") and has_cos:
             # Plot Delta phi / pi on its native [0, 1] support inside [-1, 1]
-            sub_edges = np.linspace(0.0, 1.0, 13)
+            sub_edges = np.linspace(0.0, 1.0, n_ang_sub + 1)
             dens, _ = np.histogram(arr, bins=sub_edges, density=True)
             # Scale by 0.5 so uniform on [0, 1] aligns visually with uniform on [-1, 1] (0.5)
             dens = 0.5 * dens
@@ -2288,7 +2526,7 @@ def overview(
                 else:
                     non_lab = [f for f in avail_names if f.upper() != "LAB"]
                     boost_frames = tuple(non_lab[:4])
-        _populate_boost_ladder(p11, traces, frames=boost_frames, bins=28, compact=True)
+        _populate_boost_ladder(p11, traces, frames=boost_frames, bins=b_boost, compact=True)
     else:
         if _has_field(result, "m_x2a") and _has_field(result, "m_x2b"):
             ma, mb = _extract_valid_pair(result, "m_x2a", "m_x2b")
@@ -2306,8 +2544,13 @@ def overview(
         asym = (ma[pos] - mb[pos]) / denom[pos] if np.any(pos) else np.empty(0, dtype=np.float64)
 
         p11.set_title("Hemisphere Mass Asymmetry")
-        a_edges = np.linspace(-1.0, 1.0, 29)
-        p11.set_x_axis(title=asym_x_title, range=(-1.0, 1.0), label_size=0.028)
+        a_edges, eff_a_range = _resolve_1d_edges(
+            b_asym,
+            None if _is_edge_sequence(b_asym) else (-1.0, 1.0),
+            default_range=(-1.0, 1.0),
+            bins_name="bins['asymmetry']",
+        )
+        p11.set_x_axis(title=asym_x_title, range=eff_a_range, label_size=0.028)
         p11.set_y_axis(title="Fraction of events / bin")
         p11.set_grid(x=True, y=True, style="dotted")
         p11.add_vline(0.0, color="#BD1F01", style="dashed", width=1.5, zorder=7.0)
