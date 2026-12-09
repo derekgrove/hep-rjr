@@ -2799,7 +2799,7 @@ class TestRuntimeVsStubAndPackagingConsistency(unittest.TestCase):
     def test_packaging_metadata_and_notices(self):
         import pathlib
 
-        py_root = pathlib.Path(hep_rjr.__file__).resolve().parents[2]
+        py_root = pathlib.Path(__file__).resolve().parents[1]
         pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertNotIn("Operating System :: OS Independent", pyproject)
         self.assertIn("Operating System :: POSIX :: Linux", pyproject)

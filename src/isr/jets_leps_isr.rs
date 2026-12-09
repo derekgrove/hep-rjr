@@ -1859,8 +1859,8 @@ pub(crate) fn reconstruct_t0_tree_in_place(
     ws.state_la.clear();
     ws.state_lb.clear();
     if collect_records {
-        for g in 0..4 {
-            ws.tree.assembly_orig_indices[g].clear();
+        for indices in &mut ws.tree.assembly_orig_indices {
+            indices.clear();
         }
     }
 
@@ -2133,7 +2133,6 @@ pub(crate) fn compute_t0_observables_into(
     // Build relabeled index lists & counts in input index order, reusing `out`'s buffers.
     let nj = input.jets.len();
     let nl = input.leptons.len();
-    let has_btag = !input.jet_is_btag.is_empty();
 
     out.index_jet_isr.clear();
     out.index_jet_s.clear();
@@ -2150,7 +2149,7 @@ pub(crate) fn compute_t0_observables_into(
 
     let mut s_pos = 0usize;
     for i in 0..nj {
-        let is_b = has_btag && input.jet_is_btag[i];
+        let is_b = input.jet_is_btag.get(i).copied().unwrap_or(false);
         if ((isr_mask >> i) & 1) == 0 {
             out.index_jet_isr.push(i);
             if is_b {

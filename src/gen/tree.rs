@@ -656,23 +656,24 @@ impl GenTreeBuilder {
                         .sum()
                 };
                 match spec {
-                    MomentumSpec::Fixed(m) => {
-                        if m + MASS_THRESHOLD_EPS < child_min || m > ecm + MASS_THRESHOLD_EPS {
-                            return Err(RjrError::InvalidConfiguration {
-                                message: format!(
-                                    "pp_invariant_mass Fixed({m}) outside feasible range [{child_min}, {ecm}]"
-                                ),
-                            });
-                        }
+                    MomentumSpec::Fixed(m)
+                        if m + MASS_THRESHOLD_EPS < child_min || m > ecm + MASS_THRESHOLD_EPS =>
+                    {
+                        return Err(RjrError::InvalidConfiguration {
+                            message: format!(
+                                "pp_invariant_mass Fixed({m}) outside feasible range [{child_min}, {ecm}]"
+                            ),
+                        });
                     }
-                    MomentumSpec::Uniform { min, max } => {
-                        if max + MASS_THRESHOLD_EPS < child_min || min > ecm + MASS_THRESHOLD_EPS {
-                            return Err(RjrError::InvalidConfiguration {
-                                message: format!(
-                                    "pp_invariant_mass Uniform[{min}, {max}] does not intersect feasible range [{child_min}, {ecm}]"
-                                ),
-                            });
-                        }
+                    MomentumSpec::Uniform { min, max }
+                        if max + MASS_THRESHOLD_EPS < child_min
+                            || min > ecm + MASS_THRESHOLD_EPS =>
+                    {
+                        return Err(RjrError::InvalidConfiguration {
+                            message: format!(
+                                "pp_invariant_mass Uniform[{min}, {max}] does not intersect feasible range [{child_min}, {ecm}]"
+                            ),
+                        });
                     }
                     _ => {}
                 }

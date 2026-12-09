@@ -1179,10 +1179,7 @@ impl CombinatoricSolveContext<'_> {
                 Err(e) => return Err(e),
             }
         }
-        if !validate_object_constraints(self.j, self.store) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(validate_object_constraints(self.j, self.store))
     }
 
     /// Returns a read-only [`CombinatoricRuleContext`] reflecting the most recent
@@ -1522,8 +1519,8 @@ impl Jigsaw {
         }
         if self.is_invisible() {
             let n_vis = self.n_vis_slots();
-            for i in 0..n_vis {
-                if self.dep_frames[i].is_empty() {
+            for slot in self.dep_frames.iter().take(n_vis) {
+                if slot.is_empty() {
                     return false;
                 }
             }
@@ -2759,8 +2756,8 @@ fn exec_min_masses_sq_inv(
     let mut vis = FourVector::ZERO;
     let mut p_vis = Vec::with_capacity(n_pairs);
     let mut n_nonzero = 0usize;
-    for i in 0..n_pairs {
-        let pv = store.sum_four_vectors(&j.dep_states[i]);
+    for dep_slot in j.dep_states.iter().take(n_pairs) {
+        let pv = store.sum_four_vectors(dep_slot);
         vis += pv;
         if pv.e > EMPTY_SIDE_ENERGY {
             n_nonzero += 1;
@@ -2882,8 +2879,8 @@ fn exec_min_mass_diff_inv(
     let mut vis = FourVector::ZERO;
     let mut p_vis = Vec::with_capacity(n_pairs);
     let mut n_nonzero = 0usize;
-    for i in 0..n_pairs {
-        let pv = store.sum_four_vectors(&j.dep_states[i]);
+    for dep_slot in j.dep_states.iter().take(n_pairs) {
+        let pv = store.sum_four_vectors(dep_slot);
         vis += pv;
         if pv.e > EMPTY_SIDE_ENERGY {
             n_nonzero += 1;
@@ -3057,8 +3054,8 @@ fn exec_max_prob_bw_inv(
     let mut vis = FourVector::ZERO;
     let mut p_vis = Vec::with_capacity(n_pairs);
     let mut n_nonzero = 0usize;
-    for i in 0..n_pairs {
-        let pv = store.sum_four_vectors(&j.dep_states[i]);
+    for dep_slot in j.dep_states.iter().take(n_pairs) {
+        let pv = store.sum_four_vectors(dep_slot);
         vis += pv;
         if pv.e > EMPTY_SIDE_ENERGY {
             n_nonzero += 1;
@@ -3280,14 +3277,9 @@ fn assign_degenerate_branch_a(
         store,
     ));
     store.set_four_vector(j.child_states[0], FourVector::from_vect_m(inv.vect(), m0));
-    for i in 1..n_pairs {
-        let mi = clamp_nonneg(state_minimum_mass(
-            j.child_states[i],
-            frames,
-            jigsaws,
-            store,
-        ));
-        store.set_four_vector(j.child_states[i], FourVector::from_vect_m(Vec3::ZERO, mi));
+    for &csid in j.child_states.iter().take(n_pairs).skip(1) {
+        let mi = clamp_nonneg(state_minimum_mass(csid, frames, jigsaws, store));
+        store.set_four_vector(csid, FourVector::from_vect_m(Vec3::ZERO, mi));
     }
 }
 
@@ -3308,14 +3300,9 @@ fn assign_degenerate_branch_b(
     ));
     let p0 = FourVector::from_vect_m(inv_cm.vect(), m0).boost(boost_cm);
     store.set_four_vector(j.child_states[0], p0);
-    for i in 1..n_pairs {
-        let mi = clamp_nonneg(state_minimum_mass(
-            j.child_states[i],
-            frames,
-            jigsaws,
-            store,
-        ));
-        store.set_four_vector(j.child_states[i], FourVector::from_vect_m(Vec3::ZERO, mi));
+    for &csid in j.child_states.iter().take(n_pairs).skip(1) {
+        let mi = clamp_nonneg(state_minimum_mass(csid, frames, jigsaws, store));
+        store.set_four_vector(csid, FourVector::from_vect_m(Vec3::ZERO, mi));
     }
 }
 

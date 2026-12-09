@@ -433,9 +433,9 @@ pub(crate) fn apply_optimal_rotation(p_vis: &[FourVector], p_inv: &mut [FourVect
     for p in 0..n {
         let inv_a = [p_inv[p].px, p_inv[p].py, p_inv[p].pz];
         let vis_a = [p_vis[p].px, p_vis[p].py, p_vis[p].pz];
-        for i in 0..3 {
-            for j in 0..3 {
-                h[i][j] += inv_a[j] * vis_a[i];
+        for (row, &vi) in h.iter_mut().zip(&vis_a) {
+            for (cell, &ij) in row.iter_mut().zip(&inv_a) {
+                *cell += ij * vi;
             }
         }
     }
@@ -443,9 +443,9 @@ pub(crate) fn apply_optimal_rotation(p_vis: &[FourVector], p_inv: &mut [FourVect
     let (u, _s, v) = svd_3x3(h);
     // R = V * U^T, applied as R^T * p_inv = U * V^T * p_inv
     let mut r = [[0.0_f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            r[i][j] = v[i][0] * u[j][0] + v[i][1] * u[j][1] + v[i][2] * u[j][2];
+    for (r_row, v_row) in r.iter_mut().zip(&v) {
+        for (cell, u_row) in r_row.iter_mut().zip(&u) {
+            *cell = v_row[0] * u_row[0] + v_row[1] * u_row[1] + v_row[2] * u_row[2];
         }
     }
 
@@ -466,9 +466,9 @@ pub(crate) fn apply_optimal_rotation(p_vis: &[FourVector], p_inv: &mut [FourVect
 /// cyclic Jacobi eigendecomposition of `H^T H`.
 pub(crate) fn svd_3x3(h: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [f64; 3], [[f64; 3]; 3]) {
     let mut a = [[0.0_f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            a[i][j] = h[0][i] * h[0][j] + h[1][i] * h[1][j] + h[2][i] * h[2][j];
+    for (i, a_row) in a.iter_mut().enumerate() {
+        for (j, cell) in a_row.iter_mut().enumerate() {
+            *cell = h[0][i] * h[0][j] + h[1][i] * h[1][j] + h[2][i] * h[2][j];
         }
     }
 
@@ -700,8 +700,8 @@ pub(crate) fn optimize_angles_3d<F: Fn(f64, f64, f64) -> f64>(f: F) -> [f64; 3] 
 
         let mut centroid = [0.0_f64; 3];
         for &idx in &order[0..3] {
-            for d in 0..3 {
-                centroid[d] += simplex[idx][d] / 3.0;
+            for (c, &s) in centroid.iter_mut().zip(&simplex[idx]) {
+                *c += s / 3.0;
             }
         }
 

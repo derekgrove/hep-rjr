@@ -528,8 +528,8 @@ impl Group {
 
                 // Allocate or reset child states for this jigsaw.
                 let mut child_sids = Vec::with_capacity(n_children);
-                for c in 0..n_children {
-                    let c_frames = jigsaws[jid.0].child_frames[c].clone();
+                let child_frames_list = jigsaws[jid.0].child_frames.clone();
+                for (c, c_frames) in child_frames_list.into_iter().take(n_children).enumerate() {
                     let c_sid = store.allocate(format!("{j_name}_{c}"), state_kind);
                     let c_state = store.get_mut(c_sid);
                     c_state.parent_jigsaw = Some(jid);

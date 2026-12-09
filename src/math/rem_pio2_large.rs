@@ -66,11 +66,9 @@ pub(super) fn rem_pio2_large(x: &[f64], y: &mut [f64], e0: i32, prec: usize) -> 
     let jv = jv as usize;
 
     /* set up f[0] to f[jx+jk] where f[jx+jk] = ipio2[jv+jk] */
-    let mut j = (jv as i32) - (jx as i32);
     let m = jx + jk;
-    for slot in f.iter_mut().take(m + 1) {
+    for (j, slot) in ((jv as i32) - (jx as i32)..).zip(f.iter_mut().take(m + 1)) {
         *slot = if j < 0 { 0. } else { IPIO2[j as usize] as f64 };
-        j += 1;
     }
 
     /* compute q[0], q[1], ... q[jk] */
