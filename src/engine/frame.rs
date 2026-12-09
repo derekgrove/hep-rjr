@@ -5,14 +5,25 @@
 
 use core::f64::consts::PI;
 use core::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::engine::group::{CombinatoricGroup, Group, GroupId, InvisibleGroup};
-use crate::engine::jigsaw::{initialize_all_jigsaws, Jigsaw, JigsawId, JigsawKind};
-use crate::engine::state::{StateId, StateKind, StateStore};
+use crate::engine::jigsaw::{
+    initialize_all_jigsaws, validate_jigsaw_kind, CombinatoricRule, CombinatoricRuleHandle,
+    CombinatoricSearchMode, InvisibleRule, InvisibleRuleHandle, Jigsaw, JigsawId, JigsawKind,
+    DEFAULT_MAX_COMBINATORIC_TRIALS,
+};
+#[cfg(feature = "serde")]
+use crate::engine::jigsaw::{
+    kind_is_invisible, kind_n_children, kind_n_dep_slots, JigsawKindWire, RuleRegistry,
+};
+use crate::engine::state::{Charge, StateId, StateKind, StateStore};
 use crate::error::RjrError;
+use crate::kernels::is_valid_boost;
 use crate::lorentz::{FourVector, Vec3};
 
 /// Minimum invariant mass required for a non-terminal frame to define a rest
@@ -22,6 +33,12 @@ pub(crate) const MIN_BOOSTABLE_MASS: f64 = 1e-5;
 /// Minimum stored energy required for `GetFourVector` to return a non-zero
 /// four-vector (`RestFrame.cc:468`).
 pub(crate) const MIN_FRAME_ENERGY: f64 = 1e-8;
+
+static NEXT_TREE_UID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_tree_uid() -> u64 {
+    NEXT_TREE_UID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Opaque identifier for a frame inside a [`LabTree`] or [`SolvedTree`](crate::engine::solve::SolvedTree).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,6 +54,7 @@ impl fmt::Display for FrameId {
 /// Kind of a reconstruction rest frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum FrameKind {
     /// Root laboratory frame (`LabRecoFrame`).
     Lab,
@@ -76,32 +94,207 @@ impl FrameKind {
     }
 }
 
-/// Static specification of a frame within a [`LabTree`].
+/// Internal static specification of a frame within a [`LabTree`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct FrameSpec {
-    /// Unique frame identifier.
+pub(crate) struct FrameSpec {
     pub id: FrameId,
-    /// Frame name (e.g. `"LAB"`, `"CM"`, `"X2a"`).
     pub name: String,
-    /// Display title.
     pub title: String,
-    /// Frame classification.
     pub kind: FrameKind,
-    /// Parent frame (`None` for the `Lab` root).
     pub parent: Option<FrameId>,
-    /// Ordered child frames.
     pub children: Vec<FrameId>,
-    /// Owning group (for grouped `Visible` or `Invisible` frames).
     pub group: Option<GroupId>,
-    /// Minimum mass constraint for `Invisible` frames (default `0.0`; negative
-    /// values stored as `-1.0` for tachyonic `ContraBoost` semantics).
     pub min_mass: f64,
-    /// Electric charge for ungrouped `Visible` frames (default `0`).
-    pub charge: i32,
-    /// Ordered child states parallel to [`Self::children`]
-    /// (`ReconstructionFrame::m_ChildStates`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub charge: Charge,
     pub child_states: Vec<Vec<StateId>>,
+}
+
+/// Read-only view of a static frame inside a [`LabTree`].
+#[derive(Debug, Clone, Copy)]
+pub struct FrameInfo<'a>(&'a FrameSpec);
+
+impl<'a> FrameInfo<'a> {
+    /// Unique frame identifier.
+    #[inline]
+    pub fn id(&self) -> FrameId {
+        self.0.id
+    }
+
+    /// Frame name (e.g. `"LAB"`, `"CM"`, `"X2a"`).
+    #[inline]
+    pub fn name(&self) -> &'a str {
+        &self.0.name
+    }
+
+    /// Frame display title.
+    #[inline]
+    pub fn title(&self) -> &'a str {
+        &self.0.title
+    }
+
+    /// Frame classification.
+    #[inline]
+    pub fn kind(&self) -> FrameKind {
+        self.0.kind
+    }
+
+    /// Parent frame (`None` for the `Lab` root).
+    #[inline]
+    pub fn parent(&self) -> Option<FrameId> {
+        self.0.parent
+    }
+
+    /// Ordered child frame identifiers.
+    #[inline]
+    pub fn children(&self) -> &'a [FrameId] {
+        &self.0.children
+    }
+
+    /// Owning group identifier (for grouped `Visible` or `Invisible` frames).
+    #[inline]
+    pub fn group(&self) -> Option<GroupId> {
+        self.0.group
+    }
+
+    /// Minimum mass constraint for `Invisible` frames.
+    #[inline]
+    pub fn min_mass(&self) -> f64 {
+        self.0.min_mass
+    }
+
+    /// Static electric charge configured for ungrouped `Visible` frames.
+    #[inline]
+    pub fn charge(&self) -> Charge {
+        self.0.charge
+    }
+}
+
+/// Read-only view of a configured jigsaw inside a [`LabTree`].
+#[derive(Debug, Clone, Copy)]
+pub struct JigsawInfo<'a>(&'a Jigsaw);
+
+impl<'a> JigsawInfo<'a> {
+    /// Unique jigsaw identifier.
+    #[inline]
+    pub fn id(&self) -> JigsawId {
+        self.0.id
+    }
+
+    /// Jigsaw name.
+    #[inline]
+    pub fn name(&self) -> &'a str {
+        &self.0.name
+    }
+
+    /// Jigsaw display title.
+    #[inline]
+    pub fn title(&self) -> &'a str {
+        &self.0.title
+    }
+
+    /// Owning group identifier.
+    #[inline]
+    pub fn group(&self) -> GroupId {
+        self.0.group
+    }
+
+    /// Jigsaw algorithm variant and parameters.
+    #[inline]
+    pub fn kind(&self) -> &'a JigsawKind {
+        &self.0.kind
+    }
+
+    /// Returns `true` if this is an invisible jigsaw.
+    #[inline]
+    pub fn is_invisible(&self) -> bool {
+        self.0.is_invisible()
+    }
+
+    /// Returns `true` if this is a combinatoric jigsaw.
+    #[inline]
+    pub fn is_combinatoric(&self) -> bool {
+        self.0.is_combinatoric()
+    }
+
+    /// Returns `true` if this combinatoric jigsaw projects states transversely.
+    #[inline]
+    pub fn is_transverse(&self) -> bool {
+        self.0.is_transverse()
+    }
+
+    /// Unit transverse projection axis.
+    #[inline]
+    pub fn transverse_axis(&self) -> Vec3 {
+        self.0.transverse_axis()
+    }
+
+    /// Output child frame sets per slot.
+    #[inline]
+    pub fn child_frames(&self) -> &'a [Vec<FrameId>] {
+        &self.0.child_frames
+    }
+
+    /// Input dependency frame sets per slot.
+    #[inline]
+    pub fn dep_frames(&self) -> &'a [Vec<FrameId>] {
+        &self.0.dep_frames
+    }
+
+    /// All dependency jigsaws scheduled upstream of this jigsaw.
+    #[inline]
+    pub fn dependency_jigsaws(&self) -> &'a [JigsawId] {
+        &self.0.dependency_jigsaws
+    }
+
+    /// Nested jigsaws executed inside each combinatoric trial of this jigsaw.
+    #[inline]
+    pub fn execute_jigsaws(&self) -> &'a [JigsawId] {
+        &self.0.execute_jigsaws
+    }
+
+    /// Minimum element counts per combinatoric output slot.
+    #[inline]
+    pub fn min_for_child(&self) -> &'a [usize] {
+        &self.0.min_for_child
+    }
+
+    /// Exclusive flags per combinatoric output slot.
+    #[inline]
+    pub fn excl_for_child(&self) -> &'a [bool] {
+        &self.0.excl_for_child
+    }
+
+    /// Optional electric charge constraints per combinatoric output slot.
+    #[inline]
+    pub fn charge_for_child(&self) -> &'a [Option<Charge>] {
+        &self.0.charge_for_child
+    }
+
+    /// Optional electric charge constraints per combinatoric object slot.
+    #[inline]
+    pub fn charge_for_object(&self) -> &'a [Option<Charge>] {
+        &self.0.charge_for_object
+    }
+
+    /// Required tag bitmasks per combinatoric output slot.
+    #[inline]
+    pub fn required_tags_for_child(&self) -> &'a [u64] {
+        &self.0.required_tags_for_child
+    }
+
+    /// Forbidden tag bitmasks per combinatoric output slot.
+    #[inline]
+    pub fn forbidden_tags_for_child(&self) -> &'a [u64] {
+        &self.0.forbidden_tags_for_child
+    }
+
+    /// Combinatoric search strategy (`Exhaustive` or `Beam`).
+    #[inline]
+    pub fn search_mode(&self) -> CombinatoricSearchMode {
+        self.0.search_mode
+    }
 }
 
 /// Fluent builder for constructing and validating a general composable
@@ -112,6 +305,7 @@ pub struct TreeBuilder {
     frames: Vec<FrameSpec>,
     groups: Vec<Group>,
     jigsaws: Vec<Jigsaw>,
+    max_combinatoric_trials: usize,
 }
 
 impl TreeBuilder {
@@ -129,7 +323,7 @@ impl TreeBuilder {
             children: Vec::new(),
             group: None,
             min_mass: 0.0,
-            charge: 0,
+            charge: Charge::ZERO,
             child_states: Vec::new(),
         };
         Self {
@@ -137,6 +331,7 @@ impl TreeBuilder {
             frames: vec![root],
             groups: Vec::new(),
             jigsaws: Vec::new(),
+            max_combinatoric_trials: DEFAULT_MAX_COMBINATORIC_TRIALS,
         }
     }
 
@@ -146,7 +341,22 @@ impl TreeBuilder {
         self.lab_frame
     }
 
-    /// Adds a child frame of the given `kind` under `parent`.
+    /// Configures the maximum combinatoric search space (`n_comb^n_input`) allowed
+    /// per exhaustive combinatoric jigsaw call (defaults to
+    /// [`DEFAULT_MAX_COMBINATORIC_TRIALS`]).
+    pub fn set_max_combinatoric_trials(
+        &mut self,
+        max_trials: usize,
+    ) -> Result<&mut Self, RjrError> {
+        if max_trials == 0 {
+            return Err(RjrError::InvalidConfiguration {
+                message: "max_combinatoric_trials must be >= 1".to_owned(),
+            });
+        }
+        self.max_combinatoric_trials = max_trials;
+        Ok(self)
+    }
+
     fn add_frame(
         &mut self,
         name: impl Into<String>,
@@ -182,7 +392,7 @@ impl TreeBuilder {
             children: Vec::new(),
             group: None,
             min_mass: 0.0,
-            charge: 0,
+            charge: Charge::ZERO,
             child_states: Vec::new(),
         });
         self.frames[parent.0].children.push(id);
@@ -248,6 +458,11 @@ impl TreeBuilder {
         frame: FrameId,
         min_mass: f64,
     ) -> Result<&mut Self, RjrError> {
+        if !min_mass.is_finite() {
+            return Err(RjrError::InvalidConfiguration {
+                message: format!("invisible minimum mass must be finite, got {min_mass}"),
+            });
+        }
         let f = self
             .frames
             .get_mut(frame.0)
@@ -270,11 +485,11 @@ impl TreeBuilder {
         Ok(self)
     }
 
-    /// Sets the electric charge of a [`FrameKind::Visible`] frame.
+    /// Sets the electric charge of a [`FrameKind::Visible`] frame (accepts `i32` or [`Charge`]).
     pub fn set_visible_charge(
         &mut self,
         frame: FrameId,
-        charge: i32,
+        charge: impl Into<Charge>,
     ) -> Result<&mut Self, RjrError> {
         let f = self
             .frames
@@ -285,7 +500,7 @@ impl TreeBuilder {
                 message: format!("cannot set charge on non-visible frame '{}'", f.name),
             });
         }
-        f.charge = charge;
+        f.charge = charge.into();
         Ok(self)
     }
 
@@ -411,6 +626,7 @@ impl TreeBuilder {
         group: GroupId,
         kind: JigsawKind,
     ) -> Result<JigsawId, RjrError> {
+        validate_jigsaw_kind(&kind)?;
         let g = self
             .groups
             .get_mut(group.0)
@@ -460,11 +676,18 @@ impl TreeBuilder {
     }
 
     /// Configures the longitudinal axis of a [`JigsawKind::SetRapidityInv`] jigsaw.
+    /// Rejects zero or non-finite axes with [`RjrError::InvalidConfiguration`].
     pub fn set_rapidity_axis(
         &mut self,
         jigsaw: JigsawId,
         axis: Vec3,
     ) -> Result<&mut Self, RjrError> {
+        let mag = axis.mag();
+        if !(mag.is_finite() && mag > 0.0) {
+            return Err(RjrError::InvalidConfiguration {
+                message: "rapidity axis must be finite and non-zero".to_owned(),
+            });
+        }
         let j = self
             .jigsaws
             .get_mut(jigsaw.0)
@@ -481,18 +704,13 @@ impl TreeBuilder {
     }
 
     /// Adds a [`JigsawKind::MinMassesSqInv`] jigsaw with `n_pairs` `(visible, invisible)`
-    /// pairs to invisible group `group`.
+    /// pairs (`2..=MAX_JIGSAW_SLOTS`) to invisible group `group`.
     pub fn add_min_masses_sq_inv_jigsaw(
         &mut self,
         name: impl Into<String>,
         group: GroupId,
         n_pairs: usize,
     ) -> Result<JigsawId, RjrError> {
-        if n_pairs < 2 {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("MinMassesSqInvJigsaw requires n_pairs >= 2, got {n_pairs}"),
-            });
-        }
         self.add_jigsaw_inner(name, group, JigsawKind::MinMassesSqInv { n_pairs })
     }
 
@@ -513,16 +731,41 @@ impl TreeBuilder {
         group: GroupId,
         n_cb: usize,
     ) -> Result<JigsawId, RjrError> {
-        if n_cb < 1 {
-            return Err(RjrError::InvalidConfiguration {
-                message: "CombinedCBInvJigsaw requires n_cb >= 1".to_owned(),
-            });
-        }
         self.add_jigsaw_inner(name, group, JigsawKind::CombinedCBInv { n_cb })
     }
 
-    /// Adds a [`JigsawKind::MinMassesSqComb`] jigsaw with `n_comb` partitions and
-    /// `n_mass` object mass slots to combinatoric group `group`.
+    /// Adds a [`JigsawKind::MinMassDiffInv`] jigsaw (`RestFrames::MinMassDiffInvJigsaw`)
+    /// with `n_pairs` `(visible, invisible)` pairs (`2..=MAX_JIGSAW_SLOTS`).
+    pub fn add_min_mass_diff_inv_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        n_pairs: usize,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(name, group, JigsawKind::MinMassDiffInv { n_pairs })
+    }
+
+    /// Adds a [`JigsawKind::MaxProbBreitWignerInv`] jigsaw
+    /// (`RestFrames::MaxProbBreitWignerInvJigsaw`) maximizing `prod_i BW(M_i; pole_masses[i], widths[i])`.
+    pub fn add_max_prob_bw_inv_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        pole_masses: Vec<f64>,
+        widths: Vec<f64>,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::MaxProbBreitWignerInv {
+                pole_masses,
+                widths,
+            },
+        )
+    }
+
+    /// Adds a [`JigsawKind::MinMassesSqComb`] jigsaw with `n_comb` partitions (`>= 2`)
+    /// and `n_mass` object mass slots (`>= 1`) to combinatoric group `group`.
     pub fn add_min_masses_sq_comb_jigsaw(
         &mut self,
         name: impl Into<String>,
@@ -530,13 +773,6 @@ impl TreeBuilder {
         n_comb: usize,
         n_mass: usize,
     ) -> Result<JigsawId, RjrError> {
-        if n_comb < 1 || n_mass < 1 {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "MinMassesSqCombJigsaw requires n_comb >= 1 and n_mass >= 1, got ({n_comb}, {n_mass})"
-                ),
-            });
-        }
         self.add_jigsaw_inner(
             name,
             group,
@@ -565,6 +801,169 @@ impl TreeBuilder {
         )
     }
 
+    /// Adds a [`JigsawKind::MinMassChi2Comb`] jigsaw (`RestFrames::MinMassChi2CombJigsaw`)
+    /// minimizing `sum_i ((M_i - pole_masses[i]) / sigmas[i])^2`.
+    pub fn add_min_mass_chi2_comb_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        n_comb: usize,
+        n_mass: usize,
+        pole_masses: Vec<f64>,
+        sigmas: Vec<f64>,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::MinMassChi2Comb {
+                n_comb,
+                n_mass,
+                pole_masses,
+                sigmas,
+                transverse: false,
+                transverse_axis: Vec3::Z_AXIS,
+            },
+        )
+    }
+
+    /// Adds a [`JigsawKind::MinMassDiffComb`] jigsaw (`RestFrames::MinMassDiffCombJigsaw`)
+    /// minimizing `sum_{i<j} (M_i - M_j)^2`.
+    pub fn add_min_mass_diff_comb_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        n_comb: usize,
+        n_mass: usize,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::MinMassDiffComb {
+                n_comb,
+                n_mass,
+                transverse: false,
+                transverse_axis: Vec3::Z_AXIS,
+            },
+        )
+    }
+
+    /// Adds a [`JigsawKind::MaxProbBreitWignerComb`] jigsaw
+    /// (`RestFrames::MaxProbBreitWignerCombJigsaw`) minimizing
+    /// `sum_i ln((M_i^2 - pole_masses[i]^2)^2 + pole_masses[i]^2 * widths[i]^2)`.
+    pub fn add_max_prob_bw_comb_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        n_comb: usize,
+        n_mass: usize,
+        pole_masses: Vec<f64>,
+        widths: Vec<f64>,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::MaxProbBreitWignerComb {
+                n_comb,
+                n_mass,
+                pole_masses,
+                widths,
+                transverse: false,
+                transverse_axis: Vec3::Z_AXIS,
+            },
+        )
+    }
+
+    /// Adds a user-defined [`InvisibleRule`] jigsaw to invisible group `group`.
+    pub fn add_invisible_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        rule: impl InvisibleRule + 'static,
+    ) -> Result<JigsawId, RjrError> {
+        let rule_name = rule.rule_name().map(str::to_owned);
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::CustomInv {
+                rule_name,
+                rule: InvisibleRuleHandle(Arc::new(rule)),
+            },
+        )
+    }
+
+    /// Adds a user-defined [`InvisibleRule`] jigsaw with an explicit `rule_name`
+    /// for JSON serialization/deserialization via `RuleRegistry` (requires the `serde` feature).
+    pub fn add_named_invisible_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        rule_name: impl Into<String>,
+        rule: impl InvisibleRule + 'static,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::CustomInv {
+                rule_name: Some(rule_name.into()),
+                rule: InvisibleRuleHandle(Arc::new(rule)),
+            },
+        )
+    }
+
+    /// Adds a user-defined combinatoric jigsaw to combinatoric group `group`.
+    ///
+    /// Accepts any [`CombinatoricMetric`](crate::engine::jigsaw::CombinatoricMetric)
+    /// (via blanket impl) or full [`CombinatoricRule`] (including custom `solve()` algorithms).
+    pub fn add_combinatoric_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        rule: impl CombinatoricRule + 'static,
+    ) -> Result<JigsawId, RjrError> {
+        let rule_name = rule.rule_name().map(str::to_owned);
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::CustomComb {
+                rule_name,
+                rule: CombinatoricRuleHandle(Arc::new(rule)),
+                transverse: false,
+                transverse_axis: Vec3::Z_AXIS,
+            },
+        )
+    }
+
+    /// Alias for [`Self::add_combinatoric_jigsaw`], accepting any [`CombinatoricRule`].
+    pub fn add_combinatoric_rule(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        rule: impl CombinatoricRule + 'static,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_combinatoric_jigsaw(name, group, rule)
+    }
+
+    /// Adds a user-defined [`CombinatoricRule`] jigsaw with an explicit `rule_name`
+    /// for JSON serialization/deserialization via `RuleRegistry` (requires the `serde` feature).
+    pub fn add_named_combinatoric_jigsaw(
+        &mut self,
+        name: impl Into<String>,
+        group: GroupId,
+        rule_name: impl Into<String>,
+        rule: impl CombinatoricRule + 'static,
+    ) -> Result<JigsawId, RjrError> {
+        self.add_jigsaw_inner(
+            name,
+            group,
+            JigsawKind::CustomComb {
+                rule_name: Some(rule_name.into()),
+                rule: CombinatoricRuleHandle(Arc::new(rule)),
+                transverse: false,
+                transverse_axis: Vec3::Z_AXIS,
+            },
+        )
+    }
+
     /// Adds all visible descendants of `frame` to visible dependency slot `slot`
     /// of invisible jigsaw `jigsaw` (`InvisibleJigsaw::AddVisibleFrame`).
     pub fn add_inv_visible_frame(
@@ -587,6 +986,40 @@ impl TreeBuilder {
             });
         }
         for f in vis {
+            j.add_dep_frame(f, slot);
+        }
+        Ok(self)
+    }
+
+    /// Adds all visible AND invisible descendants of `frame` to dependency slot `slot`
+    /// of invisible jigsaw `jigsaw` (`Jigsaw::AddDependancyFrame`), allowing custom
+    /// invisible rules to depend on frames from another invisible group as well as
+    /// visible frames.
+    pub fn add_inv_dependency_frame(
+        &mut self,
+        jigsaw: JigsawId,
+        frame: FrameId,
+        slot: usize,
+    ) -> Result<&mut Self, RjrError> {
+        let mut all = self.visible_descendants(frame)?;
+        for f in self.invisible_descendants(frame)? {
+            if !all.contains(&f) {
+                all.push(f);
+            }
+        }
+        let j = self
+            .jigsaws
+            .get_mut(jigsaw.0)
+            .ok_or(RjrError::UnknownJigsaw { id: jigsaw.0 })?;
+        if !j.is_invisible() || slot >= j.n_vis_slots() {
+            return Err(RjrError::InvalidConfiguration {
+                message: format!(
+                    "invalid dependency slot {slot} for invisible jigsaw '{}'",
+                    j.name
+                ),
+            });
+        }
+        for f in all {
             j.add_dep_frame(f, slot);
         }
         Ok(self)
@@ -743,12 +1176,23 @@ impl TreeBuilder {
 
     /// Configures transverse projection mode on a combinatoric jigsaw
     /// (`CombinatoricJigsaw::SetTransverse`, `CombinatoricJigsaw.cc:328-332`).
+    ///
+    /// When `transverse == true`, rejects zero or non-finite axes with
+    /// [`RjrError::InvalidConfiguration`].
     pub fn set_jigsaw_transverse(
         &mut self,
         jigsaw: JigsawId,
         transverse: bool,
         axis: Vec3,
     ) -> Result<&mut Self, RjrError> {
+        if transverse {
+            let mag = axis.mag();
+            if !(mag.is_finite() && mag > 0.0) {
+                return Err(RjrError::InvalidConfiguration {
+                    message: "transverse projection axis must be finite and non-zero".to_owned(),
+                });
+            }
+        }
         let j = self
             .jigsaws
             .get_mut(jigsaw.0)
@@ -762,6 +1206,26 @@ impl TreeBuilder {
             | JigsawKind::MinMassesComb {
                 transverse: t,
                 transverse_axis: a,
+            }
+            | JigsawKind::MinMassChi2Comb {
+                transverse: t,
+                transverse_axis: a,
+                ..
+            }
+            | JigsawKind::MinMassDiffComb {
+                transverse: t,
+                transverse_axis: a,
+                ..
+            }
+            | JigsawKind::MaxProbBreitWignerComb {
+                transverse: t,
+                transverse_axis: a,
+                ..
+            }
+            | JigsawKind::CustomComb {
+                transverse: t,
+                transverse_axis: a,
+                ..
             } => {
                 *t = transverse;
                 if transverse {
@@ -775,12 +1239,13 @@ impl TreeBuilder {
         }
     }
 
-    /// Sets an electric charge constraint on combinatoric child partition `slot`.
+    /// Sets an electric charge constraint on combinatoric child partition `slot`
+    /// (accepts `i32` or [`Charge`]).
     pub fn set_comb_charge(
         &mut self,
         jigsaw: JigsawId,
         slot: usize,
-        charge: i32,
+        charge: impl Into<Charge>,
     ) -> Result<&mut Self, RjrError> {
         let j = self
             .jigsaws
@@ -794,16 +1259,17 @@ impl TreeBuilder {
                 ),
             });
         }
-        j.charge_for_child[slot] = Some(charge);
+        j.charge_for_child[slot] = Some(charge.into());
         Ok(self)
     }
 
-    /// Sets an electric charge constraint on combinatoric object evaluation `slot`.
+    /// Sets an electric charge constraint on combinatoric object evaluation `slot`
+    /// (accepts `i32` or [`Charge`]).
     pub fn set_object_charge(
         &mut self,
         jigsaw: JigsawId,
         slot: usize,
-        charge: i32,
+        charge: impl Into<Charge>,
     ) -> Result<&mut Self, RjrError> {
         let j = self
             .jigsaws
@@ -814,7 +1280,85 @@ impl TreeBuilder {
                 message: format!("invalid object charge slot {slot} on jigsaw '{}'", j.name),
             });
         }
-        j.charge_for_object[slot] = Some(charge);
+        j.charge_for_object[slot] = Some(charge.into());
+        Ok(self)
+    }
+
+    /// Requires that the bitwise OR of object tags assigned to combinatoric output
+    /// partition `slot` contains every bit in `required_tags`.
+    pub fn set_comb_required_tags(
+        &mut self,
+        jigsaw: JigsawId,
+        slot: usize,
+        required_tags: u64,
+    ) -> Result<&mut Self, RjrError> {
+        let j = self
+            .jigsaws
+            .get_mut(jigsaw.0)
+            .ok_or(RjrError::UnknownJigsaw { id: jigsaw.0 })?;
+        if !j.is_combinatoric() || slot >= j.required_tags_for_child.len() {
+            return Err(RjrError::InvalidConfiguration {
+                message: format!(
+                    "invalid combinatoric tag slot {slot} on jigsaw '{}'",
+                    j.name
+                ),
+            });
+        }
+        j.required_tags_for_child[slot] = required_tags;
+        Ok(self)
+    }
+
+    /// Forbids any object carrying any bit in `forbidden_tags` from being assigned
+    /// to combinatoric output partition `slot`.
+    pub fn set_comb_forbidden_tags(
+        &mut self,
+        jigsaw: JigsawId,
+        slot: usize,
+        forbidden_tags: u64,
+    ) -> Result<&mut Self, RjrError> {
+        let j = self
+            .jigsaws
+            .get_mut(jigsaw.0)
+            .ok_or(RjrError::UnknownJigsaw { id: jigsaw.0 })?;
+        if !j.is_combinatoric() || slot >= j.forbidden_tags_for_child.len() {
+            return Err(RjrError::InvalidConfiguration {
+                message: format!(
+                    "invalid combinatoric tag slot {slot} on jigsaw '{}'",
+                    j.name
+                ),
+            });
+        }
+        j.forbidden_tags_for_child[slot] = forbidden_tags;
+        Ok(self)
+    }
+
+    /// Configures the search strategy (`Exhaustive` or `Beam { width }`) of a
+    /// combinatoric jigsaw.
+    pub fn set_comb_search_mode(
+        &mut self,
+        jigsaw: JigsawId,
+        mode: CombinatoricSearchMode,
+    ) -> Result<&mut Self, RjrError> {
+        if let CombinatoricSearchMode::Beam { width } = mode {
+            if width == 0 {
+                return Err(RjrError::InvalidConfiguration {
+                    message: "beam search width must be >= 1".to_owned(),
+                });
+            }
+        }
+        let j = self
+            .jigsaws
+            .get_mut(jigsaw.0)
+            .ok_or(RjrError::UnknownJigsaw { id: jigsaw.0 })?;
+        if !j.is_combinatoric() {
+            return Err(RjrError::InvalidConfiguration {
+                message: format!(
+                    "cannot set combinatoric search mode on invisible jigsaw '{}'",
+                    j.name
+                ),
+            });
+        }
+        j.search_mode = mode;
         Ok(self)
     }
 
@@ -822,7 +1366,8 @@ impl TreeBuilder {
     /// dependencies and nested execution lists, and builds an immutable,
     /// reusable [`LabTree`] (`LabRecoFrame::InitializeTree` + `InitializeAnalysis`).
     pub fn build(mut self) -> Result<LabTree, RjrError> {
-        // 1. Validate tree topology: acyclic, reachable, non-empty non-terminal frames.
+        // 1. Validate tree topology: acyclic, reachable, non-empty non-terminal frames,
+        //    and exactly one Lab child (RestFrames LabFrame.cc:61-66).
         let mut visited = vec![false; self.frames.len()];
         validate_tree_dfs(&self.frames, self.lab_frame, &mut visited)?;
         for (idx, seen) in visited.iter().enumerate() {
@@ -835,6 +1380,12 @@ impl TreeBuilder {
                 });
             }
         }
+        let lab_children = self.frames[self.lab_frame.0].children.len();
+        if lab_children != 1 {
+            return Err(RjrError::InvalidTopology {
+                message: format!("lab frame must have exactly one child, found {lab_children}"),
+            });
+        }
         for f in &self.frames {
             if !f.kind.is_terminal() && f.children.is_empty() {
                 return Err(RjrError::InvalidTopology {
@@ -846,14 +1397,43 @@ impl TreeBuilder {
             }
         }
 
-        // 2. Collect groups in depth-first tree order (ReconstructionFrame.cc:155-160).
+        // 2. Collect groups in depth-first tree order (ReconstructionFrame.cc:155-160)
+        //    and reject empty / unattached groups.
         let mut tree_group_order: Vec<usize> = Vec::new();
         collect_groups_dfs(&self.frames, self.lab_frame, &mut tree_group_order);
+
+        for g in &self.groups {
+            if g.frames().is_empty() || !tree_group_order.contains(&g.id().0) {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("group '{}' has no frames attached in the tree", g.name()),
+                });
+            }
+        }
 
         // 3. Allocate template state store and resolve unknowns in every tree group.
         let mut template_states = StateStore::new();
         for &g_idx in &tree_group_order {
             self.groups[g_idx].resolve_unknowns(&mut self.jigsaws, &mut template_states)?;
+        }
+
+        // Reject orphan/unused jigsaws that did not resolve any group state.
+        for g in &self.groups {
+            if let Some(&unused) = g.unresolved_jigsaws().first() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!(
+                        "jigsaw '{}' on group '{}' does not resolve any state in the tree",
+                        self.jigsaws[unused.0].name,
+                        g.name()
+                    ),
+                });
+            }
+        }
+        for j in &self.jigsaws {
+            if j.parent_state.is_none() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("jigsaw '{}' does not resolve any state in the tree", j.name),
+                });
+            }
         }
 
         // 4. Create ungrouped VisibleStates and verify every Invisible frame has a group
@@ -987,6 +1567,7 @@ impl TreeBuilder {
         }
 
         Ok(LabTree {
+            tree_uid: next_tree_uid(),
             lab_frame: self.lab_frame,
             frames: self.frames,
             groups: self.groups,
@@ -995,6 +1576,7 @@ impl TreeBuilder {
             execution_order,
             template_states,
             ungrouped_visible_states,
+            max_combinatoric_trials: self.max_combinatoric_trials,
         })
     }
 }
@@ -1002,8 +1584,9 @@ impl TreeBuilder {
 /// A validated, initialized, immutable Recursive Jigsaw Reconstruction decay
 /// tree that can evaluate arbitrary events (and is safely shareable across threads).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Deserialize), serde(try_from = "LabTreeRaw"))]
 pub struct LabTree {
+    pub(crate) tree_uid: u64,
     pub(crate) lab_frame: FrameId,
     pub(crate) frames: Vec<FrameSpec>,
     pub(crate) groups: Vec<Group>,
@@ -1012,6 +1595,734 @@ pub struct LabTree {
     pub(crate) execution_order: Vec<JigsawId>,
     pub(crate) template_states: StateStore,
     pub(crate) ungrouped_visible_states: Vec<StateId>,
+    pub(crate) max_combinatoric_trials: usize,
+}
+
+#[cfg(feature = "serde")]
+fn default_max_combinatoric_trials() -> usize {
+    DEFAULT_MAX_COMBINATORIC_TRIALS
+}
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize)]
+struct JigsawRaw {
+    id: JigsawId,
+    name: String,
+    title: String,
+    group: GroupId,
+    kind: JigsawKindWire,
+    child_frames: Vec<Vec<FrameId>>,
+    dep_frames: Vec<Vec<FrameId>>,
+    parent_state: Option<StateId>,
+    child_states: Vec<StateId>,
+    dep_states: Vec<Vec<StateId>>,
+    dependency_jigsaws: Vec<JigsawId>,
+    execute_jigsaws: Vec<JigsawId>,
+    min_for_child: Vec<usize>,
+    excl_for_child: Vec<bool>,
+    min_input_total: usize,
+    excl_input_total: bool,
+    charge_for_child: Vec<Option<Charge>>,
+    charge_for_object: Vec<Option<Charge>>,
+    #[serde(default)]
+    required_tags_for_child: Vec<u64>,
+    #[serde(default)]
+    forbidden_tags_for_child: Vec<u64>,
+    #[serde(default)]
+    search_mode: CombinatoricSearchMode,
+}
+
+#[cfg(feature = "serde")]
+impl JigsawRaw {
+    fn from_jigsaw(j: &Jigsaw) -> Result<Self, String> {
+        Ok(Self {
+            id: j.id,
+            name: j.name.clone(),
+            title: j.title.clone(),
+            group: j.group,
+            kind: JigsawKindWire::from_kind(&j.kind)?,
+            child_frames: j.child_frames.clone(),
+            dep_frames: j.dep_frames.clone(),
+            parent_state: j.parent_state,
+            child_states: j.child_states.clone(),
+            dep_states: j.dep_states.clone(),
+            dependency_jigsaws: j.dependency_jigsaws.clone(),
+            execute_jigsaws: j.execute_jigsaws.clone(),
+            min_for_child: j.min_for_child.clone(),
+            excl_for_child: j.excl_for_child.clone(),
+            min_input_total: j.min_input_total,
+            excl_input_total: j.excl_input_total,
+            charge_for_child: j.charge_for_child.clone(),
+            charge_for_object: j.charge_for_object.clone(),
+            required_tags_for_child: j.required_tags_for_child.clone(),
+            forbidden_tags_for_child: j.forbidden_tags_for_child.clone(),
+            search_mode: j.search_mode,
+        })
+    }
+
+    fn into_jigsaw(self, registry: Option<&RuleRegistry>) -> Result<Jigsaw, RjrError> {
+        let kind = self.kind.into_kind(registry)?;
+        let n_child = kind_n_children(&kind);
+        let req_tags = if self.required_tags_for_child.is_empty() {
+            vec![0; n_child]
+        } else {
+            self.required_tags_for_child
+        };
+        let forb_tags = if self.forbidden_tags_for_child.is_empty() {
+            vec![0; n_child]
+        } else {
+            self.forbidden_tags_for_child
+        };
+        Ok(Jigsaw {
+            id: self.id,
+            name: self.name,
+            title: self.title,
+            group: self.group,
+            kind,
+            child_frames: self.child_frames,
+            dep_frames: self.dep_frames,
+            parent_state: self.parent_state,
+            child_states: self.child_states,
+            dep_states: self.dep_states,
+            dependency_jigsaws: self.dependency_jigsaws,
+            execute_jigsaws: self.execute_jigsaws,
+            min_for_child: self.min_for_child,
+            excl_for_child: self.excl_for_child,
+            min_input_total: self.min_input_total,
+            excl_input_total: self.excl_input_total,
+            charge_for_child: self.charge_for_child,
+            charge_for_object: self.charge_for_object,
+            required_tags_for_child: req_tags,
+            forbidden_tags_for_child: forb_tags,
+            search_mode: self.search_mode,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize)]
+struct LabTreeRaw {
+    lab_frame: FrameId,
+    frames: Vec<FrameSpec>,
+    groups: Vec<Group>,
+    tree_group_order: Vec<usize>,
+    jigsaws: Vec<JigsawRaw>,
+    execution_order: Vec<JigsawId>,
+    template_states: StateStore,
+    ungrouped_visible_states: Vec<StateId>,
+    #[serde(default = "default_max_combinatoric_trials")]
+    max_combinatoric_trials: usize,
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for LabTree {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut raw_jigsaws = Vec::with_capacity(self.jigsaws.len());
+        for j in &self.jigsaws {
+            raw_jigsaws.push(JigsawRaw::from_jigsaw(j).map_err(serde::ser::Error::custom)?);
+        }
+        let raw = LabTreeRaw {
+            lab_frame: self.lab_frame,
+            frames: self.frames.clone(),
+            groups: self.groups.clone(),
+            tree_group_order: self.tree_group_order.clone(),
+            jigsaws: raw_jigsaws,
+            execution_order: self.execution_order.clone(),
+            template_states: self.template_states.clone(),
+            ungrouped_visible_states: self.ungrouped_visible_states.clone(),
+            max_combinatoric_trials: self.max_combinatoric_trials,
+        };
+        raw.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<LabTreeRaw> for LabTree {
+    type Error = RjrError;
+
+    fn try_from(raw: LabTreeRaw) -> Result<Self, Self::Error> {
+        raw.into_lab_tree(None)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl LabTreeRaw {
+    fn into_lab_tree(self, registry: Option<&RuleRegistry>) -> Result<LabTree, RjrError> {
+        let n_frames = self.frames.len();
+        let n_groups = self.groups.len();
+        let n_jigsaws = self.jigsaws.len();
+        let n_states = self.template_states.len();
+
+        if n_frames == 0 || self.lab_frame.0 >= n_frames {
+            return Err(RjrError::InvalidTopology {
+                message: format!(
+                    "invalid lab_frame {} for tree with {n_frames} frames",
+                    self.lab_frame.0
+                ),
+            });
+        }
+        if self.frames[self.lab_frame.0].kind != FrameKind::Lab
+            || self.frames[self.lab_frame.0].parent.is_some()
+        {
+            return Err(RjrError::InvalidTopology {
+                message: "root lab_frame must have FrameKind::Lab and no parent".to_owned(),
+            });
+        }
+        if self.max_combinatoric_trials == 0 {
+            return Err(RjrError::InvalidConfiguration {
+                message: "max_combinatoric_trials must be >= 1".to_owned(),
+            });
+        }
+
+        // Validate every frame record and all FrameId / GroupId / StateId indices.
+        for (idx, f) in self.frames.iter().enumerate() {
+            if f.id != FrameId(idx) {
+                return Err(RjrError::InvalidTopology {
+                    message: format!("frame at index {idx} has mismatched id {}", f.id),
+                });
+            }
+            if !f.min_mass.is_finite() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("frame '{}' has non-finite min_mass", f.name),
+                });
+            }
+            if idx != self.lab_frame.0 {
+                if f.kind == FrameKind::Lab {
+                    return Err(RjrError::InvalidTopology {
+                        message: format!("non-root frame '{}' has FrameKind::Lab", f.name),
+                    });
+                }
+                match f.parent {
+                    Some(p) if p.0 < n_frames => {}
+                    _ => {
+                        return Err(RjrError::InvalidTopology {
+                            message: format!(
+                                "frame '{}' has missing or out-of-range parent",
+                                f.name
+                            ),
+                        });
+                    }
+                }
+            }
+            if f.kind.is_terminal() && !f.children.is_empty() {
+                return Err(RjrError::InvalidTopology {
+                    message: format!("terminal frame '{}' cannot have children", f.name),
+                });
+            }
+            if !f.kind.is_terminal() && f.children.is_empty() {
+                return Err(RjrError::InvalidTopology {
+                    message: format!("non-terminal frame '{}' has no children", f.name),
+                });
+            }
+            if f.child_states.len() != f.children.len() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!(
+                        "frame '{}' child_states len ({}) != children len ({})",
+                        f.name,
+                        f.child_states.len(),
+                        f.children.len()
+                    ),
+                });
+            }
+            for &c in &f.children {
+                if c.0 >= n_frames {
+                    return Err(RjrError::InvalidTopology {
+                        message: format!(
+                            "frame '{}' child id {} out of range ({n_frames})",
+                            f.name, c.0
+                        ),
+                    });
+                }
+                if self.frames[c.0].parent != Some(f.id) {
+                    return Err(RjrError::InvalidTopology {
+                        message: format!(
+                            "frame '{}' child '{}' does not point back to parent",
+                            f.name, self.frames[c.0].name
+                        ),
+                    });
+                }
+            }
+            for slot in &f.child_states {
+                for &sid in slot {
+                    if sid.0 >= n_states {
+                        return Err(RjrError::InvalidConfiguration {
+                            message: format!(
+                                "frame '{}' child state id {} out of range ({n_states})",
+                                f.name, sid.0
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(g) = f.group {
+                if g.0 >= n_groups {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "frame '{}' group id {} out of range ({n_groups})",
+                            f.name, g.0
+                        ),
+                    });
+                }
+            } else if f.kind.is_invisible() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("invisible frame '{}' has no owning group", f.name),
+                });
+            }
+        }
+
+        // Acyclic & reachable from lab_frame, and lab_frame has exactly 1 child.
+        let mut visited = vec![false; n_frames];
+        validate_tree_dfs(&self.frames, self.lab_frame, &mut visited)?;
+        for (idx, &seen) in visited.iter().enumerate() {
+            if !seen {
+                return Err(RjrError::InvalidTopology {
+                    message: format!(
+                        "frame '{}' ({idx}) is unreachable from lab root",
+                        self.frames[idx].name
+                    ),
+                });
+            }
+        }
+        let lab_children = self.frames[self.lab_frame.0].children.len();
+        if lab_children != 1 {
+            return Err(RjrError::InvalidTopology {
+                message: format!("lab frame must have exactly one child, found {lab_children}"),
+            });
+        }
+
+        // Validate groups.
+        for (idx, g) in self.groups.iter().enumerate() {
+            if g.id() != GroupId(idx) {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("group at index {idx} has mismatched id {}", g.id()),
+                });
+            }
+            if g.frames().is_empty() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("group '{}' has no frames", g.name()),
+                });
+            }
+            if let Some(cg) = g.as_combinatoric() {
+                if cg.constraints.len() != cg.frames.len() {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "combinatoric group '{}' constraints len ({}) != frames len ({})",
+                            cg.name,
+                            cg.constraints.len(),
+                            cg.frames.len()
+                        ),
+                    });
+                }
+            }
+            let expected_inv = g.as_invisible().is_some();
+            for &fid in g.frames() {
+                if fid.0 >= n_frames {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("group '{}' frame id {} out of range", g.name(), fid.0),
+                    });
+                }
+                let f = &self.frames[fid.0];
+                if f.group != Some(g.id()) {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "group '{}' references frame '{}' whose group is {:?}",
+                            g.name(),
+                            f.name,
+                            f.group
+                        ),
+                    });
+                }
+                if expected_inv && !f.kind.is_invisible() {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "invisible group '{}' contains non-invisible frame '{}'",
+                            g.name(),
+                            f.name
+                        ),
+                    });
+                }
+                if !expected_inv && !f.kind.is_visible() {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "combinatoric group '{}' contains non-visible frame '{}'",
+                            g.name(),
+                            f.name
+                        ),
+                    });
+                }
+            }
+            match g.parent_state() {
+                Some(ps) if ps.0 < n_states => {}
+                _ => {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "group '{}' has missing or out-of-range parent_state",
+                            g.name()
+                        ),
+                    });
+                }
+            }
+            for &sid in g.states() {
+                if sid.0 >= n_states {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("group '{}' state id {} out of range", g.name(), sid.0),
+                    });
+                }
+            }
+            for &jid in g.jigsaws() {
+                if jid.0 >= n_jigsaws {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("group '{}' jigsaw id {} out of range", g.name(), jid.0),
+                    });
+                }
+            }
+        }
+
+        // Validate tree_group_order.
+        let mut seen_groups = vec![false; n_groups];
+        for &g_idx in &self.tree_group_order {
+            if g_idx >= n_groups || seen_groups[g_idx] {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!(
+                        "invalid or duplicate group index {g_idx} in tree_group_order"
+                    ),
+                });
+            }
+            seen_groups[g_idx] = true;
+        }
+        if seen_groups.iter().any(|&s| !s) {
+            return Err(RjrError::InvalidConfiguration {
+                message: "tree_group_order does not cover all groups".to_owned(),
+            });
+        }
+
+        // Resolve and validate jigsaws.
+        let mut jigsaws = Vec::with_capacity(n_jigsaws);
+        for (idx, jraw) in self.jigsaws.into_iter().enumerate() {
+            let j = jraw.into_jigsaw(registry)?;
+            if j.id != JigsawId(idx) {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("jigsaw at index {idx} has mismatched id {}", j.id),
+                });
+            }
+            if j.group.0 >= n_groups {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("jigsaw '{}' group id {} out of range", j.name, j.group.0),
+                });
+            }
+            validate_jigsaw_kind(&j.kind)?;
+            let is_inv = kind_is_invisible(&j.kind);
+            if is_inv != self.groups[j.group.0].as_invisible().is_some() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!(
+                        "jigsaw '{}' kind is incompatible with group '{}'",
+                        j.name,
+                        self.groups[j.group.0].name()
+                    ),
+                });
+            }
+            let expected_children = kind_n_children(&j.kind);
+            let expected_deps = kind_n_dep_slots(&j.kind);
+            if j.child_frames.len() != expected_children
+                || j.child_states.len() != expected_children
+                || j.dep_frames.len() != expected_deps
+                || j.dep_states.len() != expected_deps
+            {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("jigsaw '{}' slot counts do not match its kind", j.name),
+                });
+            }
+            match j.parent_state {
+                Some(ps) if ps.0 < n_states => {}
+                _ => {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "jigsaw '{}' has missing or out-of-range parent_state",
+                            j.name
+                        ),
+                    });
+                }
+            }
+            for slot in &j.child_frames {
+                for &fid in slot {
+                    if fid.0 >= n_frames {
+                        return Err(RjrError::InvalidConfiguration {
+                            message: format!(
+                                "jigsaw '{}' child_frame {} out of range",
+                                j.name, fid.0
+                            ),
+                        });
+                    }
+                }
+            }
+            for slot in &j.dep_frames {
+                for &fid in slot {
+                    if fid.0 >= n_frames {
+                        return Err(RjrError::InvalidConfiguration {
+                            message: format!(
+                                "jigsaw '{}' dep_frame {} out of range",
+                                j.name, fid.0
+                            ),
+                        });
+                    }
+                }
+            }
+            for &sid in &j.child_states {
+                if sid.0 >= n_states {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("jigsaw '{}' child_state {} out of range", j.name, sid.0),
+                    });
+                }
+            }
+            for slot in &j.dep_states {
+                for &sid in slot {
+                    if sid.0 >= n_states {
+                        return Err(RjrError::InvalidConfiguration {
+                            message: format!(
+                                "jigsaw '{}' dep_state {} out of range",
+                                j.name, sid.0
+                            ),
+                        });
+                    }
+                }
+            }
+            for &dj in &j.dependency_jigsaws {
+                if dj.0 >= n_jigsaws {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "jigsaw '{}' dependency_jigsaw {} out of range",
+                            j.name, dj.0
+                        ),
+                    });
+                }
+            }
+            for &ej in &j.execute_jigsaws {
+                if ej.0 >= n_jigsaws {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "jigsaw '{}' execute_jigsaw {} out of range",
+                            j.name, ej.0
+                        ),
+                    });
+                }
+            }
+            if !is_inv {
+                if j.min_for_child.len() != expected_children
+                    || j.excl_for_child.len() != expected_children
+                    || j.charge_for_child.len() != expected_children
+                    || j.charge_for_object.len() != expected_deps
+                    || j.required_tags_for_child.len() != expected_children
+                    || j.forbidden_tags_for_child.len() != expected_children
+                {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "combinatoric jigsaw '{}' constraint vector lengths do not match slot counts",
+                            j.name
+                        ),
+                    });
+                }
+                if let CombinatoricSearchMode::Beam { width: 0 } = j.search_mode {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("jigsaw '{}' beam width must be >= 1", j.name),
+                    });
+                }
+            }
+            jigsaws.push(j);
+        }
+
+        // Verify execute_jigsaws graph is acyclic.
+        let mut j_color = vec![0u8; n_jigsaws]; // 0 = unvisited, 1 = visiting, 2 = done
+        for idx in 0..n_jigsaws {
+            if j_color[idx] == 0 {
+                validate_jigsaw_exec_acyclic(&jigsaws, idx, &mut j_color)?;
+            }
+        }
+
+        // Validate execution_order.
+        let mut seen_exec = vec![false; n_jigsaws];
+        for &jid in &self.execution_order {
+            if jid.0 >= n_jigsaws || seen_exec[jid.0] {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("invalid or duplicate jigsaw {} in execution_order", jid.0),
+                });
+            }
+            seen_exec[jid.0] = true;
+        }
+
+        // Validate template_states integrity and acyclicity.
+        for (idx, st) in self.template_states.as_slice().iter().enumerate() {
+            if st.id != StateId(idx) {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("template state at index {idx} has mismatched id {}", st.id),
+                });
+            }
+            if !st.p.is_finite() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("template state {} has non-finite four-vector", st.id),
+                });
+            }
+            for &fid in &st.frames {
+                if fid.0 >= n_frames {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("template state {} frame {} out of range", st.id, fid.0),
+                    });
+                }
+            }
+            if let Some(pj) = st.parent_jigsaw {
+                if pj.0 >= n_jigsaws {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "template state {} parent_jigsaw {} out of range",
+                            st.id, pj.0
+                        ),
+                    });
+                }
+            }
+            if let Some(cj) = st.child_jigsaw {
+                if cj.0 >= n_jigsaws {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!(
+                            "template state {} child_jigsaw {} out of range",
+                            st.id, cj.0
+                        ),
+                    });
+                }
+            }
+            for &eid in &st.elements {
+                if eid.0 >= n_states || eid == st.id {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("template state {} has invalid element {}", st.id, eid.0),
+                    });
+                }
+            }
+        }
+        let mut st_color = vec![0u8; n_states];
+        for idx in 0..n_states {
+            if st_color[idx] == 0 {
+                validate_state_elements_acyclic(&self.template_states, idx, &mut st_color)?;
+            }
+        }
+        let mut mm_color = vec![0u8; n_states];
+        for idx in 0..n_states {
+            if mm_color[idx] == 0 {
+                validate_state_min_mass_acyclic(
+                    &self.template_states,
+                    &jigsaws,
+                    idx,
+                    &mut mm_color,
+                )?;
+            }
+        }
+
+        // Validate ungrouped_visible_states.
+        for &sid in &self.ungrouped_visible_states {
+            if sid.0 >= n_states {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("ungrouped visible state {} out of range", sid.0),
+                });
+            }
+            let st = self.template_states.get(sid);
+            if st.frames.len() != 1 {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!(
+                        "ungrouped visible state {} must cover exactly 1 frame",
+                        sid.0
+                    ),
+                });
+            }
+            let f = &self.frames[st.frames[0].0];
+            if !f.kind.is_visible() || f.group.is_some() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!(
+                        "ungrouped visible state {} references non-ungrouped-visible frame '{}'",
+                        sid.0, f.name
+                    ),
+                });
+            }
+        }
+
+        Ok(LabTree {
+            tree_uid: next_tree_uid(),
+            lab_frame: self.lab_frame,
+            frames: self.frames,
+            groups: self.groups,
+            tree_group_order: self.tree_group_order,
+            jigsaws,
+            execution_order: self.execution_order,
+            template_states: self.template_states,
+            ungrouped_visible_states: self.ungrouped_visible_states,
+            max_combinatoric_trials: self.max_combinatoric_trials,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+fn validate_jigsaw_exec_acyclic(
+    jigsaws: &[Jigsaw],
+    idx: usize,
+    color: &mut [u8],
+) -> Result<(), RjrError> {
+    color[idx] = 1;
+    for &ej in &jigsaws[idx].execute_jigsaws {
+        match color[ej.0] {
+            1 => {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("cycle in execute_jigsaws involving '{}'", jigsaws[idx].name),
+                });
+            }
+            0 => validate_jigsaw_exec_acyclic(jigsaws, ej.0, color)?,
+            _ => {}
+        }
+    }
+    color[idx] = 2;
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+fn validate_state_elements_acyclic(
+    store: &StateStore,
+    idx: usize,
+    color: &mut [u8],
+) -> Result<(), RjrError> {
+    color[idx] = 1;
+    for &eid in &store.get(StateId(idx)).elements {
+        match color[eid.0] {
+            1 => {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("cycle in state elements involving state {idx}"),
+                });
+            }
+            0 => validate_state_elements_acyclic(store, eid.0, color)?,
+            _ => {}
+        }
+    }
+    color[idx] = 2;
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+fn validate_state_min_mass_acyclic(
+    store: &StateStore,
+    jigsaws: &[Jigsaw],
+    idx: usize,
+    color: &mut [u8],
+) -> Result<(), RjrError> {
+    color[idx] = 1;
+    if let Some(cj) = store.get(StateId(idx)).child_jigsaw {
+        for &csid in &jigsaws[cj.0].child_states {
+            match color[csid.0] {
+                1 => {
+                    return Err(RjrError::InvalidConfiguration {
+                        message: format!("cycle in state child_jigsaw graph involving state {idx}"),
+                    });
+                }
+                0 => validate_state_min_mass_acyclic(store, jigsaws, csid.0, color)?,
+                _ => {}
+            }
+        }
+    }
+    color[idx] = 2;
+    Ok(())
 }
 
 impl LabTree {
@@ -1021,10 +2332,30 @@ impl LabTree {
         self.lab_frame
     }
 
-    /// Returns all static frame specifications in the tree.
+    /// Returns the number of static frames in the tree.
     #[inline]
-    pub fn frames(&self) -> &[FrameSpec] {
-        &self.frames
+    pub fn n_frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Returns a read-only iterator over all static frames in the tree.
+    #[inline]
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = FrameInfo<'_>> + '_ {
+        self.frames.iter().map(FrameInfo)
+    }
+
+    /// Returns a read-only view of static frame `id`.
+    pub fn frame(&self, id: FrameId) -> Result<FrameInfo<'_>, RjrError> {
+        self.frames
+            .get(id.0)
+            .map(FrameInfo)
+            .ok_or(RjrError::UnknownFrame { id: id.0 })
+    }
+
+    /// Returns the number of groups registered in the tree.
+    #[inline]
+    pub fn n_groups(&self) -> usize {
+        self.groups.len()
     }
 
     /// Returns all groups registered in the tree.
@@ -1033,10 +2364,46 @@ impl LabTree {
         &self.groups
     }
 
-    /// Returns all jigsaws registered in the tree.
+    /// Returns a reference to group `id`.
+    pub fn group(&self, id: GroupId) -> Result<&Group, RjrError> {
+        self.groups
+            .get(id.0)
+            .ok_or(RjrError::UnknownGroup { id: id.0 })
+    }
+
+    /// Returns the number of jigsaws registered in the tree.
     #[inline]
-    pub fn jigsaws(&self) -> &[Jigsaw] {
-        &self.jigsaws
+    pub fn n_jigsaws(&self) -> usize {
+        self.jigsaws.len()
+    }
+
+    /// Returns a read-only iterator over all jigsaws registered in the tree.
+    #[inline]
+    pub fn jigsaws(&self) -> impl ExactSizeIterator<Item = JigsawInfo<'_>> + '_ {
+        self.jigsaws.iter().map(JigsawInfo)
+    }
+
+    /// Returns a read-only view of jigsaw `id`.
+    pub fn jigsaw(&self, id: JigsawId) -> Result<JigsawInfo<'_>, RjrError> {
+        self.jigsaws
+            .get(id.0)
+            .map(JigsawInfo)
+            .ok_or(RjrError::UnknownJigsaw { id: id.0 })
+    }
+
+    /// Returns the name of jigsaw `id`.
+    pub fn jigsaw_name(&self, id: JigsawId) -> Result<&str, RjrError> {
+        Ok(self.jigsaw(id)?.name())
+    }
+
+    /// Returns the [`JigsawKind`] of jigsaw `id`.
+    pub fn jigsaw_kind(&self, id: JigsawId) -> Result<&JigsawKind, RjrError> {
+        Ok(self.jigsaw(id)?.kind())
+    }
+
+    /// Returns the owning [`GroupId`] of jigsaw `id`.
+    pub fn jigsaw_group(&self, id: JigsawId) -> Result<GroupId, RjrError> {
+        Ok(self.jigsaw(id)?.group())
     }
 
     /// Returns the top-level jigsaw execution order computed by cycle-breaking
@@ -1044,6 +2411,12 @@ impl LabTree {
     #[inline]
     pub fn execution_order(&self) -> &[JigsawId] {
         &self.execution_order
+    }
+
+    /// Returns the maximum exhaustive combinatoric trial cap configured for this tree.
+    #[inline]
+    pub const fn max_combinatoric_trials(&self) -> usize {
+        self.max_combinatoric_trials
     }
 
     /// Looks up a static frame by name.
@@ -1060,12 +2433,62 @@ impl LabTree {
     pub fn jigsaw_by_name(&self, name: &str) -> Option<JigsawId> {
         self.jigsaws.iter().find(|j| j.name == name).map(|j| j.id)
     }
+
+    /// Serializes this `LabTree` as a compact JSON string.
+    ///
+    /// Trees containing anonymous custom jigsaw rules cannot be serialized;
+    /// register them with a stable `rule_name` (via `add_named_*` or
+    /// `InvisibleRule::rule_name` / `CombinatoricRule::rule_name`) to enable
+    /// round-tripping with [`Self::from_json_str_with_registry`].
+    #[cfg(feature = "serde")]
+    pub fn to_json_string(&self) -> Result<String, RjrError> {
+        serde_json::to_string(self).map_err(|e| RjrError::Io {
+            message: format!("failed to serialize LabTree: {e}"),
+        })
+    }
+
+    /// Serializes this `LabTree` as a pretty-printed JSON string.
+    #[cfg(feature = "serde")]
+    pub fn to_json_pretty(&self) -> Result<String, RjrError> {
+        serde_json::to_string_pretty(self).map_err(|e| RjrError::Io {
+            message: format!("failed to serialize LabTree: {e}"),
+        })
+    }
+
+    /// Deserializes and validates a `LabTree` from JSON (built-in jigsaws only).
+    #[cfg(feature = "serde")]
+    pub fn from_json_str(json: &str) -> Result<Self, RjrError> {
+        let raw: LabTreeRaw = serde_json::from_str(json).map_err(|e| RjrError::Io {
+            message: format!("failed to parse LabTree JSON: {e}"),
+        })?;
+        raw.into_lab_tree(None)
+    }
+
+    /// Deserializes and validates a `LabTree` from JSON, resolving named custom
+    /// jigsaw rules against `registry`.
+    #[cfg(feature = "serde")]
+    pub fn from_json_str_with_registry(
+        json: &str,
+        registry: &RuleRegistry,
+    ) -> Result<Self, RjrError> {
+        let raw: LabTreeRaw = serde_json::from_str(json).map_err(|e| RjrError::Io {
+            message: format!("failed to parse LabTree JSON: {e}"),
+        })?;
+        raw.into_lab_tree(Some(registry))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn jigsaw_specs(&self) -> &[Jigsaw] {
+        &self.jigsaws
+    }
 }
 
 /// Reconstructed kinematic state of a single frame (static or dynamically
 /// generated by a [`FrameKind::SelfAssembling`] frame) inside a solved event.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct SolvedFrame {
     /// Frame identifier (`0..n_static` for static frames, `>= n_static` for
     /// dynamically generated self-assembled frames).
@@ -1092,21 +2515,21 @@ pub struct SolvedFrame {
     pub parent_boost: Vec3,
     /// `true` if generated dynamically during `SelfAssembling` expansion/clustering.
     pub is_generated: bool,
-    /// Reconstructed electric charge.
-    pub charge: i32,
+    /// Reconstructed rational electric charge.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub charge: Charge,
     /// Backing element state ID for generated visible leaves of a
     /// `SelfAssembling` frame.
     pub source_element_state: Option<StateId>,
 }
 
-/// Performs exact recursive `RestFrames` frame reconstruction
-/// (`LabRecoFrame::AnalyzeEventRecursive` and
-/// `SelfAssemblingRecoFrame::ReconstructFrame`), mutating `store` down and up
-/// every branch and populating `solved_frames` (including dynamically assembled
-/// subtrees for any [`FrameKind::SelfAssembling`] frames).
-pub(crate) fn reconstruct_tree(
+/// Performs exact recursive `RestFrames` frame reconstruction using reusable
+/// workspace scratch buffers (`active_child_states` and `assembled`).
+pub(crate) fn reconstruct_tree_with(
     tree: &LabTree,
     store: &mut StateStore,
+    active_child_states: &mut Vec<Vec<Vec<StateId>>>,
+    assembled: &mut Vec<bool>,
 ) -> Result<Vec<SolvedFrame>, RjrError> {
     let mut solved: Vec<SolvedFrame> = tree
         .frames
@@ -1128,16 +2551,35 @@ pub(crate) fn reconstruct_tree(
         })
         .collect();
 
-    let mut active_child_states: Vec<Vec<Vec<StateId>>> =
-        tree.frames.iter().map(|f| f.child_states.clone()).collect();
+    // Reset active_child_states in place from tree template without reallocating outer/inner Vecs.
+    let n_static = tree.frames.len();
+    active_child_states.truncate(n_static);
+    if active_child_states.len() < n_static {
+        active_child_states.resize_with(n_static, Vec::new);
+    }
+    for (dst_frame, f) in active_child_states.iter_mut().zip(&tree.frames) {
+        let n_ch = f.child_states.len();
+        dst_frame.truncate(n_ch);
+        if dst_frame.len() < n_ch {
+            dst_frame.resize_with(n_ch, Vec::new);
+        }
+        for (dst_slot, src_slot) in dst_frame.iter_mut().zip(&f.child_states) {
+            dst_slot.clear();
+            dst_slot.extend_from_slice(src_slot);
+        }
+    }
+
+    // One flag per static frame: the exact analogue of `SelfAssemblingRecoFrame::m_NewEvent`.
+    assembled.clear();
+    assembled.resize(n_static, false);
 
     reconstruct_recursive(
         tree.lab_frame,
         tree.lab_frame,
         &mut solved,
-        &mut active_child_states,
+        active_child_states,
         store,
-        false,
+        assembled,
     )?;
 
     Ok(solved)
@@ -1149,16 +2591,27 @@ fn reconstruct_recursive(
     solved: &mut Vec<SolvedFrame>,
     active_child_states: &mut Vec<Vec<Vec<StateId>>>,
     store: &mut StateStore,
-    skip_self_assembly: bool,
+    assembled: &mut [bool],
 ) -> Result<(), RjrError> {
-    let is_self_assembling =
-        solved[frame_id.0].kind == FrameKind::SelfAssembling && !skip_self_assembly;
+    // Generated frames (ids past `assembled.len()`) are never self-assembling.
+    let is_self_assembling = solved[frame_id.0].kind == FrameKind::SelfAssembling
+        && !assembled.get(frame_id.0).copied().unwrap_or(true);
 
     if is_self_assembling {
-        // SelfAssemblingRecoFrame::ReconstructFrame (SelfAssemblingRecoFrame.cc:285-299):
+        // Mirror `SelfAssemblingRecoFrame::m_NewEvent = false` BEFORE the disassembled pass
+        // so nested `SelfAssembling` frames are assembled exactly once per event.
+        assembled[frame_id.0] = true;
+
         // 1. Run full disassembled AnalyzeEventRecursive pass first, preserving
         //    original leaf m_P / prod_frame.
-        reconstruct_recursive(frame_id, lab_id, solved, active_child_states, store, true)?;
+        reconstruct_recursive(
+            frame_id,
+            lab_id,
+            solved,
+            active_child_states,
+            store,
+            assembled,
+        )?;
 
         // 2. Assemble: expand combinatoric states and cluster N > 2 hemispheres.
         assemble_self_frame(frame_id, solved, active_child_states, store)?;
@@ -1166,7 +2619,10 @@ fn reconstruct_recursive(
 
     // Standard ReconstructionFrame::ReconstructFrame (ReconstructionFrame.cc:262-298).
     let n_children = solved[frame_id.0].children.len();
-    solved[frame_id.0].child_boosts = vec![Vec3::ZERO; n_children];
+    solved[frame_id.0].child_boosts.clear();
+    solved[frame_id.0]
+        .child_boosts
+        .resize(n_children, Vec3::ZERO);
     let mut p_tot = FourVector::ZERO;
 
     for (i, child_states_i) in active_child_states[frame_id.0]
@@ -1211,14 +2667,21 @@ fn reconstruct_recursive(
 
         if !terminal {
             let neg_b = -boost;
-            if neg_b.mag() < 1.0 {
+            if is_valid_boost(neg_b) {
                 store.boost_list(&active_child_states[frame_id.0][i], neg_b);
             }
         }
 
-        reconstruct_recursive(child_id, lab_id, solved, active_child_states, store, false)?;
+        reconstruct_recursive(
+            child_id,
+            lab_id,
+            solved,
+            active_child_states,
+            store,
+            assembled,
+        )?;
 
-        if !terminal && boost.mag() < 1.0 {
+        if !terminal && is_valid_boost(boost) {
             store.boost_list(&active_child_states[frame_id.0][i], boost);
         }
     }
@@ -1318,9 +2781,6 @@ fn assemble_self_frame(
         active_child_states,
     )?;
 
-    // Re-initialize child_states for the assembled subtree rooted at `sa_id`,
-    // matching InitializeVisibleStates (expanded/ungrouped leaves first in DFS)
-    // followed by InitializeGroupStates (non-expanded leaf states in DFS).
     rebuild_assembled_child_states(sa_id, &leaf_info, solved, active_child_states);
 
     Ok(())
@@ -1351,7 +2811,7 @@ fn assemble_recursive(
         tot += p;
     }
     let mut boost = tot.boost_vector();
-    if boost.mag() >= 1.0 {
+    if !is_valid_boost(boost) {
         boost = Vec3::ZERO;
     }
 
@@ -1454,7 +2914,7 @@ fn assemble_recursive(
                 child_boosts: Vec::new(),
                 parent_boost: Vec3::ZERO,
                 is_generated: true,
-                charge: 0,
+                charge: Charge::ZERO,
                 source_element_state: None,
             });
             active_child_states.push(Vec::new());
@@ -1491,8 +2951,7 @@ fn rebuild_assembled_child_states(
         collect_assembled_leaves(child, leaf_info, solved, &mut leaves);
 
         // Pass 1: expanded / ungrouped visible states first in DFS order.
-        for &(lf, ref sids, is_expanded) in &leaves {
-            let _ = lf;
+        for &(_, ref sids, is_expanded) in &leaves {
             if is_expanded {
                 for &sid in sids {
                     if !states_for_child.contains(&sid) {
@@ -1502,8 +2961,7 @@ fn rebuild_assembled_child_states(
             }
         }
         // Pass 2: non-expanded leaf states in DFS order.
-        for &(lf, ref sids, is_expanded) in &leaves {
-            let _ = lf;
+        for &(_, ref sids, is_expanded) in &leaves {
             if !is_expanded {
                 for &sid in sids {
                     if !states_for_child.contains(&sid) {
@@ -1514,8 +2972,6 @@ fn rebuild_assembled_child_states(
         }
         new_child_states.push(states_for_child);
 
-        // Recurse only into generated intermediate decay nodes (non-expanded
-        // original subtrees already have valid child_states).
         if solved[child.0].is_generated && solved[child.0].kind == FrameKind::Decay {
             rebuild_assembled_child_states(child, leaf_info, solved, active_child_states);
         }
@@ -1542,8 +2998,6 @@ fn collect_assembled_leaves(
 /// Computes the exact edge-boost list along the unique tree path from `from` to
 /// `to` via their lowest common ancestor (matching `RestFrame::FindPathToFrame`,
 /// `RestFrame.cc:379-407`).
-///
-/// Each returned vector `b` is applied as `V.boost(-b)` when `b.mag() < 1.0`.
 pub(crate) fn path_boosts_lca(
     solved: &[SolvedFrame],
     from: FrameId,
@@ -1574,15 +3028,9 @@ pub(crate) fn path_boosts_lca(
     }
 
     let mut boosts = Vec::new();
-
-    // Climb UP from `from` to LCA: edge boost is `node.parent_boost` (= -child_boost).
-    // Applying `V.boost(-node.parent_boost)` boosts by `+child_boost` toward the parent!
     for &node in from_chain[common..].iter().rev() {
         boosts.push(solved[node.0].parent_boost);
     }
-
-    // Descend DOWN from LCA to `to`: edge boost is `parent.child_boost[child]`
-    // (= -child.parent_boost). Applying `V.boost(-edge_boost)` boosts into child!
     for &node in &to_chain[common..] {
         boosts.push(-solved[node.0].parent_boost);
     }
@@ -1608,9 +3056,7 @@ fn ancestors_from_root(solved: &[SolvedFrame], mut node: FrameId) -> Vec<FrameId
     chain
 }
 
-/// Exact `RestFrame::GetFourVector(ref_frame)` (`RestFrame.cc:451-488`):
-/// starts from stored production-frame four-vector, returns `ZERO` if `e <= 1e-8`,
-/// and applies bare `-boost` along the LCA path with NO state clamping.
+/// Exact `RestFrame::GetFourVector(ref_frame)` (`RestFrame.cc:451-488`).
 pub(crate) fn query_four_vector_in(
     solved: &[SolvedFrame],
     frame: FrameId,
@@ -1631,15 +3077,14 @@ pub(crate) fn query_four_vector_in(
     }
     let boosts = path_boosts_lca(solved, sf.prod_frame, ref_frame)?;
     for b in boosts {
-        if b.mag() < 1.0 {
+        if is_valid_boost(b) {
             v.boost_in_place(-b);
         }
     }
     Ok(v)
 }
 
-/// Exact `RestFrame::GetFourVector(P, def_frame)` (`RestFrame.cc:595-631`):
-/// boosts an arbitrary four-vector `p` defined in `from_frame` into `to_frame`.
+/// Exact `RestFrame::GetFourVector(P, def_frame)` (`RestFrame.cc:595-631`).
 pub(crate) fn query_boost_four_vector(
     solved: &[SolvedFrame],
     mut p: FourVector,
@@ -1654,7 +3099,7 @@ pub(crate) fn query_boost_four_vector(
     }
     let boosts = path_boosts_lca(solved, from_frame, to_frame)?;
     for b in boosts {
-        if b.mag() < 1.0 {
+        if is_valid_boost(b) {
             p.boost_in_place(-b);
         }
     }
@@ -1971,6 +3416,41 @@ pub(crate) fn query_delta_phi_visible(
     Ok(v1.angle(v2))
 }
 
+/// Azimuthal angle between the invisible descendants of `frame`'s two children
+/// in `frame`'s transverse rest frame perpendicular to `axis`.
+pub(crate) fn query_delta_phi_invisible(
+    solved: &[SolvedFrame],
+    frame: FrameId,
+    axis: Vec3,
+    ref_frame: FrameId,
+) -> Result<f64, RjrError> {
+    let sf = solved
+        .get(frame.0)
+        .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
+    if sf.children.len() != 2 {
+        return Ok(0.0);
+    }
+    let mut p_this = query_four_vector_in(solved, frame, ref_frame)?;
+    let mut p1 = query_invisible_four_vector_in(solved, sf.children[0], ref_frame)?;
+    let mut p2 = query_invisible_four_vector_in(solved, sf.children[1], ref_frame)?;
+    if p_this.e == 0.0 {
+        return Ok(0.0);
+    }
+
+    let axis_u = axis.unit();
+    let boost_par = axis_u.scale(p_this.boost_vector().dot(axis_u));
+    p_this.boost_in_place(-boost_par);
+    p1.boost_in_place(-boost_par);
+    p2.boost_in_place(-boost_par);
+    let boost_perp = p_this.boost_vector();
+    p1.boost_in_place(-boost_perp);
+    p2.boost_in_place(-boost_perp);
+
+    let v1 = p1.vect() - axis_u.scale(p1.vect().dot(axis_u));
+    let v2 = p2.vect() - axis_u.scale(p2.vect().dot(axis_u));
+    Ok(v1.angle(v2))
+}
+
 /// Exact `RestFrame::GetVisibleShape` (`RestFrame.cc:826-847`).
 pub(crate) fn query_visible_shape(solved: &[SolvedFrame], frame: FrameId) -> Result<f64, RjrError> {
     let sf = solved
@@ -2000,6 +3480,165 @@ pub(crate) fn query_visible_shape(solved: &[SolvedFrame], frame: FrameId) -> Res
     } else {
         0.0
     })
+}
+
+/// Scalar sum of child visible momenta in `frame` (`RestFrame::GetSumVisibleMomentum`).
+pub(crate) fn query_sum_visible_momentum(
+    solved: &[SolvedFrame],
+    frame: FrameId,
+) -> Result<f64, RjrError> {
+    let sf = solved
+        .get(frame.0)
+        .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
+    let mut sum = 0.0;
+    for &c in &sf.children {
+        sum += query_visible_four_vector_in(solved, c, frame)?.p();
+    }
+    Ok(sum)
+}
+
+/// Scalar sum of child invisible momenta in `frame` (`RestFrame::GetSumInvisibleMomentum`).
+pub(crate) fn query_sum_invisible_momentum(
+    solved: &[SolvedFrame],
+    frame: FrameId,
+) -> Result<f64, RjrError> {
+    let sf = solved
+        .get(frame.0)
+        .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
+    let mut sum = 0.0;
+    for &c in &sf.children {
+        sum += query_invisible_four_vector_in(solved, c, frame)?.p();
+    }
+    Ok(sum)
+}
+
+/// Reconstructed electric charge of `frame` (`RestFrame::GetCharge`):
+/// for visible frames returns stored charge; for invisible frames returns `0`;
+/// for decay/self-assembling/lab frames sums all visible descendants' charges.
+pub(crate) fn query_charge(solved: &[SolvedFrame], frame: FrameId) -> Result<Charge, RjrError> {
+    let sf = solved
+        .get(frame.0)
+        .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
+    if sf.kind.is_visible() {
+        return Ok(sf.charge);
+    }
+    if sf.kind.is_invisible() {
+        return Ok(Charge::ZERO);
+    }
+    let mut vis = Vec::new();
+    collect_solved_frames_dfs(solved, frame, Some(FrameKind::Visible), &mut vis);
+    let mut total = Charge::ZERO;
+    for vf in vis {
+        total += solved[vf.0].charge;
+    }
+    Ok(total)
+}
+
+/// Depth of `frame` below the root lab frame (`0` for `lab_frame`).
+pub(crate) fn query_depth(solved: &[SolvedFrame], frame: FrameId) -> Result<usize, RjrError> {
+    if frame.0 >= solved.len() {
+        return Err(RjrError::UnknownFrame { id: frame.0 });
+    }
+    let mut depth = 0usize;
+    let mut cur = frame;
+    while let Some(p) = solved[cur.0].parent {
+        depth += 1;
+        cur = p;
+        if depth > solved.len() {
+            break;
+        }
+    }
+    Ok(depth)
+}
+
+/// Relative depth of `descendant` beneath `ancestor` (`RestFrame::GetFrameDepth`),
+/// returning `Some(0)` if `ancestor == descendant`, `Some(d)` if `descendant` lies
+/// `d` edges below `ancestor`, or `None` if `descendant` is not in `ancestor`'s subtree.
+pub(crate) fn query_frame_depth(
+    solved: &[SolvedFrame],
+    ancestor: FrameId,
+    descendant: FrameId,
+) -> Result<Option<usize>, RjrError> {
+    if ancestor.0 >= solved.len() {
+        return Err(RjrError::UnknownFrame { id: ancestor.0 });
+    }
+    if descendant.0 >= solved.len() {
+        return Err(RjrError::UnknownFrame { id: descendant.0 });
+    }
+    let mut depth = 0usize;
+    let mut cur = descendant;
+    loop {
+        if cur == ancestor {
+            return Ok(Some(depth));
+        }
+        match solved[cur.0].parent {
+            Some(p) => {
+                depth += 1;
+                cur = p;
+                if depth > solved.len() {
+                    return Ok(None);
+                }
+            }
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Returns the frame at `depth` edges below `ancestor` along the path toward
+/// `target` (`RestFrame::GetFrameAtDepth`).
+pub(crate) fn query_frame_at_depth(
+    solved: &[SolvedFrame],
+    ancestor: FrameId,
+    depth: usize,
+    target: FrameId,
+) -> Result<Option<FrameId>, RjrError> {
+    let Some(total_depth) = query_frame_depth(solved, ancestor, target)? else {
+        return Ok(None);
+    };
+    if depth == 0 || depth > total_depth {
+        return Ok(None);
+    }
+    let mut cur = target;
+    for _ in 0..(total_depth - depth) {
+        match solved[cur.0].parent {
+            Some(p) => cur = p,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Returns the first sibling of `frame` (`RestFrame::GetSiblingFrame`).
+pub(crate) fn query_sibling_frame(
+    solved: &[SolvedFrame],
+    frame: FrameId,
+) -> Result<Option<FrameId>, RjrError> {
+    let sf = solved
+        .get(frame.0)
+        .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
+    let Some(parent) = sf.parent else {
+        return Ok(None);
+    };
+    Ok(solved[parent.0]
+        .children
+        .iter()
+        .copied()
+        .find(|&c| c != frame))
+}
+
+/// Collects all descendant frames of `frame` (including `frame` itself if matching
+/// `filter`) in depth-first pre-order (`RestFrame::GetListFrames`).
+pub(crate) fn query_descendants(
+    solved: &[SolvedFrame],
+    frame: FrameId,
+    filter: Option<FrameKind>,
+) -> Result<Vec<FrameId>, RjrError> {
+    if frame.0 >= solved.len() {
+        return Err(RjrError::UnknownFrame { id: frame.0 });
+    }
+    let mut out = Vec::new();
+    collect_solved_frames_dfs(solved, frame, filter, &mut out);
+    Ok(out)
 }
 
 fn validate_tree_dfs(

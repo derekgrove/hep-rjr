@@ -25,6 +25,7 @@ impl fmt::Display for GroupId {
 /// Classification of a frame group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum GroupKind {
     /// Visible objects distributed among visible frames via combinatoric jigsaws.
     Combinatoric,
@@ -70,13 +71,13 @@ pub struct CombinatoricGroup {
     /// Multiplicity constraints parallel to [`Self::frames`].
     pub constraints: Vec<ElementConstraint>,
     /// Jigsaws registered on this group prior to resolution.
-    pub jigsaws_to_use: Vec<JigsawId>,
-    /// Jigsaws selected during [`resolve_unknowns`](Group::resolve_unknowns), in resolution order.
+    pub(crate) jigsaws_to_use: Vec<JigsawId>,
+    /// Jigsaws selected during unknown resolution, in resolution order.
     pub jigsaws: Vec<JigsawId>,
     /// Root combinatoric state spanning all frames of this group.
-    pub parent_state: Option<StateId>,
+    pub(crate) parent_state: Option<StateId>,
     /// All states owned by this group (parent state followed by jigsaw child states).
-    pub states: Vec<StateId>,
+    pub(crate) states: Vec<StateId>,
 }
 
 impl CombinatoricGroup {
@@ -166,13 +167,13 @@ pub struct InvisibleGroup {
     /// Invisible frames owned by this group (in insertion order).
     pub frames: Vec<FrameId>,
     /// Jigsaws registered on this group prior to resolution.
-    pub jigsaws_to_use: Vec<JigsawId>,
-    /// Jigsaws selected during [`resolve_unknowns`](Group::resolve_unknowns), in resolution order.
+    pub(crate) jigsaws_to_use: Vec<JigsawId>,
+    /// Jigsaws selected during unknown resolution, in resolution order.
     pub jigsaws: Vec<JigsawId>,
     /// Root invisible state spanning all frames of this group.
-    pub parent_state: Option<StateId>,
+    pub(crate) parent_state: Option<StateId>,
     /// All states owned by this group (parent state followed by jigsaw child states).
-    pub states: Vec<StateId>,
+    pub(crate) states: Vec<StateId>,
 }
 
 impl InvisibleGroup {
@@ -239,6 +240,33 @@ impl Group {
         match self {
             Self::Combinatoric(g) => &g.name,
             Self::Invisible(g) => &g.name,
+        }
+    }
+
+    /// Returns the group display title.
+    #[inline]
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Combinatoric(g) => &g.title,
+            Self::Invisible(g) => &g.title,
+        }
+    }
+
+    /// Returns multiplicity constraints (non-empty for combinatoric groups, empty for invisible groups).
+    #[inline]
+    pub fn constraints(&self) -> &[ElementConstraint] {
+        match self {
+            Self::Combinatoric(g) => &g.constraints,
+            Self::Invisible(_) => &[],
+        }
+    }
+
+    /// Returns any unresolved jigsaws remaining in `jigsaws_to_use`.
+    #[inline]
+    pub(crate) fn unresolved_jigsaws(&self) -> &[JigsawId] {
+        match self {
+            Self::Combinatoric(g) => &g.jigsaws_to_use,
+            Self::Invisible(g) => &g.jigsaws_to_use,
         }
     }
 
@@ -323,7 +351,11 @@ impl Group {
     /// Returns the most-refined single-frame child state for `frame`
     /// (`Group::GetChildState(const RestFrame&)`, `Group.cc:301-309`), scanning
     /// `self.states()` from back to front.
-    pub fn get_child_state_for_frame(&self, frame: FrameId, store: &StateStore) -> Option<StateId> {
+    pub(crate) fn get_child_state_for_frame(
+        &self,
+        frame: FrameId,
+        store: &StateStore,
+    ) -> Option<StateId> {
         self.states()
             .iter()
             .rev()
@@ -336,7 +368,7 @@ impl Group {
     /// preference to broader frame coverage (fewer dependencies) while allowing
     /// later equivalent state versions (e.g. post-rapidity invisible state) to
     /// replace earlier ones.
-    pub fn get_child_states(
+    pub(crate) fn get_child_states(
         &self,
         target_frames: &[FrameId],
         store: &StateStore,
@@ -393,7 +425,7 @@ impl Group {
     /// Resolves all unknown degrees of freedom in this group by chaining its
     /// registered jigsaws from the root group state down to single-frame states
     /// (`Group::InitializeAnalysis` + `Group::ResolveUnknowns`, `Group.cc:180-288`).
-    pub fn resolve_unknowns(
+    pub(crate) fn resolve_unknowns(
         &mut self,
         jigsaws: &mut [Jigsaw],
         store: &mut StateStore,

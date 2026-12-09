@@ -34,11 +34,13 @@ pub mod columns;
 pub mod engine;
 pub mod error;
 pub mod isr;
+pub(crate) mod kernels;
 pub mod lorentz;
 pub(crate) mod math;
 #[cfg(feature = "root")]
 pub mod root;
 
+pub use engine::Charge;
 pub use error::RjrError;
 pub use lorentz::{FourVector, Vec3};
 
