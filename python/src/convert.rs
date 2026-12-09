@@ -1,16 +1,95 @@
-use hep_rjr::{FourVector, RjrError, Vec3};
+use hep_rjr::{Charge, FourVector, RjrError, Vec3};
 use numpy::{
     dtype, Element, PyArrayDescrMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
     PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::basic::CompareOp;
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyIterator, PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyDict, PyIterator, PyString, PyTuple, PyType};
 
-/// Converts an `hep_rjr::RjrError` to a Python `ValueError`.
+// ============================================================================
+// Typed Python exception hierarchy (100% safe, zero unsafe_code)
+// ============================================================================
+
+static RJR_VALUE_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static UNKNOWN_ID_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+/// Returns the `hep_rjr._hep_rjr.RjrValueError(ValueError)` exception type.
+pub fn rjr_value_error_type(py: Python<'_>) -> &Py<PyType> {
+    RJR_VALUE_ERROR.get_or_init(py, || {
+        PyErr::new_type(
+            py,
+            c"hep_rjr._hep_rjr.RjrValueError",
+            Some(c"Base ValueError raised by hep-rjr for invalid topology, configuration, or physics inputs."),
+            Some(&py.get_type::<PyValueError>()),
+            None,
+        )
+        .expect("failed to initialize RjrValueError")
+    })
+}
+
+/// Returns the `hep_rjr._hep_rjr.UnknownIdError(RjrValueError, KeyError)` exception type.
+pub fn unknown_id_error_type(py: Python<'_>) -> &Py<PyType> {
+    UNKNOWN_ID_ERROR.get_or_init(py, || {
+        let builtins = py.import("builtins").expect("import builtins");
+        let type_fn = builtins.getattr("type").expect("builtins.type");
+        let base_rjr = rjr_value_error_type(py).bind(py);
+        let base_key = py.get_type::<PyKeyError>();
+        let bases = PyTuple::new(py, [base_rjr.as_any(), base_key.as_any()]).expect("bases tuple");
+        let ns = PyDict::new(py);
+        ns.set_item("__module__", "hep_rjr._hep_rjr")
+            .expect("set __module__");
+        ns.set_item(
+            "__doc__",
+            "Raised when a frame, group, or jigsaw ID or name does not exist in the tree.",
+        )
+        .expect("set __doc__");
+        // Use ValueError.__str__ (BaseException.__str__) rather than KeyError.__str__
+        // so error messages are not wrapped in extra quotes.
+        let base_str = py
+            .get_type::<PyValueError>()
+            .getattr("__str__")
+            .expect("ValueError.__str__");
+        ns.set_item("__str__", base_str).expect("set __str__");
+        let cls = type_fn
+            .call1(("UnknownIdError", bases, ns))
+            .expect("create UnknownIdError");
+        cls.cast_into::<PyType>()
+            .expect("UnknownIdError is PyType")
+            .unbind()
+    })
+}
+
+/// Constructs an `RjrValueError` with the given message.
+#[inline]
+pub fn rjr_value_err(msg: impl Into<String>) -> PyErr {
+    let s = msg.into();
+    Python::attach(|py| PyErr::from_type(rjr_value_error_type(py).bind(py).clone(), s))
+}
+
+/// Constructs an `UnknownIdError` with the given message.
+#[inline]
+pub fn unknown_id_err(msg: impl Into<String>) -> PyErr {
+    let s = msg.into();
+    Python::attach(|py| PyErr::from_type(unknown_id_error_type(py).bind(py).clone(), s))
+}
+
+/// Converts an `hep_rjr::RjrError` to the appropriate typed Python exception:
+/// - `UnknownFrame | UnknownGroup | UnknownJigsaw` -> `UnknownIdError(RjrValueError, KeyError)`
+/// - `Io` -> `OSError`
+/// - all other variants -> `RjrValueError(ValueError)`
 #[inline]
 pub fn rjr_err_to_py(err: RjrError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    let msg = err.to_string();
+    match err {
+        RjrError::UnknownFrame { .. }
+        | RjrError::UnknownGroup { .. }
+        | RjrError::UnknownJigsaw { .. } => unknown_id_err(msg),
+        RjrError::Io { .. } => PyOSError::new_err(msg),
+        _ => rjr_value_err(msg),
+    }
 }
 
 /// Parses a JSON string into native Python `dict`/`list`/scalar objects using stdlib `json.loads`.
@@ -18,6 +97,190 @@ pub fn json_str_to_py(py: Python<'_>, json_str: &str) -> PyResult<Py<PyAny>> {
     let json_mod = py.import("json")?;
     let parsed = json_mod.call_method1("loads", (json_str,))?;
     Ok(parsed.unbind())
+}
+
+// ============================================================================
+// Exact rational electric Charge (RestFrames::RFCharge)
+// ============================================================================
+
+/// Exact reduced rational electric charge `num / den` (`RestFrames::RFCharge`).
+#[pyclass(module = "hep_rjr._hep_rjr", name = "Charge", frozen)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PyCharge {
+    pub inner: Charge,
+}
+
+impl From<Charge> for PyCharge {
+    #[inline]
+    fn from(inner: Charge) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl PyCharge {
+    #[new]
+    #[pyo3(signature = (num = 0, den = 1))]
+    fn new(num: i64, den: i64) -> PyResult<Self> {
+        if den == 0 {
+            return Err(rjr_value_err(
+                "electric charge denominator must be non-zero",
+            ));
+        }
+        let (signed_num, pos_den) = if den < 0 {
+            let n = num
+                .checked_neg()
+                .ok_or_else(|| rjr_value_err("electric charge numerator overflow"))?;
+            let d = den
+                .checked_neg()
+                .ok_or_else(|| rjr_value_err("electric charge denominator overflow"))?;
+            (n, d)
+        } else {
+            (num, den)
+        };
+        let n32 = i32::try_from(signed_num).map_err(|_| {
+            rjr_value_err(format!("charge numerator {signed_num} out of i32 range"))
+        })?;
+        let d32 = u32::try_from(pos_den)
+            .map_err(|_| rjr_value_err(format!("charge denominator {pos_den} out of u32 range")))?;
+        let inner = Charge::try_new(n32, d32).map_err(rjr_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn from_int(value: i32) -> Self {
+        Self {
+            inner: Charge::from_int(value),
+        }
+    }
+
+    #[getter]
+    fn num(&self) -> i32 {
+        self.inner.numerator()
+    }
+
+    #[getter]
+    fn den(&self) -> u32 {
+        self.inner.denominator()
+    }
+
+    fn as_f64(&self) -> f64 {
+        self.inner.as_f64()
+    }
+
+    fn __float__(&self) -> f64 {
+        self.inner.as_f64()
+    }
+
+    fn __neg__(&self) -> Self {
+        Self { inner: -self.inner }
+    }
+
+    fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(q) = try_extract_charge(other)? {
+            return Ok(Py::new(
+                py,
+                Self {
+                    inner: self.inner + q,
+                },
+            )?
+            .into_any());
+        }
+        Ok(py.NotImplemented())
+    }
+
+    fn __radd__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.__add__(py, other)
+    }
+
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(q) = try_extract_charge(other)? {
+            return Ok(Py::new(
+                py,
+                Self {
+                    inner: self.inner - q,
+                },
+            )?
+            .into_any());
+        }
+        Ok(py.NotImplemented())
+    }
+
+    fn __rsub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Some(q) = try_extract_charge(other)? {
+            return Ok(Py::new(
+                py,
+                Self {
+                    inner: q - self.inner,
+                },
+            )?
+            .into_any());
+        }
+        Ok(py.NotImplemented())
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        let Some(q) = try_extract_charge(other)? else {
+            return Ok(py.NotImplemented());
+        };
+        let res = match op {
+            CompareOp::Eq => self.inner == q,
+            CompareOp::Ne => self.inner != q,
+            CompareOp::Lt => self.inner < q,
+            CompareOp::Le => self.inner <= q,
+            CompareOp::Gt => self.inner > q,
+            CompareOp::Ge => self.inner >= q,
+        };
+        Ok(res.into_pyobject(py)?.to_owned().into_any().unbind())
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Charge({}, {})",
+            self.inner.numerator(),
+            self.inner.denominator()
+        )
+    }
+}
+
+fn try_extract_charge(obj: &Bound<'_, PyAny>) -> PyResult<Option<Charge>> {
+    if let Ok(c) = obj.extract::<PyRef<'_, PyCharge>>() {
+        return Ok(Some(c.inner));
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(None);
+    }
+    if let Ok(i) = obj.extract::<i32>() {
+        return Ok(Some(Charge::from_int(i)));
+    }
+    Ok(None)
+}
+
+/// Extracts a `Charge` from a Python `Charge` instance or integer (`int`).
+pub fn extract_charge(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Charge> {
+    if let Ok(c) = obj.extract::<PyRef<'_, PyCharge>>() {
+        return Ok(c.inner);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: expected int or Charge, got bool"
+        )));
+    }
+    if let Ok(i) = obj.extract::<i32>() {
+        return Ok(Charge::from_int(i));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name}: expected int or Charge"
+    )))
 }
 
 // ============================================================================
@@ -103,6 +366,11 @@ impl PyVec3 {
     #[getter]
     fn eta(&self) -> f64 {
         self.inner.eta()
+    }
+
+    #[getter]
+    fn is_finite(&self) -> bool {
+        self.inner.is_finite()
     }
 
     fn unit(&self) -> Self {
@@ -346,6 +614,11 @@ impl PyFourVector {
         self.inner.beta()
     }
 
+    #[getter]
+    fn is_finite(&self) -> bool {
+        self.inner.is_finite()
+    }
+
     fn vect(&self) -> PyVec3 {
         self.inner.vect().into()
     }
@@ -412,6 +685,21 @@ impl PyFourVector {
 
     fn __neg__(&self) -> Self {
         Self { inner: -self.inner }
+    }
+
+    fn __mul__(&self, scale: f64) -> Self {
+        Self {
+            inner: FourVector::new(
+                self.inner.px * scale,
+                self.inner.py * scale,
+                self.inner.pz * scale,
+                self.inner.e * scale,
+            ),
+        }
+    }
+
+    fn __rmul__(&self, scale: f64) -> Self {
+        self.__mul__(scale)
     }
 
     fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -540,10 +828,69 @@ fn convert_int_offsets<I: Copy + PartialOrd + TryInto<usize> + std::fmt::Display
     Ok(out)
 }
 
+/// Rejects a `numpy.ma.MaskedArray` if it contains any masked entries.
+/// Fast-paths exact `numpy.ndarray` instances in O(1) without Python calls.
+pub fn reject_masked_numpy(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    if obj.is_exact_instance_of::<PyUntypedArray>() {
+        return Ok(());
+    }
+    let py = obj.py();
+    let sys = py.import("sys")?;
+    let modules = sys.getattr("modules")?;
+    if let Ok(ma_mod) = modules.get_item("numpy.ma") {
+        let is_masked = ma_mod.call_method1("isMaskedArray", (obj,))?.is_truthy()?;
+        if is_masked {
+            let mask = ma_mod.call_method1("getmaskarray", (obj,))?;
+            let np_mod = py.import("numpy")?;
+            let any_masked = np_mod.call_method1("any", (mask,))?.is_truthy()?;
+            if any_masked {
+                return Err(rjr_value_err(format!(
+                    "{name}: masked NumPy arrays containing masked entries are not supported"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `obj` is a `dict` or any `collections.abc.Mapping`.
+pub fn is_mapping(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if obj.cast::<PyDict>().is_ok() {
+        return Ok(true);
+    }
+    let abc = obj.py().import("collections.abc")?;
+    let mapping_cls = abc.getattr("Mapping")?;
+    obj.is_instance(&mapping_cls)
+}
+
+/// Iterates `(key, value)` pairs from any `dict` or `collections.abc.Mapping`.
+pub fn iter_mapping_items<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        return Ok(dict.iter().collect());
+    }
+    if !is_mapping(obj)? {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: expected a Mapping (e.g. dict)"
+        )));
+    }
+    let items = obj.call_method0("items")?;
+    let mut out = Vec::new();
+    for pair in items.try_iter()? {
+        let pair = pair?;
+        let (k, v): (Bound<'py, PyAny>, Bound<'py, PyAny>) = pair.extract()?;
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
 /// Extracts and validates a 1D integer NumPy array of jagged offsets (`i64`, `i32`, `u64`, `u32`,
 /// `usize`, `isize`). Borrows zero-copy when contiguous `usize`.
 pub fn extract_offsets<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Offsets<'py>> {
     let py = obj.py();
+    reject_masked_numpy(obj, name)?;
     let untyped = obj
         .cast::<PyUntypedArray>()
         .map_err(|_| PyTypeError::new_err(format!("{name}: expected a 1D integer NumPy array")))?;
@@ -648,6 +995,7 @@ impl<'a> FloatSlice<'a> {
 impl<'py> FloatInput<'py> {
     pub fn extract(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
         let py = obj.py();
+        reject_masked_numpy(obj, name)?;
         let untyped = obj.cast::<PyUntypedArray>().map_err(|_| {
             PyTypeError::new_err(format!("{name}: expected a 1D numeric NumPy array"))
         })?;
@@ -703,6 +1051,7 @@ impl<'py> FloatInput<'py> {
 /// Extracts a 1D boolean NumPy array (borrowing `bool` zero-copy, converting integer masks).
 pub fn extract_bool_1d<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Slice1<'py, bool>> {
     let py = obj.py();
+    reject_masked_numpy(obj, name)?;
     let untyped = obj
         .cast::<PyUntypedArray>()
         .map_err(|_| PyTypeError::new_err(format!("{name}: expected a 1D boolean NumPy array")))?;
@@ -795,10 +1144,20 @@ const MET_Y_KEYS: &[&str] = &["y", "py", "Py", "met_y"];
 const MET_Z_KEYS: &[&str] = &["z", "pz", "Pz", "met_z"];
 
 fn is_awkward_object(obj: &Bound<'_, PyAny>) -> bool {
-    obj.get_type()
-        .getattr("__module__")
-        .and_then(|m| m.extract::<String>())
-        .is_ok_and(|s| s == "awkward" || s.starts_with("awkward."))
+    let py = obj.py();
+    let Ok(sys) = py.import("sys") else {
+        return false;
+    };
+    let Ok(modules) = sys.getattr("modules") else {
+        return false;
+    };
+    let Ok(ak) = modules.get_item("awkward") else {
+        return false;
+    };
+    let Ok(ak_array) = ak.getattr("Array") else {
+        return false;
+    };
+    obj.is_instance(&ak_array).unwrap_or(false)
 }
 
 fn try_attr_scalar_f64(obj: &Bound<'_, PyAny>, keys: &[&str]) -> Option<f64> {
@@ -829,19 +1188,31 @@ fn try_attr_any<'py>(obj: &Bound<'py, PyAny>, keys: &[&str]) -> Option<Bound<'py
     None
 }
 
-fn dict_get_item_any<'py>(
-    dict: &Bound<'py, PyDict>,
+fn mapping_get_item_any<'py>(
+    mapping: &Bound<'py, PyAny>,
     keys: &[&str],
     context: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    for &k in keys {
-        if let Some(v) = dict.get_item(k)? {
-            return Ok(v);
+    if let Ok(dict) = mapping.cast::<PyDict>() {
+        for &k in keys {
+            if let Some(v) = dict.get_item(k)? {
+                return Ok(v);
+            }
+        }
+    } else {
+        for &k in keys {
+            if let Ok(v) = mapping.get_item(k) {
+                return Ok(v);
+            }
         }
     }
     Err(PyValueError::new_err(format!(
-        "{context}: dict missing expected key (one of {keys:?})"
+        "{context}: mapping missing expected key (one of {keys:?})"
     )))
+}
+
+fn mapping_get_f64(mapping: &Bound<'_, PyAny>, keys: &[&str], context: &str) -> PyResult<f64> {
+    mapping_get_item_any(mapping, keys, context)?.extract::<f64>()
 }
 
 fn extract_1d_f64_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
@@ -909,18 +1280,18 @@ pub fn extract_four_vector(
     if let Ok(fv) = obj.extract::<PyRef<'_, PyFourVector>>() {
         return Ok(fv.inner);
     }
-    if let Ok(dict) = obj.cast::<PyDict>() {
+    if is_mapping(obj)? {
         if cartesian {
-            let px = dict_get_f64(dict, CART_PX_KEYS, name)?;
-            let py_c = dict_get_f64(dict, CART_PY_KEYS, name)?;
-            let pz = dict_get_f64(dict, CART_PZ_KEYS, name)?;
-            let e = dict_get_f64(dict, CART_E_KEYS, name)?;
+            let px = mapping_get_f64(obj, CART_PX_KEYS, name)?;
+            let py_c = mapping_get_f64(obj, CART_PY_KEYS, name)?;
+            let pz = mapping_get_f64(obj, CART_PZ_KEYS, name)?;
+            let e = mapping_get_f64(obj, CART_E_KEYS, name)?;
             return Ok(FourVector::new(px, py_c, pz, e));
         } else {
-            let pt = dict_get_f64(dict, CYL_PT_KEYS, name)?;
-            let eta = dict_get_f64(dict, CYL_ETA_KEYS, name)?;
-            let phi = dict_get_f64(dict, CYL_PHI_KEYS, name)?;
-            let m = dict_get_f64(dict, CYL_M_KEYS, name)?;
+            let pt = mapping_get_f64(obj, CYL_PT_KEYS, name)?;
+            let eta = mapping_get_f64(obj, CYL_ETA_KEYS, name)?;
+            let phi = mapping_get_f64(obj, CYL_PHI_KEYS, name)?;
+            let m = mapping_get_f64(obj, CYL_M_KEYS, name)?;
             return Ok(FourVector::from_pt_eta_phi_m(pt, eta, phi, m));
         }
     }
@@ -976,20 +1347,9 @@ pub fn extract_four_vector(
     })
 }
 
-fn dict_get_f64(dict: &Bound<'_, PyDict>, keys: &[&str], context: &str) -> PyResult<f64> {
-    for &k in keys {
-        if let Some(v) = dict.get_item(k)? {
-            return v.extract::<f64>();
-        }
-    }
-    Err(PyValueError::new_err(format!(
-        "{context}: dict missing expected key (one of {keys:?})"
-    )))
-}
-
 /// Extracts a list of `FourVector`s from:
 /// - a 2D `(N, 4)` NumPy array (`f64`/`f32`),
-/// - a `dict` of 1D arrays (`{"pt": [...], "eta": [...], "phi": [...], "mass": [...]}`),
+/// - a `Mapping` of 1D arrays (`{"pt": [...], "eta": [...], "phi": [...], "mass": [...]}`),
 /// - a single-event Awkward 1D record `Array` (`events.Jet[0]`) or columnar attribute object,
 /// - any Python sequence of 4-tuples / `FourVector`s / dicts / attribute objects (`ak.Record`, `SimpleNamespace`, etc.).
 pub fn extract_four_vectors(
@@ -998,6 +1358,7 @@ pub fn extract_four_vectors(
     name: &str,
 ) -> PyResult<Vec<FourVector>> {
     let py = obj.py();
+    reject_masked_numpy(obj, name)?;
     if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
         if untyped.ndim() != 2 {
             return Err(PyValueError::new_err(format!(
@@ -1047,17 +1408,17 @@ pub fn extract_four_vectors(
         }
     }
 
-    // Dict of 1D arrays: {"pt": [...], "eta": [...], "phi": [...], "mass": [...]} (or Cartesian).
-    if let Ok(dict) = obj.cast::<PyDict>() {
+    // Mapping of 1D arrays: {"pt": [...], "eta": [...], "phi": [...], "mass": [...]} (or Cartesian).
+    if is_mapping(obj)? {
         let (k0, k1, k2, k3) = if cartesian {
             (CART_PX_KEYS, CART_PY_KEYS, CART_PZ_KEYS, CART_E_KEYS)
         } else {
             (CYL_PT_KEYS, CYL_ETA_KEYS, CYL_PHI_KEYS, CYL_M_KEYS)
         };
-        let a0 = dict_get_item_any(dict, k0, name)?;
-        let a1 = dict_get_item_any(dict, k1, name)?;
-        let a2 = dict_get_item_any(dict, k2, name)?;
-        let a3 = dict_get_item_any(dict, k3, name)?;
+        let a0 = mapping_get_item_any(obj, k0, name)?;
+        let a1 = mapping_get_item_any(obj, k1, name)?;
+        let a2 = mapping_get_item_any(obj, k2, name)?;
+        let a3 = mapping_get_item_any(obj, k3, name)?;
         return build_four_vectors_from_cols(
             extract_1d_f64_vec(&a0, &format!("{name}.{}", k0[0]))?,
             extract_1d_f64_vec(&a1, &format!("{name}.{}", k1[0]))?,
@@ -1147,15 +1508,15 @@ pub fn extract_met(obj: &Bound<'_, PyAny>, cartesian: bool, name: &str) -> PyRes
     if let Ok(v) = obj.extract::<PyRef<'_, PyVec3>>() {
         return Ok(v.inner);
     }
-    if let Ok(dict) = obj.cast::<PyDict>() {
+    if is_mapping(obj)? {
         if cartesian {
-            let x = dict_get_f64(dict, MET_X_KEYS, name)?;
-            let y = dict_get_f64(dict, MET_Y_KEYS, name)?;
-            let z = dict_get_f64(dict, MET_Z_KEYS, name).unwrap_or(0.0);
+            let x = mapping_get_f64(obj, MET_X_KEYS, name)?;
+            let y = mapping_get_f64(obj, MET_Y_KEYS, name)?;
+            let z = mapping_get_f64(obj, MET_Z_KEYS, name).unwrap_or(0.0);
             return Ok(Vec3::new(x, y, z));
         } else {
-            let pt = dict_get_f64(dict, MET_PT_KEYS, name)?;
-            let phi = dict_get_f64(dict, MET_PHI_KEYS, name)?;
+            let pt = mapping_get_f64(obj, MET_PT_KEYS, name)?;
+            let phi = mapping_get_f64(obj, MET_PHI_KEYS, name)?;
             return Ok(Vec3::from_pt_phi(pt, phi));
         }
     }
@@ -1224,6 +1585,7 @@ pub fn extract_btag_flags(
     let Some(btags) = obj else {
         return Ok(Vec::new());
     };
+    reject_masked_numpy(btags, "jet_is_btag")?;
     let out: Vec<bool> = if let Ok(untyped) = btags.cast::<PyUntypedArray>() {
         if untyped.ndim() == 1 && untyped.shape()[0] == 0 {
             Vec::new()
@@ -1250,6 +1612,10 @@ pub fn extract_btag_flags(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add("RjrValueError", rjr_value_error_type(py))?;
+    m.add("UnknownIdError", unknown_id_error_type(py))?;
+    m.add_class::<PyCharge>()?;
     m.add_class::<PyVec3>()?;
     m.add_class::<PyFourVector>()?;
     Ok(())

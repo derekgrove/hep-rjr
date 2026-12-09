@@ -1,4 +1,6 @@
-use hep_rjr::isr::jets_leps_isr::{EventInputRef, JetsLepsIsrOutput, JetsLepsIsrSolver};
+use hep_rjr::isr::jets_leps_isr::{
+    EventInputRef, JetsLepsIsrOutput, JetsLepsIsrSolver, DEFAULT_MAX_TRIALS,
+};
 use hep_rjr::isr::leps_isr::{LepsIsrOutput, LepsIsrSolver};
 use hep_rjr::{FourVector, RjrError, Vec3};
 use numpy::IntoPyArray;
@@ -7,9 +9,19 @@ use pyo3::types::PyDict;
 use rayon::prelude::*;
 
 use crate::convert::{
-    check_same_len, extract_bool_1d, extract_offsets, rjr_err_to_py, validate_offsets_bound,
-    FloatInput, FloatSlice,
+    check_same_len, extract_bool_1d, extract_offsets, rjr_err_to_py, rjr_value_err,
+    validate_offsets_bound, FloatInput, FloatSlice,
 };
+
+fn parse_on_error(on_error: &str) -> PyResult<bool> {
+    match on_error {
+        "raise" => Ok(false),
+        "invalid" => Ok(true),
+        other => Err(rjr_value_err(format!(
+            "on_error must be 'raise' or 'invalid', got {other:?}"
+        ))),
+    }
+}
 
 struct PackedJagged {
     offsets: Vec<i64>,
@@ -137,9 +149,8 @@ struct T0Columns {
 }
 
 impl T0Columns {
-    fn from_results(results: Vec<Option<JetsLepsIsrOutput>>) -> Self {
-        let n = results.len();
-        let mut cols = Self {
+    fn with_capacity(n: usize) -> Self {
+        Self {
             valid: Vec::with_capacity(n),
             pt_isr: Vec::with_capacity(n),
             r_isr: Vec::with_capacity(n),
@@ -219,181 +230,177 @@ impl T0Columns {
             cos_decay_angle_s: Vec::with_capacity(n),
             cos_decay_angle_pa: Vec::with_capacity(n),
             cos_decay_angle_pb: Vec::with_capacity(n),
-        };
-
-        for item in results {
-            match item {
-                Some(o) => {
-                    cols.valid.push(true);
-                    cols.pt_isr.push(o.pt_isr);
-                    cols.r_isr.push(o.r_isr);
-                    cols.m_perp.push(o.m_perp);
-                    cols.gamma_t.push(o.gamma_t);
-                    cols.pt_cm.push(o.pt_cm);
-                    cols.pz_cm.push(o.pz_cm);
-                    cols.dphi_cm_i.push(o.dphi_cm_i);
-                    cols.dphi_met_v.push(o.dphi_met_v);
-                    cols.lephad_e_ratio.push(o.lephad_e_ratio);
-                    cols.lead_sjet_pt45.push(o.lead_sjet_pt45);
-                    cols.b_side_is_a.push(o.b_side_is_a);
-
-                    cols.index_jet_isr.push_slice(&o.index_jet_isr);
-                    cols.index_jet_s.push_slice(&o.index_jet_s);
-                    cols.index_jet_a.push_slice(&o.index_jet_a);
-                    cols.index_jet_b.push_slice(&o.index_jet_b);
-                    cols.index_lep_s.push_slice(&o.index_lep_s);
-                    cols.index_lep_a.push_slice(&o.index_lep_a);
-                    cols.index_lep_b.push_slice(&o.index_lep_b);
-
-                    cols.n_jet_isr.push(o.n_jet_isr as i64);
-                    cols.n_jet_s.push(o.n_jet_s as i64);
-                    cols.n_jet_a.push(o.n_jet_a as i64);
-                    cols.n_jet_b.push(o.n_jet_b as i64);
-                    cols.n_bjet_isr.push(o.n_bjet_isr as i64);
-                    cols.n_bjet_s.push(o.n_bjet_s as i64);
-                    cols.n_bjet_a.push(o.n_bjet_a as i64);
-                    cols.n_bjet_b.push(o.n_bjet_b as i64);
-                    cols.n_lep_s.push(o.n_lep_s as i64);
-                    cols.n_lep_a.push(o.n_lep_a as i64);
-                    cols.n_lep_b.push(o.n_lep_b as i64);
-
-                    cols.eta_cm.push(o.eta_cm);
-                    cols.phi_cm.push(o.phi_cm);
-                    cols.m_cm.push(o.m_cm);
-                    cols.cos_cm.push(o.cos_cm);
-                    cols.dphi_cm.push(o.dphi_cm);
-                    cols.p_s.push(o.p_s);
-                    cols.m_s.push(o.m_s);
-                    cols.cos_s.push(o.cos_s);
-                    cols.dphi_s.push(o.dphi_s);
-                    cols.dphi_si.push(o.dphi_si);
-                    cols.pt_s.push(o.pt_s);
-                    cols.eta_s.push(o.eta_s);
-                    cols.phi_s.push(o.phi_s);
-                    cols.pz_s.push(o.pz_s);
-                    cols.m_x2a.push(o.m_x2a);
-                    cols.m_x2b.push(o.m_x2b);
-                    cols.m_v.push(o.m_v);
-                    cols.m_va.push(o.m_va);
-                    cols.m_vb.push(o.m_vb);
-                    cols.m_ja.push(o.m_ja);
-                    cols.m_jb.push(o.m_jb);
-                    cols.m_la.push(o.m_la);
-                    cols.m_lb.push(o.m_lb);
-                    cols.cos_ja.push(o.cos_ja);
-                    cols.cos_jb.push(o.cos_jb);
-                    cols.cos_la.push(o.cos_la);
-                    cols.cos_lb.push(o.cos_lb);
-                    cols.p_isr.push(o.p_isr);
-                    cols.m_isr.push(o.m_isr);
-                    cols.r_isr_t.push(o.r_isr_t);
-                    cols.p_x2.push(o.p_x2);
-                    cols.p_x2_boost_t.push(o.p_x2_boost_t);
-                    cols.m_x2a_boost_t.push(o.m_x2a_boost_t);
-                    cols.m_x2b_boost_t.push(o.m_x2b_boost_t);
-                    cols.m_s_perp_cm0.push(o.m_s_perp_cm0);
-                    cols.m_a_perp_cm0.push(o.m_a_perp_cm0);
-                    cols.m_b_perp_cm0.push(o.m_b_perp_cm0);
-                    cols.m_q_perp_cm0.push(o.m_q_perp_cm0);
-                    cols.gamma_perp_cm0.push(o.gamma_perp_cm0);
-                    cols.m_s_cm0.push(o.m_s_cm0);
-                    cols.m_a_cm0.push(o.m_a_cm0);
-                    cols.m_b_cm0.push(o.m_b_cm0);
-                    cols.m_q_cm0.push(o.m_q_cm0);
-                    cols.gamma_cm0.push(o.gamma_cm0);
-                    cols.m_qv.push(o.m_qv);
-                    cols.gamma_v.push(o.gamma_v);
-                    cols.cos_decay_angle_s.push(o.cos_decay_angle_s);
-                    cols.cos_decay_angle_pa.push(o.cos_decay_angle_pa);
-                    cols.cos_decay_angle_pb.push(o.cos_decay_angle_pb);
-                }
-                None => {
-                    cols.valid.push(false);
-                    cols.pt_isr.push(f64::NAN);
-                    cols.r_isr.push(f64::NAN);
-                    cols.m_perp.push(f64::NAN);
-                    cols.gamma_t.push(f64::NAN);
-                    cols.pt_cm.push(f64::NAN);
-                    cols.pz_cm.push(f64::NAN);
-                    cols.dphi_cm_i.push(f64::NAN);
-                    cols.dphi_met_v.push(f64::NAN);
-                    cols.lephad_e_ratio.push(f64::NAN);
-                    cols.lead_sjet_pt45.push(false);
-                    cols.b_side_is_a.push(false);
-
-                    cols.index_jet_isr.push_empty();
-                    cols.index_jet_s.push_empty();
-                    cols.index_jet_a.push_empty();
-                    cols.index_jet_b.push_empty();
-                    cols.index_lep_s.push_empty();
-                    cols.index_lep_a.push_empty();
-                    cols.index_lep_b.push_empty();
-
-                    cols.n_jet_isr.push(0);
-                    cols.n_jet_s.push(0);
-                    cols.n_jet_a.push(0);
-                    cols.n_jet_b.push(0);
-                    cols.n_bjet_isr.push(0);
-                    cols.n_bjet_s.push(0);
-                    cols.n_bjet_a.push(0);
-                    cols.n_bjet_b.push(0);
-                    cols.n_lep_s.push(0);
-                    cols.n_lep_a.push(0);
-                    cols.n_lep_b.push(0);
-
-                    cols.eta_cm.push(f64::NAN);
-                    cols.phi_cm.push(f64::NAN);
-                    cols.m_cm.push(f64::NAN);
-                    cols.cos_cm.push(f64::NAN);
-                    cols.dphi_cm.push(f64::NAN);
-                    cols.p_s.push(f64::NAN);
-                    cols.m_s.push(f64::NAN);
-                    cols.cos_s.push(f64::NAN);
-                    cols.dphi_s.push(f64::NAN);
-                    cols.dphi_si.push(f64::NAN);
-                    cols.pt_s.push(f64::NAN);
-                    cols.eta_s.push(f64::NAN);
-                    cols.phi_s.push(f64::NAN);
-                    cols.pz_s.push(f64::NAN);
-                    cols.m_x2a.push(f64::NAN);
-                    cols.m_x2b.push(f64::NAN);
-                    cols.m_v.push(f64::NAN);
-                    cols.m_va.push(f64::NAN);
-                    cols.m_vb.push(f64::NAN);
-                    cols.m_ja.push(f64::NAN);
-                    cols.m_jb.push(f64::NAN);
-                    cols.m_la.push(f64::NAN);
-                    cols.m_lb.push(f64::NAN);
-                    cols.cos_ja.push(f64::NAN);
-                    cols.cos_jb.push(f64::NAN);
-                    cols.cos_la.push(f64::NAN);
-                    cols.cos_lb.push(f64::NAN);
-                    cols.p_isr.push(f64::NAN);
-                    cols.m_isr.push(f64::NAN);
-                    cols.r_isr_t.push(f64::NAN);
-                    cols.p_x2.push(f64::NAN);
-                    cols.p_x2_boost_t.push(f64::NAN);
-                    cols.m_x2a_boost_t.push(f64::NAN);
-                    cols.m_x2b_boost_t.push(f64::NAN);
-                    cols.m_s_perp_cm0.push(f64::NAN);
-                    cols.m_a_perp_cm0.push(f64::NAN);
-                    cols.m_b_perp_cm0.push(f64::NAN);
-                    cols.m_q_perp_cm0.push(f64::NAN);
-                    cols.gamma_perp_cm0.push(f64::NAN);
-                    cols.m_s_cm0.push(f64::NAN);
-                    cols.m_a_cm0.push(f64::NAN);
-                    cols.m_b_cm0.push(f64::NAN);
-                    cols.m_q_cm0.push(f64::NAN);
-                    cols.gamma_cm0.push(f64::NAN);
-                    cols.m_qv.push(f64::NAN);
-                    cols.gamma_v.push(f64::NAN);
-                    cols.cos_decay_angle_s.push(f64::NAN);
-                    cols.cos_decay_angle_pa.push(f64::NAN);
-                    cols.cos_decay_angle_pb.push(f64::NAN);
-                }
-            }
         }
-        cols
+    }
+
+    fn push_valid(&mut self, o: &JetsLepsIsrOutput) {
+        self.valid.push(true);
+        self.pt_isr.push(o.pt_isr);
+        self.r_isr.push(o.r_isr);
+        self.m_perp.push(o.m_perp);
+        self.gamma_t.push(o.gamma_t);
+        self.pt_cm.push(o.pt_cm);
+        self.pz_cm.push(o.pz_cm);
+        self.dphi_cm_i.push(o.dphi_cm_i);
+        self.dphi_met_v.push(o.dphi_met_v);
+        self.lephad_e_ratio.push(o.lephad_e_ratio);
+        self.lead_sjet_pt45.push(o.lead_sjet_pt45);
+        self.b_side_is_a.push(o.b_side_is_a);
+
+        self.index_jet_isr.push_slice(&o.index_jet_isr);
+        self.index_jet_s.push_slice(&o.index_jet_s);
+        self.index_jet_a.push_slice(&o.index_jet_a);
+        self.index_jet_b.push_slice(&o.index_jet_b);
+        self.index_lep_s.push_slice(&o.index_lep_s);
+        self.index_lep_a.push_slice(&o.index_lep_a);
+        self.index_lep_b.push_slice(&o.index_lep_b);
+
+        self.n_jet_isr.push(o.n_jet_isr as i64);
+        self.n_jet_s.push(o.n_jet_s as i64);
+        self.n_jet_a.push(o.n_jet_a as i64);
+        self.n_jet_b.push(o.n_jet_b as i64);
+        self.n_bjet_isr.push(o.n_bjet_isr as i64);
+        self.n_bjet_s.push(o.n_bjet_s as i64);
+        self.n_bjet_a.push(o.n_bjet_a as i64);
+        self.n_bjet_b.push(o.n_bjet_b as i64);
+        self.n_lep_s.push(o.n_lep_s as i64);
+        self.n_lep_a.push(o.n_lep_a as i64);
+        self.n_lep_b.push(o.n_lep_b as i64);
+
+        self.eta_cm.push(o.eta_cm);
+        self.phi_cm.push(o.phi_cm);
+        self.m_cm.push(o.m_cm);
+        self.cos_cm.push(o.cos_cm);
+        self.dphi_cm.push(o.dphi_cm);
+        self.p_s.push(o.p_s);
+        self.m_s.push(o.m_s);
+        self.cos_s.push(o.cos_s);
+        self.dphi_s.push(o.dphi_s);
+        self.dphi_si.push(o.dphi_si);
+        self.pt_s.push(o.pt_s);
+        self.eta_s.push(o.eta_s);
+        self.phi_s.push(o.phi_s);
+        self.pz_s.push(o.pz_s);
+        self.m_x2a.push(o.m_x2a);
+        self.m_x2b.push(o.m_x2b);
+        self.m_v.push(o.m_v);
+        self.m_va.push(o.m_va);
+        self.m_vb.push(o.m_vb);
+        self.m_ja.push(o.m_ja);
+        self.m_jb.push(o.m_jb);
+        self.m_la.push(o.m_la);
+        self.m_lb.push(o.m_lb);
+        self.cos_ja.push(o.cos_ja);
+        self.cos_jb.push(o.cos_jb);
+        self.cos_la.push(o.cos_la);
+        self.cos_lb.push(o.cos_lb);
+        self.p_isr.push(o.p_isr);
+        self.m_isr.push(o.m_isr);
+        self.r_isr_t.push(o.r_isr_t);
+        self.p_x2.push(o.p_x2);
+        self.p_x2_boost_t.push(o.p_x2_boost_t);
+        self.m_x2a_boost_t.push(o.m_x2a_boost_t);
+        self.m_x2b_boost_t.push(o.m_x2b_boost_t);
+        self.m_s_perp_cm0.push(o.m_s_perp_cm0);
+        self.m_a_perp_cm0.push(o.m_a_perp_cm0);
+        self.m_b_perp_cm0.push(o.m_b_perp_cm0);
+        self.m_q_perp_cm0.push(o.m_q_perp_cm0);
+        self.gamma_perp_cm0.push(o.gamma_perp_cm0);
+        self.m_s_cm0.push(o.m_s_cm0);
+        self.m_a_cm0.push(o.m_a_cm0);
+        self.m_b_cm0.push(o.m_b_cm0);
+        self.m_q_cm0.push(o.m_q_cm0);
+        self.gamma_cm0.push(o.gamma_cm0);
+        self.m_qv.push(o.m_qv);
+        self.gamma_v.push(o.gamma_v);
+        self.cos_decay_angle_s.push(o.cos_decay_angle_s);
+        self.cos_decay_angle_pa.push(o.cos_decay_angle_pa);
+        self.cos_decay_angle_pb.push(o.cos_decay_angle_pb);
+    }
+
+    fn push_invalid(&mut self) {
+        self.valid.push(false);
+        self.pt_isr.push(f64::NAN);
+        self.r_isr.push(f64::NAN);
+        self.m_perp.push(f64::NAN);
+        self.gamma_t.push(f64::NAN);
+        self.pt_cm.push(f64::NAN);
+        self.pz_cm.push(f64::NAN);
+        self.dphi_cm_i.push(f64::NAN);
+        self.dphi_met_v.push(f64::NAN);
+        self.lephad_e_ratio.push(f64::NAN);
+        self.lead_sjet_pt45.push(false);
+        self.b_side_is_a.push(false);
+
+        self.index_jet_isr.push_empty();
+        self.index_jet_s.push_empty();
+        self.index_jet_a.push_empty();
+        self.index_jet_b.push_empty();
+        self.index_lep_s.push_empty();
+        self.index_lep_a.push_empty();
+        self.index_lep_b.push_empty();
+
+        self.n_jet_isr.push(0);
+        self.n_jet_s.push(0);
+        self.n_jet_a.push(0);
+        self.n_jet_b.push(0);
+        self.n_bjet_isr.push(0);
+        self.n_bjet_s.push(0);
+        self.n_bjet_a.push(0);
+        self.n_bjet_b.push(0);
+        self.n_lep_s.push(0);
+        self.n_lep_a.push(0);
+        self.n_lep_b.push(0);
+
+        self.eta_cm.push(f64::NAN);
+        self.phi_cm.push(f64::NAN);
+        self.m_cm.push(f64::NAN);
+        self.cos_cm.push(f64::NAN);
+        self.dphi_cm.push(f64::NAN);
+        self.p_s.push(f64::NAN);
+        self.m_s.push(f64::NAN);
+        self.cos_s.push(f64::NAN);
+        self.dphi_s.push(f64::NAN);
+        self.dphi_si.push(f64::NAN);
+        self.pt_s.push(f64::NAN);
+        self.eta_s.push(f64::NAN);
+        self.phi_s.push(f64::NAN);
+        self.pz_s.push(f64::NAN);
+        self.m_x2a.push(f64::NAN);
+        self.m_x2b.push(f64::NAN);
+        self.m_v.push(f64::NAN);
+        self.m_va.push(f64::NAN);
+        self.m_vb.push(f64::NAN);
+        self.m_ja.push(f64::NAN);
+        self.m_jb.push(f64::NAN);
+        self.m_la.push(f64::NAN);
+        self.m_lb.push(f64::NAN);
+        self.cos_ja.push(f64::NAN);
+        self.cos_jb.push(f64::NAN);
+        self.cos_la.push(f64::NAN);
+        self.cos_lb.push(f64::NAN);
+        self.p_isr.push(f64::NAN);
+        self.m_isr.push(f64::NAN);
+        self.r_isr_t.push(f64::NAN);
+        self.p_x2.push(f64::NAN);
+        self.p_x2_boost_t.push(f64::NAN);
+        self.m_x2a_boost_t.push(f64::NAN);
+        self.m_x2b_boost_t.push(f64::NAN);
+        self.m_s_perp_cm0.push(f64::NAN);
+        self.m_a_perp_cm0.push(f64::NAN);
+        self.m_b_perp_cm0.push(f64::NAN);
+        self.m_q_perp_cm0.push(f64::NAN);
+        self.gamma_perp_cm0.push(f64::NAN);
+        self.m_s_cm0.push(f64::NAN);
+        self.m_a_cm0.push(f64::NAN);
+        self.m_b_cm0.push(f64::NAN);
+        self.m_q_cm0.push(f64::NAN);
+        self.gamma_cm0.push(f64::NAN);
+        self.m_qv.push(f64::NAN);
+        self.gamma_v.push(f64::NAN);
+        self.cos_decay_angle_s.push(f64::NAN);
+        self.cos_decay_angle_pa.push(f64::NAN);
+        self.cos_decay_angle_pb.push(f64::NAN);
     }
 
     fn into_py_dict<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -519,9 +526,8 @@ struct T1Columns {
 }
 
 impl T1Columns {
-    fn from_results(results: Vec<Option<LepsIsrOutput>>) -> Self {
-        let n = results.len();
-        let mut cols = Self {
+    fn with_capacity(n: usize) -> Self {
+        Self {
             valid: Vec::with_capacity(n),
             pt_isr: Vec::with_capacity(n),
             r_isr: Vec::with_capacity(n),
@@ -547,66 +553,63 @@ impl T1Columns {
             index_lep_b: PackedJagged::with_events(n),
             n_lep_a: Vec::with_capacity(n),
             n_lep_b: Vec::with_capacity(n),
-        };
-        for item in results {
-            match item {
-                Some(o) => {
-                    cols.valid.push(true);
-                    cols.pt_isr.push(o.pt_isr);
-                    cols.r_isr.push(o.r_isr);
-                    cols.m_perp.push(o.m_perp);
-                    cols.gamma_t.push(o.gamma_t);
-                    cols.pt_cm.push(o.pt_cm);
-                    cols.pz_cm.push(o.pz_cm);
-                    cols.dphi_cm_i.push(o.dphi_cm_i);
-                    cols.dphi_met_v.push(o.dphi_met_v);
-                    cols.m_s.push(o.m_s);
-                    cols.m_pa.push(o.m_pa);
-                    cols.m_pb.push(o.m_pb);
-                    cols.m_va.push(o.m_va);
-                    cols.m_vb.push(o.m_vb);
-                    cols.m_a_ratio.push(o.m_a_ratio);
-                    cols.m_b_ratio.push(o.m_b_ratio);
-                    cols.m_qv.push(o.m_qv);
-                    cols.gamma_v.push(o.gamma_v);
-                    cols.m_perp0.push(o.m_perp0);
-                    cols.gamma_t0.push(o.gamma_t0);
-                    cols.b_side_is_a.push(o.b_side_is_a);
-                    cols.index_lep_a.push_slice(&o.index_lep_a);
-                    cols.index_lep_b.push_slice(&o.index_lep_b);
-                    cols.n_lep_a.push(o.n_lep_a as i64);
-                    cols.n_lep_b.push(o.n_lep_b as i64);
-                }
-                None => {
-                    cols.valid.push(false);
-                    cols.pt_isr.push(f64::NAN);
-                    cols.r_isr.push(f64::NAN);
-                    cols.m_perp.push(f64::NAN);
-                    cols.gamma_t.push(f64::NAN);
-                    cols.pt_cm.push(f64::NAN);
-                    cols.pz_cm.push(f64::NAN);
-                    cols.dphi_cm_i.push(f64::NAN);
-                    cols.dphi_met_v.push(f64::NAN);
-                    cols.m_s.push(f64::NAN);
-                    cols.m_pa.push(f64::NAN);
-                    cols.m_pb.push(f64::NAN);
-                    cols.m_va.push(f64::NAN);
-                    cols.m_vb.push(f64::NAN);
-                    cols.m_a_ratio.push(f64::NAN);
-                    cols.m_b_ratio.push(f64::NAN);
-                    cols.m_qv.push(f64::NAN);
-                    cols.gamma_v.push(f64::NAN);
-                    cols.m_perp0.push(f64::NAN);
-                    cols.gamma_t0.push(f64::NAN);
-                    cols.b_side_is_a.push(false);
-                    cols.index_lep_a.push_empty();
-                    cols.index_lep_b.push_empty();
-                    cols.n_lep_a.push(0);
-                    cols.n_lep_b.push(0);
-                }
-            }
         }
-        cols
+    }
+
+    fn push_valid(&mut self, o: &LepsIsrOutput) {
+        self.valid.push(true);
+        self.pt_isr.push(o.pt_isr);
+        self.r_isr.push(o.r_isr);
+        self.m_perp.push(o.m_perp);
+        self.gamma_t.push(o.gamma_t);
+        self.pt_cm.push(o.pt_cm);
+        self.pz_cm.push(o.pz_cm);
+        self.dphi_cm_i.push(o.dphi_cm_i);
+        self.dphi_met_v.push(o.dphi_met_v);
+        self.m_s.push(o.m_s);
+        self.m_pa.push(o.m_pa);
+        self.m_pb.push(o.m_pb);
+        self.m_va.push(o.m_va);
+        self.m_vb.push(o.m_vb);
+        self.m_a_ratio.push(o.m_a_ratio);
+        self.m_b_ratio.push(o.m_b_ratio);
+        self.m_qv.push(o.m_qv);
+        self.gamma_v.push(o.gamma_v);
+        self.m_perp0.push(o.m_perp0);
+        self.gamma_t0.push(o.gamma_t0);
+        self.b_side_is_a.push(o.b_side_is_a);
+        self.index_lep_a.push_slice(&o.index_lep_a);
+        self.index_lep_b.push_slice(&o.index_lep_b);
+        self.n_lep_a.push(o.n_lep_a as i64);
+        self.n_lep_b.push(o.n_lep_b as i64);
+    }
+
+    fn push_invalid(&mut self) {
+        self.valid.push(false);
+        self.pt_isr.push(f64::NAN);
+        self.r_isr.push(f64::NAN);
+        self.m_perp.push(f64::NAN);
+        self.gamma_t.push(f64::NAN);
+        self.pt_cm.push(f64::NAN);
+        self.pz_cm.push(f64::NAN);
+        self.dphi_cm_i.push(f64::NAN);
+        self.dphi_met_v.push(f64::NAN);
+        self.m_s.push(f64::NAN);
+        self.m_pa.push(f64::NAN);
+        self.m_pb.push(f64::NAN);
+        self.m_va.push(f64::NAN);
+        self.m_vb.push(f64::NAN);
+        self.m_a_ratio.push(f64::NAN);
+        self.m_b_ratio.push(f64::NAN);
+        self.m_qv.push(f64::NAN);
+        self.gamma_v.push(f64::NAN);
+        self.m_perp0.push(f64::NAN);
+        self.gamma_t0.push(f64::NAN);
+        self.b_side_is_a.push(false);
+        self.index_lep_a.push_empty();
+        self.index_lep_b.push_empty();
+        self.n_lep_a.push(0);
+        self.n_lep_b.push(0);
     }
 
     fn into_py_dict<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -642,7 +645,7 @@ impl T1Columns {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn solve_one_t0_event(
+fn solve_one_t0_event_into(
     ev: usize,
     j_off: &[usize],
     j_pt: FloatSlice<'_>,
@@ -655,16 +658,24 @@ fn solve_one_t0_event(
     l_eta: FloatSlice<'_>,
     l_phi: FloatSlice<'_>,
     l_m: FloatSlice<'_>,
-    met_pt: FloatSlice<'_>,
-    met_phi: FloatSlice<'_>,
+    met_a: FloatSlice<'_>,
+    met_b: FloatSlice<'_>,
+    mask: Option<&[bool]>,
+    cartesian_met: bool,
     solver: &mut JetsLepsIsrSolver,
     jets_buf: &mut Vec<FourVector>,
     leps_buf: &mut Vec<FourVector>,
-) -> Result<Option<JetsLepsIsrOutput>, RjrError> {
+    out_buf: &mut JetsLepsIsrOutput,
+) -> Result<bool, RjrError> {
+    if let Some(m) = mask {
+        if !m[ev] {
+            return Ok(false);
+        }
+    }
     let j_start = j_off[ev];
     let j_end = j_off[ev + 1];
     if j_start == j_end {
-        return Ok(None);
+        return Ok(false);
     }
     let l_start = l_off[ev];
     let l_end = l_off[ev + 1];
@@ -692,14 +703,18 @@ fn solve_one_t0_event(
     }
 
     let btag_slice = j_btag.map_or(&[][..], |b| &b[j_start..j_end]);
-    let met = Vec3::from_pt_phi(met_pt.get(ev), met_phi.get(ev));
+    let met = if cartesian_met {
+        Vec3::new(met_a.get(ev), met_b.get(ev), 0.0)
+    } else {
+        Vec3::from_pt_phi(met_a.get(ev), met_b.get(ev))
+    };
     let input = EventInputRef::with_btags(jets_buf, btag_slice, leps_buf, met);
-    solver.solve_ref(input).map(Some)
+    solver.solve_ref_into_opt(input, out_buf)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn solve_one_t1_event(
+fn solve_one_t1_event_into(
     ev: usize,
     j_off: &[usize],
     j_pt: FloatSlice<'_>,
@@ -711,19 +726,27 @@ fn solve_one_t1_event(
     l_eta: FloatSlice<'_>,
     l_phi: FloatSlice<'_>,
     l_m: FloatSlice<'_>,
-    met_pt: FloatSlice<'_>,
-    met_phi: FloatSlice<'_>,
+    met_a: FloatSlice<'_>,
+    met_b: FloatSlice<'_>,
+    mask: Option<&[bool]>,
+    cartesian_met: bool,
     solver: &mut LepsIsrSolver,
     jets_buf: &mut Vec<FourVector>,
     leps_buf: &mut Vec<FourVector>,
-) -> Result<Option<LepsIsrOutput>, RjrError> {
-    let l_start = l_off[ev];
-    let l_end = l_off[ev + 1];
-    if l_end - l_start < 2 {
-        return Ok(None);
+    out_buf: &mut LepsIsrOutput,
+) -> Result<bool, RjrError> {
+    if let Some(m) = mask {
+        if !m[ev] {
+            return Ok(false);
+        }
     }
     let j_start = j_off[ev];
     let j_end = j_off[ev + 1];
+    let l_start = l_off[ev];
+    let l_end = l_off[ev + 1];
+    if j_end == j_start || l_end - l_start < 2 {
+        return Ok(false);
+    }
 
     jets_buf.clear();
     jets_buf.reserve(j_end - j_start);
@@ -747,9 +770,14 @@ fn solve_one_t1_event(
         ));
     }
 
-    let met = Vec3::from_pt_phi(met_pt.get(ev), met_phi.get(ev));
+    let met = if cartesian_met {
+        Vec3::new(met_a.get(ev), met_b.get(ev), 0.0)
+    } else {
+        Vec3::from_pt_phi(met_a.get(ev), met_b.get(ev))
+    };
     let input = EventInputRef::new(jets_buf, leps_buf, met);
-    solver.solve_ref(input).map(Some)
+    solver.solve_ref_into(input, out_buf)?;
+    Ok(true)
 }
 
 #[pyfunction]
@@ -768,7 +796,12 @@ fn solve_one_t1_event(
     met_pt,
     met_phi,
     jet_is_btag = None,
-    parallel = true
+    parallel = true,
+    *,
+    mask = None,
+    cartesian_met = false,
+    on_error = "raise",
+    max_trials = None
 ))]
 pub fn jets_leps_isr_batch<'py>(
     py: Python<'py>,
@@ -786,7 +819,14 @@ pub fn jets_leps_isr_batch<'py>(
     met_phi: &Bound<'py, PyAny>,
     jet_is_btag: Option<&Bound<'py, PyAny>>,
     parallel: bool,
+    mask: Option<&Bound<'py, PyAny>>,
+    cartesian_met: bool,
+    on_error: &str,
+    max_trials: Option<u128>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let lenient = parse_on_error(on_error)?;
+    let max_trials = max_trials.unwrap_or(DEFAULT_MAX_TRIALS);
+
     let j_off = extract_offsets(jet_offsets, "jet_offsets")?;
     let j_pt = FloatInput::extract(jet_pt, "jet_pt")?;
     let j_eta = FloatInput::extract(jet_eta, "jet_eta")?;
@@ -804,6 +844,7 @@ pub fn jets_leps_isr_batch<'py>(
     let btag = jet_is_btag
         .map(|b| extract_bool_1d(b, "jet_is_btag"))
         .transpose()?;
+    let mask_arr = mask.map(|m| extract_bool_1d(m, "mask")).transpose()?;
 
     let ctx = "jets_leps_isr_batch";
     check_same_len(j_pt.len(), j_eta.len(), ctx, "jet_pt", "jet_eta")?;
@@ -820,6 +861,9 @@ pub fn jets_leps_isr_batch<'py>(
     check_same_len(n_events, l_off.events(), ctx, "jet_offsets", "lep_offsets")?;
     check_same_len(n_events, m_pt.len(), ctx, "jet_offsets", "met_pt")?;
     check_same_len(n_events, m_phi.len(), ctx, "jet_offsets", "met_phi")?;
+    if let Some(ref m) = mask_arr {
+        check_same_len(n_events, m.len(), ctx, "jet_offsets", "mask")?;
+    }
 
     let j_off_s = j_off.as_slice();
     let l_off_s = l_off.as_slice();
@@ -831,6 +875,7 @@ pub fn jets_leps_isr_batch<'py>(
     let j_phi_s = j_phi.as_float_slice();
     let j_m_s = j_m.as_float_slice();
     let btag_s = btag.as_ref().map(|b| b.as_slice());
+    let mask_s = mask_arr.as_ref().map(|m| m.as_slice());
 
     let l_pt_s = l_pt.as_float_slice();
     let l_eta_s = l_eta.as_float_slice();
@@ -842,27 +887,71 @@ pub fn jets_leps_isr_batch<'py>(
 
     let cols = py
         .detach(move || -> Result<T0Columns, RjrError> {
-            let results: Vec<Option<JetsLepsIsrOutput>> = if parallel {
-                (0..n_events)
+            let mut cols = T0Columns::with_capacity(n_events);
+            if parallel {
+                // Collect per-event Results first, then scan in ascending event order
+                // so parallel error reporting is 100% deterministic (lowest failing index).
+                let per_event: Vec<Result<Option<JetsLepsIsrOutput>, RjrError>> = (0..n_events)
                     .into_par_iter()
                     .map_init(
-                        || (JetsLepsIsrSolver::new(), Vec::new(), Vec::new()),
-                        |(solver, jbuf, lbuf), ev| {
-                            solve_one_t0_event(
-                                ev, j_off_s, j_pt_s, j_eta_s, j_phi_s, j_m_s, btag_s, l_off_s,
-                                l_pt_s, l_eta_s, l_phi_s, l_m_s, m_pt_s, m_phi_s, solver, jbuf,
-                                lbuf,
+                        || {
+                            (
+                                JetsLepsIsrSolver::with_max_trials(max_trials),
+                                Vec::new(),
+                                Vec::new(),
+                                JetsLepsIsrOutput::default(),
                             )
                         },
+                        |(solver, jbuf, lbuf, obuf), ev| {
+                            if solve_one_t0_event_into(
+                                ev,
+                                j_off_s,
+                                j_pt_s,
+                                j_eta_s,
+                                j_phi_s,
+                                j_m_s,
+                                btag_s,
+                                l_off_s,
+                                l_pt_s,
+                                l_eta_s,
+                                l_phi_s,
+                                l_m_s,
+                                m_pt_s,
+                                m_phi_s,
+                                mask_s,
+                                cartesian_met,
+                                solver,
+                                jbuf,
+                                lbuf,
+                                obuf,
+                            )? {
+                                Ok(Some(obuf.clone()))
+                            } else {
+                                Ok(None)
+                            }
+                        },
                     )
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect();
+                for (ev, res) in per_event.into_iter().enumerate() {
+                    match res {
+                        Ok(Some(o)) => cols.push_valid(&o),
+                        Ok(None) => cols.push_invalid(),
+                        Err(e) => {
+                            if lenient {
+                                cols.push_invalid();
+                            } else {
+                                return Err(e.in_event(ev));
+                            }
+                        }
+                    }
+                }
             } else {
-                let mut solver = JetsLepsIsrSolver::new();
+                let mut solver = JetsLepsIsrSolver::with_max_trials(max_trials);
                 let mut jbuf = Vec::new();
                 let mut lbuf = Vec::new();
-                let mut out = Vec::with_capacity(n_events);
+                let mut obuf = JetsLepsIsrOutput::default();
                 for ev in 0..n_events {
-                    out.push(solve_one_t0_event(
+                    match solve_one_t0_event_into(
                         ev,
                         j_off_s,
                         j_pt_s,
@@ -877,14 +966,26 @@ pub fn jets_leps_isr_batch<'py>(
                         l_m_s,
                         m_pt_s,
                         m_phi_s,
+                        mask_s,
+                        cartesian_met,
                         &mut solver,
                         &mut jbuf,
                         &mut lbuf,
-                    )?);
+                        &mut obuf,
+                    ) {
+                        Ok(true) => cols.push_valid(&obuf),
+                        Ok(false) => cols.push_invalid(),
+                        Err(e) => {
+                            if lenient {
+                                cols.push_invalid();
+                            } else {
+                                return Err(e.in_event(ev));
+                            }
+                        }
+                    }
                 }
-                out
-            };
-            Ok(T0Columns::from_results(results))
+            }
+            Ok(cols)
         })
         .map_err(rjr_err_to_py)?;
 
@@ -906,7 +1007,12 @@ pub fn jets_leps_isr_batch<'py>(
     lep_m,
     met_pt,
     met_phi,
-    parallel = true
+    parallel = true,
+    *,
+    mask = None,
+    cartesian_met = false,
+    on_error = "raise",
+    max_trials = None
 ))]
 pub fn leps_isr_batch<'py>(
     py: Python<'py>,
@@ -923,7 +1029,14 @@ pub fn leps_isr_batch<'py>(
     met_pt: &Bound<'py, PyAny>,
     met_phi: &Bound<'py, PyAny>,
     parallel: bool,
+    mask: Option<&Bound<'py, PyAny>>,
+    cartesian_met: bool,
+    on_error: &str,
+    max_trials: Option<u128>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let lenient = parse_on_error(on_error)?;
+    let max_trials = max_trials.unwrap_or(DEFAULT_MAX_TRIALS);
+
     let j_off = extract_offsets(jet_offsets, "jet_offsets")?;
     let j_pt = FloatInput::extract(jet_pt, "jet_pt")?;
     let j_eta = FloatInput::extract(jet_eta, "jet_eta")?;
@@ -938,6 +1051,7 @@ pub fn leps_isr_batch<'py>(
 
     let m_pt = FloatInput::extract(met_pt, "met_pt")?;
     let m_phi = FloatInput::extract(met_phi, "met_phi")?;
+    let mask_arr = mask.map(|m| extract_bool_1d(m, "mask")).transpose()?;
 
     let ctx = "leps_isr_batch";
     check_same_len(j_pt.len(), j_eta.len(), ctx, "jet_pt", "jet_eta")?;
@@ -951,6 +1065,9 @@ pub fn leps_isr_batch<'py>(
     check_same_len(n_events, l_off.events(), ctx, "jet_offsets", "lep_offsets")?;
     check_same_len(n_events, m_pt.len(), ctx, "jet_offsets", "met_pt")?;
     check_same_len(n_events, m_phi.len(), ctx, "jet_offsets", "met_phi")?;
+    if let Some(ref m) = mask_arr {
+        check_same_len(n_events, m.len(), ctx, "jet_offsets", "mask")?;
+    }
 
     let j_off_s = j_off.as_slice();
     let l_off_s = l_off.as_slice();
@@ -961,6 +1078,7 @@ pub fn leps_isr_batch<'py>(
     let j_eta_s = j_eta.as_float_slice();
     let j_phi_s = j_phi.as_float_slice();
     let j_m_s = j_m.as_float_slice();
+    let mask_s = mask_arr.as_ref().map(|m| m.as_slice());
 
     let l_pt_s = l_pt.as_float_slice();
     let l_eta_s = l_eta.as_float_slice();
@@ -972,26 +1090,68 @@ pub fn leps_isr_batch<'py>(
 
     let cols = py
         .detach(move || -> Result<T1Columns, RjrError> {
-            let results: Vec<Option<LepsIsrOutput>> = if parallel {
-                (0..n_events)
+            let mut cols = T1Columns::with_capacity(n_events);
+            if parallel {
+                let per_event: Vec<Result<Option<LepsIsrOutput>, RjrError>> = (0..n_events)
                     .into_par_iter()
                     .map_init(
-                        || (LepsIsrSolver::new(), Vec::new(), Vec::new()),
-                        |(solver, jbuf, lbuf), ev| {
-                            solve_one_t1_event(
-                                ev, j_off_s, j_pt_s, j_eta_s, j_phi_s, j_m_s, l_off_s, l_pt_s,
-                                l_eta_s, l_phi_s, l_m_s, m_pt_s, m_phi_s, solver, jbuf, lbuf,
+                        || {
+                            (
+                                LepsIsrSolver::with_max_trials(max_trials),
+                                Vec::new(),
+                                Vec::new(),
+                                LepsIsrOutput::default(),
                             )
                         },
+                        |(solver, jbuf, lbuf, obuf), ev| {
+                            if solve_one_t1_event_into(
+                                ev,
+                                j_off_s,
+                                j_pt_s,
+                                j_eta_s,
+                                j_phi_s,
+                                j_m_s,
+                                l_off_s,
+                                l_pt_s,
+                                l_eta_s,
+                                l_phi_s,
+                                l_m_s,
+                                m_pt_s,
+                                m_phi_s,
+                                mask_s,
+                                cartesian_met,
+                                solver,
+                                jbuf,
+                                lbuf,
+                                obuf,
+                            )? {
+                                Ok(Some(obuf.clone()))
+                            } else {
+                                Ok(None)
+                            }
+                        },
                     )
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect();
+                for (ev, res) in per_event.into_iter().enumerate() {
+                    match res {
+                        Ok(Some(o)) => cols.push_valid(&o),
+                        Ok(None) => cols.push_invalid(),
+                        Err(e) => {
+                            if lenient {
+                                cols.push_invalid();
+                            } else {
+                                return Err(e.in_event(ev));
+                            }
+                        }
+                    }
+                }
             } else {
-                let mut solver = LepsIsrSolver::new();
+                let mut solver = LepsIsrSolver::with_max_trials(max_trials);
                 let mut jbuf = Vec::new();
                 let mut lbuf = Vec::new();
-                let mut out = Vec::with_capacity(n_events);
+                let mut obuf = LepsIsrOutput::default();
                 for ev in 0..n_events {
-                    out.push(solve_one_t1_event(
+                    match solve_one_t1_event_into(
                         ev,
                         j_off_s,
                         j_pt_s,
@@ -1005,14 +1165,26 @@ pub fn leps_isr_batch<'py>(
                         l_m_s,
                         m_pt_s,
                         m_phi_s,
+                        mask_s,
+                        cartesian_met,
                         &mut solver,
                         &mut jbuf,
                         &mut lbuf,
-                    )?);
+                        &mut obuf,
+                    ) {
+                        Ok(true) => cols.push_valid(&obuf),
+                        Ok(false) => cols.push_invalid(),
+                        Err(e) => {
+                            if lenient {
+                                cols.push_invalid();
+                            } else {
+                                return Err(e.in_event(ev));
+                            }
+                        }
+                    }
                 }
-                out
-            };
-            Ok(T1Columns::from_results(results))
+            }
+            Ok(cols)
         })
         .map_err(rjr_err_to_py)?;
 

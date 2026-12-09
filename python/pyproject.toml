@@ -14,7 +14,8 @@ keywords = ["hep", "physics", "cms", "rjr", "restframes", "awkward", "numpy", "p
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -26,7 +27,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 requires-python = ">=3.11"
-dependencies = ["numpy"]
+dependencies = ["numpy>=1.26"]
 
 [project.urls]
 Homepage = "https://github.com/derekgrove/hep-rjr"
@@ -42,3 +43,4 @@ all = ["awkward", "pyarrow", "hep-fig>=1.0"]
 python-source = "python"
 module-name = "hep_rjr._hep_rjr"
 features = ["pyo3/extension-module"]
+include = ["THIRD-PARTY-NOTICES"]
