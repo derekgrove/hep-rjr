@@ -29,16 +29,25 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RjrError;
-use crate::lorentz::{clamp_nonneg, get_p, FourVector, Vec3};
+use crate::kernels::{self, MinMassesSq2BodyBranch};
+use crate::lorentz::{clamp_nonneg, FourVector, Vec3};
 
 /// Maximum number of jets supported by the exhaustive combinatoric solver.
 ///
 /// The inclusive ISR+hemisphere search evaluates $(3^{N_{\text{jet}}} - 2^{N_{\text{jet}}}) \cdot 2^{N_{\text{lep}}}$
-/// inner combinations; capping at 20 prevents integer overflow and runaway runtimes.
+/// inner combinations; capping at 20 prevents integer overflow in bitmask tables.
 pub const MAX_JETS: usize = 20;
 
 /// Maximum number of leptons supported by the exhaustive combinatoric solver.
 pub const MAX_LEPTONS: usize = 20;
+
+/// Default upper bound on total combinatoric inner trials ($2^{24} = 16\,777\,216$),
+/// matching [`crate::engine::DEFAULT_MAX_COMBINATORIC_TRIALS`].
+pub const DEFAULT_MAX_TRIALS: u128 = 16_777_216;
+
+/// Maximum allowed absolute magnitude for any input four-vector or MET component (`1e70`),
+/// preventing `p^2` and `p^4` (`get_p`, `Vec3::angle`) overflow to `inf` / `NaN` inside kinematics.
+pub(crate) const MAX_INPUT_MAGNITUDE: f64 = 1e70;
 
 /// Minimum invariant mass below which `ReconstructionFrame::ReconstructFrame`
 /// (`ReconstructionFrame.cc:278`) zeroes a child's boost vector.
@@ -47,12 +56,6 @@ pub(crate) const MIN_BOOSTABLE_MASS: f64 = 1e-5;
 /// Minimum energy floor below which `RestFrame::GetFourVector` (`RestFrame.cc:468`)
 /// returns a zero four-vector.
 pub(crate) const MIN_FRAME_ENERGY: f64 = 1e-8;
-
-/// Minimum visible energy floor in `SetRapidityInvJigsaw::AnalyzeEvent` (`SetRapidityInvJigsaw.cc:62`).
-pub(crate) const VISIBLE_ENERGY_FLOOR: f64 = 1e-8;
-
-/// Empty-hemisphere energy threshold in `MinMassesSqInvJigsaw::AnalyzeEvent` (`MinMassesSqInvJigsaw.cc:112`).
-pub(crate) const EMPTY_SIDE_ENERGY: f64 = 1e-6;
 
 /// Canonical fixed indices for the 16 static frames of the `t = 0` (`JetsLeps_ISR`) tree.
 pub mod frame_idx {
@@ -324,27 +327,43 @@ impl<'a> EventInputRef<'a> {
 
 /// Complete `t = 0` (`JetsLeps_ISR`) output covering primary and extended
 /// RJR kinematic observables of the `JetsLeps_ISR` decay tree.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Note that certain ratio or mass-scale observables (such as `r_isr`, `r_isr_t`,
+/// `m_qv`, `gamma_v`, `gamma_t`, `gamma_cm0`, `gamma_perp_cm0`) can legitimately be
+/// `NaN` or non-finite on degenerate physical kinematics (for example, zero recoil
+/// momentum or slightly spacelike numerical sums matching upstream `RestFrames`).
+/// Call [`Self::all_finite`] to check whether every floating-point observable is finite.
+#[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct JetsLepsIsrOutput {
     // ---- Primary RJR kinematics ----
     /// Transverse momentum of `S` in `CM` via `S->GetTransverseFourVector(*CM).Vect().Mag()` (`PTISR`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub pt_isr: f64,
     /// Projection of `(X1a + X1b)` onto `S` in `CM` divided by `|p_S(CM)|` (`RISR`).
+    /// May be `NaN` if `|p_S(CM)| == 0`.
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub r_isr: f64,
     /// Perpendicular-boosted parent mass estimator $\sqrt{(M_{X2a,\perp}^2 + M_{X2b,\perp}^2)/2}$ (`Mperp`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_perp: f64,
     /// Inverse Lorentz-boost estimator $\gamma_\perp$ (`gammaT`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub gamma_t: f64,
     /// Lab transverse momentum of `CM` (`PTCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub pt_cm: f64,
     /// Lab longitudinal momentum of `CM` (`PzCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub pz_cm: f64,
     /// Azimuthal angle in `CM` between `CM` boost and visible children (`dphiCMI`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub dphi_cm_i: f64,
     /// Azimuthal difference in lab between visible `S` leaves and `ETMiss` (`dphiMET_V`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub dphi_met_v: f64,
     /// Lab leptonic energy fraction $E_{\text{lep}} / (E_{\text{lep}} + E_{\text{jet},S})$ (`lephad_E_ratio`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub lephad_e_ratio: f64,
     /// `true` if `Njet_S == 0` or the leading `S`-side jet has `pT < 45 GeV` (`leadSjet_Pt45`).
     pub lead_sjet_pt45: bool,
@@ -393,121 +412,340 @@ pub struct JetsLepsIsrOutput {
 
     // ---- Extended t = 0 observables ----
     /// Lab pseudorapidity of `CM` (`EtaCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub eta_cm: f64,
     /// Lab azimuth of `CM` (`PhiCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub phi_cm: f64,
     /// Lab invariant mass of `CM` (`MCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_cm: f64,
     /// Cosine decay angle of `CM` (`cosCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_cm: f64,
     /// Transverse decay angle of `CM` (`dphiCM`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub dphi_cm: f64,
     /// Momentum magnitude of `S` in `CM` (`PS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub p_s: f64,
     /// Invariant mass of `S` (`MS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_s: f64,
     /// Cosine decay angle of `S` (`cosS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_s: f64,
     /// Transverse decay angle of `S` (`dphiS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub dphi_s: f64,
     /// Azimuthal angle between `S` boost and `S` visible children (`dphiSI`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub dphi_si: f64,
     /// Lab transverse momentum of `S` (`PTS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub pt_s: f64,
     /// Lab pseudorapidity of `S` (`EtaS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub eta_s: f64,
     /// Lab azimuth of `S` (`PhiS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub phi_s: f64,
     /// Lab longitudinal momentum of `S` (`PzS`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub pz_s: f64,
     /// Reconstructed mass of relabeled hemisphere parent `X2a` (`MX2a`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_x2a: f64,
     /// Reconstructed mass of relabeled hemisphere parent `X2b` (`MX2b`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_x2b: f64,
     /// Invariant mass of all visible leaves in `S` (`MV`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_v: f64,
     /// Invariant mass of visible leaves in relabeled hemisphere `a` (`MVa`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_va: f64,
     /// Invariant mass of visible leaves in relabeled hemisphere `b` (`MVb`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_vb: f64,
     /// Mass of relabeled jet frame `Ja` (`MJa`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_ja: f64,
     /// Mass of relabeled jet frame `Jb` (`MJb`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_jb: f64,
     /// Mass of relabeled lepton frame `La` (`MLa`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_la: f64,
     /// Mass of relabeled lepton frame `Lb` (`MLb`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_lb: f64,
     /// `sJa->GetCosDecayAngle(*LAB)` after `BSideIsA` swap (`cosJa`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_ja: f64,
     /// `sJb->GetCosDecayAngle(*LAB)` after `BSideIsA` swap (`cosJb`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_jb: f64,
     /// `sLa->GetCosDecayAngle(*LAB)` after `BSideIsA` swap (`cosLa`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_la: f64,
     /// `sLb->GetCosDecayAngle(*LAB)` after `BSideIsA` swap (`cosLb`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_lb: f64,
     /// 3-momentum magnitude of `S` in `CM` (`PISR`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub p_isr: f64,
     /// Mass of `ISR` frame (`MISR`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_isr: f64,
-    /// Transverse ISR ratio (`RISRT`).
+    /// Transverse ISR ratio (`RISRT`). May be `NaN` if transverse recoil is zero.
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub r_isr_t: f64,
     /// Momentum magnitude of `X2a` in `S` (`PX2`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub p_x2: f64,
     /// Momentum magnitude of parallel-boost-removed `X2a` (`PX2_BoostT`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub p_x2_boost_t: f64,
     /// Parallel-boost-removed mass of relabeled `X2a` (`MX2a_BoostT`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_x2a_boost_t: f64,
     /// Parallel-boost-removed mass of relabeled `X2b` (`MX2b_BoostT`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_x2b_boost_t: f64,
     /// Massless CM-perpendicular total mass (`MSperpCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_s_perp_cm0: f64,
     /// Massless CM-perpendicular relabeled `a` mass (`MaPerpCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_a_perp_cm0: f64,
     /// Massless CM-perpendicular relabeled `b` mass (`MbPerpCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_b_perp_cm0: f64,
     /// Quadratic mean $\sqrt{(M_{a,\perp,0}^2 + M_{b,\perp,0}^2)/2}$ (`MQperpCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_q_perp_cm0: f64,
     /// $2 M_{Q,\perp,0} / M_{S,\perp,0}$ (`gammaPerpCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub gamma_perp_cm0: f64,
     /// Massless CM total mass (`MSCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_s_cm0: f64,
     /// Massless CM relabeled `a` mass (`MaCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_a_cm0: f64,
     /// Massless CM relabeled `b` mass (`MbCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_b_cm0: f64,
     /// Quadratic mean $\sqrt{(M_{a,0}^2 + M_{b,0}^2)/2}$ (`MQCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_q_cm0: f64,
     /// $2 M_{Q,0} / M_{S,0}$ (`gammaCM0`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub gamma_cm0: f64,
     /// Visible quadratic mass $\sqrt{(M(J_a+L_a)^2 + M(J_b+L_b)^2)/2}$ (`MQV`).
+    /// May be `NaN` if a massless single-object hemisphere has slightly negative numerical `m2()`.
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub m_qv: f64,
-    /// $2 M_{QV} / M_{S,\text{CM}0}$ (`gammaV`).
+    /// $2 M_{QV} / M_{S,\text{CM}0}$ (`gammaV`). May be `NaN` whenever `m_qv` is `NaN` or `m_s_cm0 == 0`.
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub gamma_v: f64,
     /// `S->GetCosDecayAngle()` (`CosDecayAngle_S`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_decay_angle_s: f64,
     /// `X2a->GetCosDecayAngle()` after `BSideIsA` swap (`CosDecayAngle_Pa`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_decay_angle_pa: f64,
     /// `X2b->GetCosDecayAngle()` after `BSideIsA` swap (`CosDecayAngle_Pb`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_decay_angle_pb: f64,
+}
+
+impl JetsLepsIsrOutput {
+    /// Creates an output buffer with pre-reserved capacity for object index vectors,
+    /// suitable for zero-allocation repeated solves with [`JetsLepsIsrSolver::solve_into`].
+    #[must_use]
+    pub fn with_capacity(max_jets: usize, max_leps: usize) -> Self {
+        Self {
+            index_jet_isr: Vec::with_capacity(max_jets),
+            index_jet_s: Vec::with_capacity(max_jets),
+            index_jet_a: Vec::with_capacity(max_jets),
+            index_jet_b: Vec::with_capacity(max_jets),
+            index_lep_s: Vec::with_capacity(max_leps),
+            index_lep_a: Vec::with_capacity(max_leps),
+            index_lep_b: Vec::with_capacity(max_leps),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` iff every floating-point observable in this output is finite (not `NaN` or `±inf`).
+    #[must_use]
+    pub fn all_finite(&self) -> bool {
+        let Self {
+            pt_isr,
+            r_isr,
+            m_perp,
+            gamma_t,
+            pt_cm,
+            pz_cm,
+            dphi_cm_i,
+            dphi_met_v,
+            lephad_e_ratio,
+            lead_sjet_pt45: _,
+            b_side_is_a: _,
+            index_jet_isr: _,
+            index_jet_s: _,
+            index_jet_a: _,
+            index_jet_b: _,
+            index_lep_s: _,
+            index_lep_a: _,
+            index_lep_b: _,
+            n_jet_isr: _,
+            n_jet_s: _,
+            n_jet_a: _,
+            n_jet_b: _,
+            n_bjet_isr: _,
+            n_bjet_s: _,
+            n_bjet_a: _,
+            n_bjet_b: _,
+            n_lep_s: _,
+            n_lep_a: _,
+            n_lep_b: _,
+            eta_cm,
+            phi_cm,
+            m_cm,
+            cos_cm,
+            dphi_cm,
+            p_s,
+            m_s,
+            cos_s,
+            dphi_s,
+            dphi_si,
+            pt_s,
+            eta_s,
+            phi_s,
+            pz_s,
+            m_x2a,
+            m_x2b,
+            m_v,
+            m_va,
+            m_vb,
+            m_ja,
+            m_jb,
+            m_la,
+            m_lb,
+            cos_ja,
+            cos_jb,
+            cos_la,
+            cos_lb,
+            p_isr,
+            m_isr,
+            r_isr_t,
+            p_x2,
+            p_x2_boost_t,
+            m_x2a_boost_t,
+            m_x2b_boost_t,
+            m_s_perp_cm0,
+            m_a_perp_cm0,
+            m_b_perp_cm0,
+            m_q_perp_cm0,
+            gamma_perp_cm0,
+            m_s_cm0,
+            m_a_cm0,
+            m_b_cm0,
+            m_q_cm0,
+            gamma_cm0,
+            m_qv,
+            gamma_v,
+            cos_decay_angle_s,
+            cos_decay_angle_pa,
+            cos_decay_angle_pb,
+        } = *self;
+
+        [
+            pt_isr,
+            r_isr,
+            m_perp,
+            gamma_t,
+            pt_cm,
+            pz_cm,
+            dphi_cm_i,
+            dphi_met_v,
+            lephad_e_ratio,
+            eta_cm,
+            phi_cm,
+            m_cm,
+            cos_cm,
+            dphi_cm,
+            p_s,
+            m_s,
+            cos_s,
+            dphi_s,
+            dphi_si,
+            pt_s,
+            eta_s,
+            phi_s,
+            pz_s,
+            m_x2a,
+            m_x2b,
+            m_v,
+            m_va,
+            m_vb,
+            m_ja,
+            m_jb,
+            m_la,
+            m_lb,
+            cos_ja,
+            cos_jb,
+            cos_la,
+            cos_lb,
+            p_isr,
+            m_isr,
+            r_isr_t,
+            p_x2,
+            p_x2_boost_t,
+            m_x2a_boost_t,
+            m_x2b_boost_t,
+            m_s_perp_cm0,
+            m_a_perp_cm0,
+            m_b_perp_cm0,
+            m_q_perp_cm0,
+            gamma_perp_cm0,
+            m_s_cm0,
+            m_a_cm0,
+            m_b_cm0,
+            m_q_cm0,
+            gamma_cm0,
+            m_qv,
+            gamma_v,
+            cos_decay_angle_s,
+            cos_decay_angle_pa,
+            cos_decay_angle_pb,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+    }
 }
 
 /// Reusable scratch buffers for zero-allocation repeated solves of `JetsLeps_ISR`.
 #[derive(Debug, Default, Clone)]
 pub struct JetsLepsIsrWorkspace {
-    norm_jets: Vec<FourVector>,
-    norm_leps: Vec<FourVector>,
-    jet_subsets: Vec<FourVector>,
-    lep_subsets: Vec<FourVector>,
-    sjet_buf: Vec<FourVector>,
-    sjet_subsets: Vec<FourVector>,
-    sjet_indices: Vec<usize>,
+    reserved_jets: usize,
+    reserved_leps: usize,
+    pub(crate) norm_jets: Vec<FourVector>,
+    pub(crate) norm_leps: Vec<FourVector>,
+    pub(crate) jet_subsets: Vec<FourVector>,
+    pub(crate) lep_subsets: Vec<FourVector>,
+    pub(crate) sjet_buf: Vec<FourVector>,
+    pub(crate) sjet_subsets: Vec<FourVector>,
     // Tree state transport scratch
     state_isr: Vec<FourVector>,
     state_ja: Vec<FourVector>,
     state_jb: Vec<FourVector>,
     state_la: Vec<FourVector>,
     state_lb: Vec<FourVector>,
+    sa_scratch: SelfAssemblyScratch,
+    pub(crate) tree: SolvedT0Tree,
 }
 
 impl JetsLepsIsrWorkspace {
@@ -516,29 +754,105 @@ impl JetsLepsIsrWorkspace {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Pre-allocates all internal scratch buffers for events up to `(max_jets, max_leps)`
+    /// (clamped to [`MAX_JETS`]/[`MAX_LEPTONS`]), ensuring zero heap allocations on every
+    /// subsequent solve within those multiplicities regardless of hemisphere partition.
+    pub fn reserve(&mut self, max_jets: usize, max_leps: usize) {
+        let nj = max_jets.min(MAX_JETS);
+        let nl = max_leps.min(MAX_LEPTONS);
+        if nj > self.reserved_jets {
+            let jet_mask_len = 1usize << nj;
+            reserve_to(&mut self.norm_jets, nj);
+            reserve_to(&mut self.jet_subsets, jet_mask_len);
+            reserve_to(&mut self.sjet_buf, nj);
+            // At least 1 jet is always in ISR, so Njet_S <= max(0, nj - 1),
+            // leaving 1 << nj.saturating_sub(1) as the exact maximum sjet subset table size.
+            let sjet_mask_len = 1usize << nj.saturating_sub(1);
+            reserve_to(&mut self.sjet_subsets, sjet_mask_len);
+            reserve_to(&mut self.state_isr, nj);
+            reserve_to(&mut self.state_ja, nj);
+            reserve_to(&mut self.state_jb, nj);
+            reserve_to(&mut self.tree.assembly_lab_leaves[0], nj);
+            reserve_to(&mut self.tree.assembly_lab_leaves[2], nj);
+            self.reserved_jets = nj;
+        }
+        if nl > self.reserved_leps {
+            let lep_mask_len = 1usize << nl;
+            reserve_to(&mut self.norm_leps, nl);
+            reserve_to(&mut self.lep_subsets, lep_mask_len);
+            reserve_to(&mut self.state_la, nl);
+            reserve_to(&mut self.state_lb, nl);
+            reserve_to(&mut self.tree.assembly_lab_leaves[1], nl);
+            reserve_to(&mut self.tree.assembly_lab_leaves[3], nl);
+            self.reserved_leps = nl;
+        }
+        self.sa_scratch
+            .reserve_for(self.reserved_jets.max(self.reserved_leps));
+    }
+}
+
+#[inline]
+pub(crate) fn reserve_to<T>(v: &mut Vec<T>, target_cap: usize) {
+    if v.capacity() < target_cap {
+        v.reserve(target_cap - v.len());
+    }
 }
 
 /// Fast, reusable solver for the `JetsLeps_ISR` ISR-recoil RJR tree.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct JetsLepsIsrSolver {
     workspace: JetsLepsIsrWorkspace,
+    max_trials: u128,
+}
+
+impl Default for JetsLepsIsrSolver {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl JetsLepsIsrSolver {
-    /// Constructs a new `JetsLepsIsrSolver` with an internal reusable workspace.
+    /// Constructs a new `JetsLepsIsrSolver` with an internal reusable workspace
+    /// and the default trial cap ([`DEFAULT_MAX_TRIALS`]).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_trials(DEFAULT_MAX_TRIALS)
+    }
+
+    /// Constructs a new `JetsLepsIsrSolver` with a custom upper bound on total
+    /// combinatoric inner trials `(3^Njet - 2^Njet) * 2^Nlep`.
+    #[must_use]
+    pub fn with_max_trials(max_trials: u128) -> Self {
         Self {
             workspace: JetsLepsIsrWorkspace::new(),
+            max_trials,
         }
+    }
+
+    /// Updates the upper bound on total combinatoric inner trials allowed per event.
+    pub fn set_max_trials(&mut self, max_trials: u128) {
+        self.max_trials = max_trials;
+    }
+
+    /// Returns the configured upper bound on total combinatoric inner trials per event.
+    #[must_use]
+    pub const fn max_trials(&self) -> u128 {
+        self.max_trials
+    }
+
+    /// Pre-allocates internal scratch buffers for events up to `(max_jets, max_leps)`.
+    pub fn reserve(&mut self, max_jets: usize, max_leps: usize) {
+        self.workspace.reserve(max_jets, max_leps);
     }
 
     /// Solves one owned [`EventInput`] reusing internal scratch allocations.
     ///
     /// # Errors
     /// Returns [`RjrError::InvalidInput`] if `jets` is empty, multiplicities exceed
-    /// [`MAX_JETS`]/[`MAX_LEPTONS`], or any component is non-finite, or
-    /// [`RjrError::ShapeMismatch`] if `jet_is_btag` has an invalid length.
+    /// [`MAX_JETS`]/[`MAX_LEPTONS`] or [`Self::max_trials`], any component is non-finite or
+    /// overflows kinematic limits, or the winning partition leaves `S` with zero visible objects;
+    /// returns [`RjrError::ShapeMismatch`] if `jet_is_btag` has an invalid length.
     pub fn solve(&mut self, input: &EventInput) -> Result<JetsLepsIsrOutput, RjrError> {
         self.solve_ref(input.as_ref())
     }
@@ -546,9 +860,62 @@ impl JetsLepsIsrSolver {
     /// Solves one borrowed [`EventInputRef`] reusing internal scratch allocations.
     ///
     /// # Errors
-    /// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs.
+    /// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs
+    /// or when the winning partition assigns zero visible objects to `S`.
     pub fn solve_ref(&mut self, input: EventInputRef<'_>) -> Result<JetsLepsIsrOutput, RjrError> {
-        solve_with_workspace(input, &mut self.workspace)
+        let mut out = JetsLepsIsrOutput::with_capacity(input.jets.len(), input.leptons.len());
+        self.solve_ref_into(input, &mut out)?;
+        Ok(out)
+    }
+
+    /// Solves one owned [`EventInput`] into a caller-provided `out` buffer with zero
+    /// per-event heap allocations once both solver workspace and `out` are warmed.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs
+    /// or when the winning partition assigns zero visible objects to `S`.
+    pub fn solve_into(
+        &mut self,
+        input: &EventInput,
+        out: &mut JetsLepsIsrOutput,
+    ) -> Result<(), RjrError> {
+        self.solve_ref_into(input.as_ref(), out)
+    }
+
+    /// Solves one borrowed [`EventInputRef`] into a caller-provided `out` buffer with zero
+    /// per-event heap allocations once both solver workspace and `out` are warmed.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs
+    /// or when the winning partition assigns zero visible objects to `S`.
+    pub fn solve_ref_into(
+        &mut self,
+        input: EventInputRef<'_>,
+        out: &mut JetsLepsIsrOutput,
+    ) -> Result<(), RjrError> {
+        if !self.solve_ref_into_opt(input, out)? {
+            return Err(RjrError::InvalidInput {
+                message: "JetsLeps_ISR winning partition assigns no visible object to S (Njet_S == 0 and Nlep == 0)".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Solves one borrowed [`EventInputRef`] into `out`, returning `Ok(false)` instead of an
+    /// error when the winning partition assigns zero visible objects to `S`
+    /// (`index_jet_s.is_empty() && input.leptons.is_empty()`).
+    ///
+    /// When `Ok(true)` is returned, every field of `out` has been populated in place without
+    /// heap allocation (once warmed). When `Ok(false)` is returned, `out` is left unmodified.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs.
+    pub fn solve_ref_into_opt(
+        &mut self,
+        input: EventInputRef<'_>,
+        out: &mut JetsLepsIsrOutput,
+    ) -> Result<bool, RjrError> {
+        solve_with_workspace_into_opt(input, &mut self.workspace, self.max_trials, out)
     }
 
     /// Borrows the underlying reusable workspace.
@@ -560,49 +927,95 @@ impl JetsLepsIsrSolver {
 
 /// Solves a single `JetsLeps_ISR` (`t = 0`) event.
 ///
-/// For repeated calls over many events, prefer [`JetsLepsIsrSolver`] or [`solve_batch`]
-/// to reuse workspace buffers without per-event allocations.
+/// For repeated calls over many events, prefer [`JetsLepsIsrSolver`] (or [`JetsLepsIsrSolver::solve_into`])
+/// or [`solve_batch`] to reuse workspace buffers without per-event allocations.
 ///
 /// # Errors
-/// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs.
+/// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs
+/// or when the winning partition assigns zero visible objects to `S`.
 pub fn solve(input: &EventInput) -> Result<JetsLepsIsrOutput, RjrError> {
     let mut ws = JetsLepsIsrWorkspace::new();
-    solve_with_workspace(input.as_ref(), &mut ws)
+    solve_with_workspace(input.as_ref(), &mut ws, DEFAULT_MAX_TRIALS)
 }
 
 /// Solves a single borrowed `JetsLeps_ISR` (`t = 0`) event.
 ///
 /// # Errors
-/// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs.
+/// Returns [`RjrError::InvalidInput`] or [`RjrError::ShapeMismatch`] on invalid inputs
+/// or when the winning partition assigns zero visible objects to `S`.
 pub fn solve_ref(input: EventInputRef<'_>) -> Result<JetsLepsIsrOutput, RjrError> {
     let mut ws = JetsLepsIsrWorkspace::new();
-    solve_with_workspace(input, &mut ws)
+    solve_with_workspace(input, &mut ws, DEFAULT_MAX_TRIALS)
 }
 
 /// Solves a slice of `JetsLeps_ISR` (`t = 0`) events sequentially, reusing one workspace.
 ///
 /// # Errors
-/// Returns the first error encountered while validating or solving an event.
+/// Returns the error for the first failing event, annotated with its zero-based index via
+/// [`RjrError::in_event`].
 pub fn solve_batch(inputs: &[EventInput]) -> Result<Vec<JetsLepsIsrOutput>, RjrError> {
     let mut ws = JetsLepsIsrWorkspace::new();
     let mut out = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        out.push(solve_with_workspace(input.as_ref(), &mut ws)?);
+    for (ev, input) in inputs.iter().enumerate() {
+        out.push(
+            solve_with_workspace(input.as_ref(), &mut ws, DEFAULT_MAX_TRIALS)
+                .map_err(|e| e.in_event(ev))?,
+        );
     }
     Ok(out)
+}
+
+/// Solves a slice of `JetsLeps_ISR` (`t = 0`) events sequentially without aborting on bad events.
+///
+/// Every `Err` element carries its zero-based event index via [`RjrError::in_event`].
+#[must_use]
+pub fn solve_batch_lenient(inputs: &[EventInput]) -> Vec<Result<JetsLepsIsrOutput, RjrError>> {
+    let mut ws = JetsLepsIsrWorkspace::new();
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(ev, input)| {
+            solve_with_workspace(input.as_ref(), &mut ws, DEFAULT_MAX_TRIALS)
+                .map_err(|e| e.in_event(ev))
+        })
+        .collect()
 }
 
 /// Solves a slice of `JetsLeps_ISR` (`t = 0`) events in parallel using Rayon,
 /// allocating one [`JetsLepsIsrWorkspace`] per worker thread.
 ///
+/// Error reporting is **deterministic**: if multiple events fail, the error for the
+/// lowest failing event index is always returned, annotated via [`RjrError::in_event`].
+///
 /// # Errors
-/// Returns an error if any event fails validation.
+/// Returns the lowest-index failing event's error annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_batch_par(inputs: &[EventInput]) -> Result<Vec<JetsLepsIsrOutput>, RjrError> {
-    inputs
+    let results: Vec<Result<JetsLepsIsrOutput, RjrError>> = inputs
         .par_iter()
         .map_init(JetsLepsIsrWorkspace::new, |ws, input| {
-            solve_with_workspace(input.as_ref(), ws)
+            solve_with_workspace(input.as_ref(), ws, DEFAULT_MAX_TRIALS)
+        })
+        .collect();
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(ev, r)| r.map_err(|e| e.in_event(ev)))
+        .collect()
+}
+
+/// Solves a slice of `JetsLeps_ISR` (`t = 0`) events in parallel using Rayon without aborting
+/// on bad events.
+///
+/// Every `Err` element carries its zero-based event index via [`RjrError::in_event`].
+#[cfg(feature = "rayon")]
+#[must_use]
+pub fn solve_batch_par_lenient(inputs: &[EventInput]) -> Vec<Result<JetsLepsIsrOutput, RjrError>> {
+    inputs
+        .par_iter()
+        .enumerate()
+        .map_init(JetsLepsIsrWorkspace::new, |ws, (ev, input)| {
+            solve_with_workspace(input.as_ref(), ws, DEFAULT_MAX_TRIALS).map_err(|e| e.in_event(ev))
         })
         .collect()
 }
@@ -624,8 +1037,64 @@ pub(crate) fn normalize_input(v: FourVector) -> FourVector {
     p.state_clamped()
 }
 
+/// Validates finiteness and kinematic overflow bounds on a single input four-vector.
+#[inline]
+pub(crate) fn validate_four_vector(v: FourVector, kind: &str, idx: usize) -> Result<(), RjrError> {
+    if !v.is_finite() {
+        return Err(RjrError::InvalidInput {
+            message: format!("non-finite {kind} four-vector at index {idx}"),
+        });
+    }
+    if v.px.abs() > MAX_INPUT_MAGNITUDE
+        || v.py.abs() > MAX_INPUT_MAGNITUDE
+        || v.pz.abs() > MAX_INPUT_MAGNITUDE
+        || v.e.abs() > MAX_INPUT_MAGNITUDE
+        || !v.m2().is_finite()
+        || !(v.e * v.e).is_finite()
+    {
+        return Err(RjrError::InvalidInput {
+            message: format!(
+                "{kind} four-vector at index {idx} magnitude exceeds safe kinematic limit ({MAX_INPUT_MAGNITUDE:.0e})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates finiteness and kinematic overflow bounds on an input MET three-vector.
+#[inline]
+pub(crate) fn validate_met(met: Vec3) -> Result<(), RjrError> {
+    if !met.is_finite() {
+        return Err(RjrError::InvalidInput {
+            message: "non-finite MET component".to_string(),
+        });
+    }
+    if met.x.abs() > MAX_INPUT_MAGNITUDE
+        || met.y.abs() > MAX_INPUT_MAGNITUDE
+        || met.z.abs() > MAX_INPUT_MAGNITUDE
+        || !met.mag2().is_finite()
+    {
+        return Err(RjrError::InvalidInput {
+            message: format!(
+                "MET magnitude exceeds safe kinematic limit ({MAX_INPUT_MAGNITUDE:.0e})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Exact number of inner combinatoric trials `(3^nj - 2^nj) * 2^nl` for `JetsLeps_ISR`.
+/// Cannot overflow `u128` for `nj <= MAX_JETS` and `nl <= MAX_LEPTONS`.
+#[inline]
+pub(crate) fn t0_search_trials(nj: usize, nl: usize) -> u128 {
+    (3u128.pow(nj as u32) - 2u128.pow(nj as u32)) << nl
+}
+
 /// Validates event inputs for `t = 0` (`JetsLeps_ISR`).
-pub(crate) fn validate_t0_input(input: EventInputRef<'_>) -> Result<(), RjrError> {
+pub(crate) fn validate_t0_input(
+    input: EventInputRef<'_>,
+    max_trials: u128,
+) -> Result<(), RjrError> {
     let nj = input.jets.len();
     let nl = input.leptons.len();
     if nj == 0 {
@@ -643,6 +1112,14 @@ pub(crate) fn validate_t0_input(input: EventInputRef<'_>) -> Result<(), RjrError
             message: format!("JetsLeps_ISR lepton count {nl} exceeds MAX_LEPTONS ({MAX_LEPTONS})"),
         });
     }
+    let trials = t0_search_trials(nj, nl);
+    if trials > max_trials {
+        return Err(RjrError::InvalidInput {
+            message: format!(
+                "JetsLeps_ISR combinatoric trial count {trials} for {nj} jets and {nl} leptons exceeds max_trials ({max_trials})"
+            ),
+        });
+    }
     if !input.jet_is_btag.is_empty() && input.jet_is_btag.len() != nj {
         return Err(RjrError::ShapeMismatch {
             message: format!(
@@ -651,24 +1128,12 @@ pub(crate) fn validate_t0_input(input: EventInputRef<'_>) -> Result<(), RjrError
             ),
         });
     }
-    if !input.met.is_finite() {
-        return Err(RjrError::InvalidInput {
-            message: "non-finite MET component".to_string(),
-        });
+    validate_met(input.met)?;
+    for (i, &j) in input.jets.iter().enumerate() {
+        validate_four_vector(j, "jet", i)?;
     }
-    for (i, j) in input.jets.iter().enumerate() {
-        if !j.is_finite() {
-            return Err(RjrError::InvalidInput {
-                message: format!("non-finite jet four-vector at index {i}"),
-            });
-        }
-    }
-    for (i, l) in input.leptons.iter().enumerate() {
-        if !l.is_finite() {
-            return Err(RjrError::InvalidInput {
-                message: format!("non-finite lepton four-vector at index {i}"),
-            });
-        }
+    for (i, &l) in input.leptons.iter().enumerate() {
+        validate_four_vector(l, "lepton", i)?;
     }
     Ok(())
 }
@@ -692,51 +1157,24 @@ pub(crate) fn fill_subset_sums(objs: &[FourVector], out: &mut Vec<FourVector>) {
 }
 
 /// Rule 1a (`MinMassesSqInvJigsaw::GetMinimumMass`, `MinMassesSqInvJigsaw.cc:56-94`,
-/// `m_Npair = 2`, massless invisible children):
-/// returns `clamp_nonneg(|p_Va(V)| + |p_Vb(V)|)` evaluated in the rest frame of `Va + Vb`.
+/// `m_Npair = 2`, massless invisible children), delegated to [`crate::kernels`].
 #[inline]
 pub(crate) fn minimum_mass(va: FourVector, vb: FourVector) -> f64 {
-    let vis_tot = va + vb;
-    let boost = vis_tot.boost_vector();
-    let bmag = boost.mag();
-    if bmag >= 1.0 || !bmag.is_finite() {
-        return 0.0;
-    }
-    let va_r = va.boost(-boost);
-    let vb_r = vb.boost(-boost);
-    let pa = va_r.p();
-    let pb = vb_r.p();
-    // Preserves C++ sqrt(Pvis*Pvis + 0*0) operation order.
-    let ecm = (pa * pa).sqrt() + (pb * pb).sqrt();
-    clamp_nonneg(ecm)
+    kernels::minimum_mass_2body_massless(va, vb)
 }
 
-/// Rule 1b (`SetMassInvJigsaw::AnalyzeEvent`, `SetMassInvJigsaw.cc:53-64`):
-/// attaches `m_i` to the lab MET three-vector and applies `State::SetFourVector`.
+/// Rule 1b (`SetMassInvJigsaw::AnalyzeEvent`, `SetMassInvJigsaw.cc:53-64`),
+/// delegated to [`crate::kernels`].
 #[inline]
 pub(crate) fn set_mass_inv(met: Vec3, m_i: f64) -> FourVector {
-    let m = clamp_nonneg(m_i);
-    // SetMassInvJigsaw.cc:60-61: SetVectM followed by child State::SetFourVector.
-    FourVector::from_vect_m(met, m).state_clamped()
+    kernels::set_mass_inv(met, m_i)
 }
 
-/// Rule 2 (`SetRapidityInvJigsaw::AnalyzeEvent`, `SetRapidityInvJigsaw.cc:51-72`, default `z` axis):
-/// strips longitudinal momentum from `inv_p`, boosts along `z` by `vis_p`'s longitudinal
-/// velocity (when `vis_p.e > 1e-8` and `|beta_z| < 1`), and applies `State::SetFourVector`.
+/// Rule 2 (`SetRapidityInvJigsaw::AnalyzeEvent`, `SetRapidityInvJigsaw.cc:51-72`, default `z` axis),
+/// delegated to [`crate::kernels`].
 #[inline]
 pub(crate) fn set_rapidity_inv(inv_p: FourVector, vis_p: FourVector) -> FourVector {
-    let axis = Vec3::Z_AXIS;
-    let v_inv = inv_p.vect();
-    let v_perp = v_inv - axis.scale(v_inv.dot(axis));
-    let mut p = FourVector::from_vect_m(v_perp, inv_p.m());
-    if vis_p.e > VISIBLE_ENERGY_FLOOR {
-        let bv = vis_p.boost_vector();
-        let boost_z = axis.scale(bv.dot(axis));
-        if boost_z.mag() < 1.0 && boost_z.is_finite() {
-            p = p.boost(boost_z);
-        }
-    }
-    p.state_clamped()
+    kernels::set_rapidity_inv(inv_p, vis_p)
 }
 
 /// Detailed outputs of `MinMassesSqInvJigsaw::AnalyzeEvent` (`N = 2`, massless children).
@@ -752,93 +1190,34 @@ pub(crate) struct InvisibleSplitDetail {
     pub p_inv_star: f64,
 }
 
-/// Rule 3 (`MinMassesSqInvJigsaw::AnalyzeEvent`, `MinMassesSqInvJigsaw.cc:96-187`,
-/// including Branch A and Branch B degenerate-kinematics guards).
+/// Rule 3 (`MinMassesSqInvJigsaw::AnalyzeEvent`, `MinMassesSqInvJigsaw.cc:96-187`),
+/// delegated to [`crate::kernels::split_invisible_2body`] for structural cross-layer parity.
 #[inline]
 pub(crate) fn split_invisible(
     inv: FourVector,
     va: FourVector,
     vb: FourVector,
 ) -> InvisibleSplitDetail {
-    let minv = inv.m();
-    let vis = va + vb;
-    let n_nonzero = usize::from(va.e > EMPTY_SIDE_ENERGY) + usize::from(vb.e > EMPTY_SIDE_ENERGY);
-    let boost_cm = (vis + inv).boost_vector();
-
-    if boost_cm.mag() >= 1.0 || !boost_cm.mag().is_finite() || n_nonzero < 2 {
-        let x1a = FourVector::from_vect_m(inv.vect(), 0.0).state_clamped();
-        let x1b = FourVector::ZERO;
-        return InvisibleSplitDetail {
-            x1a,
-            x1b,
-            branch: SplitBranch::BranchA,
-            beta_cm: boost_cm,
-            beta_inv: Vec3::ZERO,
-            beta_vis: Vec3::ZERO,
-            split_axis_u: Vec3::ZERO,
-            p_inv_star: 0.0,
-        };
-    }
-
-    let inv_cm = inv.boost(-boost_cm);
-    // RestFrames boosts the aggregate VIS four-vector directly before computing BoostVIS.
-    let vis_cm = vis.boost(-boost_cm);
-    let va_cm = va.boost(-boost_cm);
-    let vb_cm = vb.boost(-boost_cm);
-
-    let boost_inv = inv_cm.boost_vector();
-    let boost_vis = vis_cm.boost_vector();
-
-    if boost_inv.mag() >= 1.0
-        || boost_vis.mag() >= 1.0
-        || !boost_inv.mag().is_finite()
-        || !boost_vis.mag().is_finite()
-    {
-        let x1a = FourVector::from_vect_m(inv_cm.vect(), 0.0)
-            .boost(boost_cm)
-            .state_clamped();
-        let x1b = FourVector::ZERO;
-        return InvisibleSplitDetail {
-            x1a,
-            x1b,
-            branch: SplitBranch::BranchB,
-            beta_cm: boost_cm,
-            beta_inv: boost_inv,
-            beta_vis: boost_vis,
-            split_axis_u: Vec3::ZERO,
-            p_inv_star: 0.0,
-        };
-    }
-
-    let va_i = va_cm.boost(-boost_inv);
-    let vb_i = vb_cm.boost(-boost_inv);
-    let vdiff = (va_i.vect() - vb_i.vect()).unit();
-    let pinv = get_p(minv, 0.0, 0.0);
-
-    let x1a = FourVector::from_vect_m(vdiff.scale(pinv), 0.0)
-        .boost(boost_inv)
-        .boost(boost_cm)
-        .state_clamped();
-    let x1b = FourVector::from_vect_m(vdiff.scale(-pinv), 0.0)
-        .boost(boost_inv)
-        .boost(boost_cm)
-        .state_clamped();
-
+    let res = kernels::split_invisible_2body(inv, va, vb, 0.0, 0.0);
+    let branch = match res.branch {
+        MinMassesSq2BodyBranch::DegenerateCmOrEmpty => SplitBranch::BranchA,
+        MinMassesSq2BodyBranch::DegenerateInvOrVis => SplitBranch::BranchB,
+        MinMassesSq2BodyBranch::TwoBody => SplitBranch::BranchC,
+    };
     InvisibleSplitDetail {
-        x1a,
-        x1b,
-        branch: SplitBranch::BranchC,
-        beta_cm: boost_cm,
-        beta_inv: boost_inv,
-        beta_vis: boost_vis,
-        split_axis_u: vdiff,
-        p_inv_star: pinv,
+        x1a: res.inv_a,
+        x1b: res.inv_b,
+        branch,
+        beta_cm: res.beta_cm,
+        beta_inv: res.beta_inv,
+        beta_vis: res.beta_vis,
+        split_axis_u: res.split_axis_u,
+        p_inv_star: res.p_inv_star,
     }
 }
 
 /// Transverse `MinMassesSqCombJigsaw::EvaluateMetric` (`MinMassesSqCombJigsaw.cc:51-65`)
-/// for the collapsed 3-state `CombSplit_ISR` objective:
-/// `M_T^2({ISR}) + M_T^2({jets_S, leps_total, I})`.
+/// for the collapsed 3-state `CombSplit_ISR` objective, delegated to [`crate::kernels`].
 #[inline]
 pub(crate) fn outer_transverse_metric(
     isr: FourVector,
@@ -846,51 +1225,101 @@ pub(crate) fn outer_transverse_metric(
     leps_total: FourVector,
     inv: FourVector,
 ) -> f64 {
-    let m2_isr = isr.transverse_projected(Vec3::Z_AXIS).m2();
-    let s_cm = jets_s.transverse_projected(Vec3::Z_AXIS)
-        + leps_total.transverse_projected(Vec3::Z_AXIS)
-        + inv.transverse_projected(Vec3::Z_AXIS);
-    m2_isr + s_cm.m2()
+    kernels::outer_transverse_metric(isr, jets_s, leps_total, inv)
 }
 
 // ============================================================================
-// SelfAssemblingRecoFrame exact partition + recursive state transport
+// SelfAssemblingRecoFrame exact partition + zero-allocation recursive transport
 // ============================================================================
 
-/// Recursive binary tree produced by `SelfAssemblingRecoFrame::AssembleRecursive`
-/// (`SelfAssemblingRecoFrame.cc:189-283`).
-#[derive(Debug, Clone)]
-pub(crate) enum AssembledNode {
+/// Flat arena node produced by `SelfAssemblingRecoFrame::AssembleRecursive`
+/// (`SelfAssemblingRecoFrame.cc:189-283`), avoiding per-node heap allocations.
+#[derive(Debug, Clone, Copy)]
+enum AssembledNodeFlat {
     /// Terminal leaf referencing a local element index `0..k` inside the self-assembling frame.
     Leaf(usize),
-    /// Dynamically generated `DecayRecoFrame` with ordered children (heavier hemisphere first).
-    Decay(Vec<AssembledNode>),
+    /// Dynamically generated `DecayRecoFrame` with 1 or 2 ordered child node indices.
+    Decay {
+        child_count: u8,
+        children: [usize; 2],
+    },
 }
 
-impl AssembledNode {
-    /// Collects leaf indices in depth-first left-to-right order.
-    pub(crate) fn collect_indices(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Leaf(i) => out.push(*i),
-            Self::Decay(children) => {
-                for ch in children {
-                    ch.collect_indices(out);
+/// Reusable LIFO scratch pools for zero-allocation `SelfAssemblingRecoFrame` reconstruction.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SelfAssemblyScratch {
+    reserved_n: usize,
+    nodes: Vec<AssembledNodeFlat>,
+    p_pool: Vec<FourVector>,
+    idx_pool: Vec<usize>,
+    slot_pool: Vec<usize>,
+    hem_pool: Vec<u8>,
+    states: Vec<FourVector>,
+    boost_stack: Vec<Vec3>,
+    members_pool: Vec<usize>,
+}
+
+impl SelfAssemblyScratch {
+    /// Pre-allocates all LIFO scratch arenas for self-assembling frames up to `max_n` objects.
+    pub(crate) fn reserve_for(&mut self, max_n: usize) {
+        if max_n <= self.reserved_n {
+            return;
+        }
+        let tri = max_n.saturating_mul(max_n.saturating_add(1)) / 2;
+        reserve_to(&mut self.nodes, 2 * max_n + 2);
+        reserve_to(&mut self.p_pool, tri + max_n);
+        reserve_to(&mut self.idx_pool, tri);
+        reserve_to(&mut self.slot_pool, tri);
+        reserve_to(&mut self.hem_pool, tri);
+        reserve_to(&mut self.states, max_n);
+        reserve_to(&mut self.boost_stack, max_n + 8);
+        reserve_to(&mut self.members_pool, tri);
+        self.reserved_n = max_n;
+    }
+
+    /// Collects leaf indices under `node_id` in depth-first left-to-right order into `self.members_pool`.
+    fn collect_indices_into_members(&mut self, node_id: usize) {
+        match self.nodes[node_id] {
+            AssembledNodeFlat::Leaf(i) => self.members_pool.push(i),
+            AssembledNodeFlat::Decay {
+                child_count,
+                children,
+            } => {
+                for &ch in &children[..(child_count as usize)] {
+                    self.collect_indices_into_members(ch);
                 }
             }
         }
     }
 }
 
-/// Exact `SelfAssemblingRecoFrame::AssembleRecursive` (`SelfAssemblingRecoFrame.cc:189-283`).
-pub(crate) fn assemble_partition(indices: &[usize], momenta: &[FourVector]) -> AssembledNode {
-    let n = indices.len();
+/// Exact `SelfAssemblingRecoFrame::AssembleRecursive` (`SelfAssemblingRecoFrame.cc:189-283`)
+/// operating entirely inside `scratch` arenas (zero heap allocations once warmed).
+fn assemble_partition_flat(
+    scratch: &mut SelfAssemblyScratch,
+    idx_start: usize,
+    p_start: usize,
+    n: usize,
+) -> usize {
     if n <= 2 {
-        return AssembledNode::Decay(indices.iter().copied().map(AssembledNode::Leaf).collect());
+        let mut children = [0usize; 2];
+        for (i, ch) in children.iter_mut().enumerate().take(n) {
+            let leaf_idx = scratch.idx_pool[idx_start + i];
+            let nid = scratch.nodes.len();
+            scratch.nodes.push(AssembledNodeFlat::Leaf(leaf_idx));
+            *ch = nid;
+        }
+        let nid = scratch.nodes.len();
+        scratch.nodes.push(AssembledNodeFlat::Decay {
+            child_count: n as u8,
+            children,
+        });
+        return nid;
     }
 
     let mut tot = FourVector::ZERO;
-    for &p in momenta {
-        tot += p;
+    for k in 0..n {
+        tot += scratch.p_pool[p_start + k];
     }
     let mut boost = tot.boost_vector();
     let bmag = boost.mag();
@@ -898,14 +1327,16 @@ pub(crate) fn assemble_partition(indices: &[usize], momenta: &[FourVector]) -> A
         // C++ SetMagThetaPhi(0., theta, phi) produces a zero vector when mag > 1.
         boost = Vec3::ZERO;
     }
-    let mut ps = Vec::with_capacity(n);
-    for &p in momenta {
+
+    let ps_start = scratch.p_pool.len();
+    for k in 0..n {
+        let p = scratch.p_pool[p_start + k];
         let p_fixed = if p.m() < 0.0 {
             FourVector::from_vect_m(p.vect(), p.m())
         } else {
             p
         };
-        ps.push(p_fixed.boost(-boost));
+        scratch.p_pool.push(p_fixed.boost(-boost));
     }
 
     let mut val_max = -1.0_f64;
@@ -913,33 +1344,36 @@ pub(crate) fn assemble_partition(indices: &[usize], momenta: &[FourVector]) -> A
     let mut jp_max = [0usize; 2];
     let mut found = false;
 
-    for p0 in 0..(n - 1) {
-        for p1 in (p0 + 1)..n {
-            let n_ref = ps[p0].vect().cross(ps[p1].vect());
-            let mut n_hem = [0usize; 2];
-            let mut hem = [FourVector::ZERO; 2];
-            for (i, &p) in ps.iter().enumerate() {
-                if i == p0 || i == p1 {
-                    continue;
-                }
-                let h = usize::from(p.vect().dot(n_ref) > 0.0);
-                n_hem[h] += 1;
-                hem[h] += p;
-            }
-            for h0 in 0..2 {
-                for h1 in 0..2 {
-                    if h0 == h1 && n_hem[(h0 + 1) % 2] == 0 {
+    {
+        let ps = &scratch.p_pool[ps_start..(ps_start + n)];
+        for p0 in 0..(n - 1) {
+            for p1 in (p0 + 1)..n {
+                let n_ref = ps[p0].vect().cross(ps[p1].vect());
+                let mut n_hem = [0usize; 2];
+                let mut hem = [FourVector::ZERO; 2];
+                for (i, &p) in ps.iter().enumerate() {
+                    if i == p0 || i == p1 {
                         continue;
                     }
-                    let mut hem_probes = hem;
-                    hem_probes[h0] += ps[p0];
-                    hem_probes[h1] += ps[p1];
-                    let val = hem_probes[0].p() + hem_probes[1].p();
-                    if val > val_max {
-                        val_max = val;
-                        ip_max = [p0, p1];
-                        jp_max = [h0, h1];
-                        found = true;
+                    let h = usize::from(p.vect().dot(n_ref) > 0.0);
+                    n_hem[h] += 1;
+                    hem[h] += p;
+                }
+                for h0 in 0..2 {
+                    for h1 in 0..2 {
+                        if h0 == h1 && n_hem[(h0 + 1) % 2] == 0 {
+                            continue;
+                        }
+                        let mut hem_probes = hem;
+                        hem_probes[h0] += ps[p0];
+                        hem_probes[h1] += ps[p1];
+                        let val = hem_probes[0].p() + hem_probes[1].p();
+                        if val > val_max {
+                            val_max = val;
+                            ip_max = [p0, p1];
+                            jp_max = [h0, h1];
+                            found = true;
+                        }
                     }
                 }
             }
@@ -948,43 +1382,97 @@ pub(crate) fn assemble_partition(indices: &[usize], momenta: &[FourVector]) -> A
 
     if !found {
         // Unreachable for finite vectors; deterministic fallback splits off index 0.
-        return AssembledNode::Decay(vec![
-            AssembledNode::Leaf(indices[0]),
-            assemble_partition(&indices[1..], &ps[1..]),
-        ]);
+        let leaf_idx = scratch.idx_pool[idx_start];
+        let c0 = scratch.nodes.len();
+        scratch.nodes.push(AssembledNodeFlat::Leaf(leaf_idx));
+        let c1 = assemble_partition_flat(scratch, idx_start + 1, ps_start + 1, n - 1);
+        scratch.p_pool.truncate(ps_start);
+        let nid = scratch.nodes.len();
+        scratch.nodes.push(AssembledNodeFlat::Decay {
+            child_count: 2,
+            children: [c0, c1],
+        });
+        return nid;
     }
 
-    let mut slots: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    let hem_base = scratch.hem_pool.len();
+    scratch.hem_pool.resize(hem_base + n, 0);
     let mut sums = [FourVector::ZERO; 2];
-    for k in 0..2 {
-        let p = ip_max[k];
-        let h = jp_max[k];
-        slots[h].push(p);
-        sums[h] += ps[p];
-    }
-    let n_ref = ps[ip_max[0]].vect().cross(ps[ip_max[1]].vect());
-    for (i, &p) in ps.iter().enumerate() {
-        if i == ip_max[0] || i == ip_max[1] {
-            continue;
+    {
+        let ps = &scratch.p_pool[ps_start..(ps_start + n)];
+        for k in 0..2 {
+            let p = ip_max[k];
+            let h = jp_max[k];
+            sums[h] += ps[p];
         }
-        let h = usize::from(p.vect().dot(n_ref) > 0.0);
-        slots[h].push(i);
-        sums[h] += p;
+        let n_ref = ps[ip_max[0]].vect().cross(ps[ip_max[1]].vect());
+        for (i, &p) in ps.iter().enumerate() {
+            if i == ip_max[0] || i == ip_max[1] {
+                continue;
+            }
+            let h = usize::from(p.vect().dot(n_ref) > 0.0);
+            scratch.hem_pool[hem_base + i] = h as u8;
+            sums[h] += p;
+        }
+    }
+
+    let slot_base = scratch.slot_pool.len();
+    let mut slot_ranges = [(0usize, 0usize); 2];
+    for (target_h, range) in slot_ranges.iter_mut().enumerate() {
+        let start = scratch.slot_pool.len();
+        for k in 0..2 {
+            if jp_max[k] == target_h {
+                scratch.slot_pool.push(ip_max[k]);
+            }
+        }
+        for i in 0..n {
+            if i == ip_max[0] || i == ip_max[1] {
+                continue;
+            }
+            if scratch.hem_pool[hem_base + i] as usize == target_h {
+                scratch.slot_pool.push(i);
+            }
+        }
+        *range = (start, scratch.slot_pool.len());
     }
 
     let flip = usize::from(sums[1].m() > sums[0].m());
-    let mut children = Vec::with_capacity(2);
-    for i in 0..2 {
-        let slot = &slots[(i + flip) % 2];
-        if slot.len() == 1 {
-            children.push(AssembledNode::Leaf(indices[slot[0]]));
+    let mut children = [0usize; 2];
+    for (i, ch) in children.iter_mut().enumerate() {
+        let (st, en) = slot_ranges[(i + flip) % 2];
+        let slen = en - st;
+        if slen == 1 {
+            let k = scratch.slot_pool[st];
+            let leaf_idx = scratch.idx_pool[idx_start + k];
+            let nid = scratch.nodes.len();
+            scratch.nodes.push(AssembledNodeFlat::Leaf(leaf_idx));
+            *ch = nid;
         } else {
-            let sub_idx: Vec<usize> = slot.iter().map(|&k| indices[k]).collect();
-            let sub_p: Vec<FourVector> = slot.iter().map(|&k| ps[k]).collect();
-            children.push(assemble_partition(&sub_idx, &sub_p));
+            let sub_idx_start = scratch.idx_pool.len();
+            let sub_p_start = scratch.p_pool.len();
+            for pos in st..en {
+                let k = scratch.slot_pool[pos];
+                let orig_i = scratch.idx_pool[idx_start + k];
+                let pk = scratch.p_pool[ps_start + k];
+                scratch.idx_pool.push(orig_i);
+                scratch.p_pool.push(pk);
+            }
+            *ch = assemble_partition_flat(scratch, sub_idx_start, sub_p_start, slen);
+            scratch.idx_pool.truncate(sub_idx_start);
+            scratch.p_pool.truncate(sub_p_start);
         }
     }
-    AssembledNode::Decay(children)
+
+    scratch.slot_pool.truncate(slot_base);
+    scratch.hem_pool.truncate(hem_base);
+    scratch.p_pool.truncate(ps_start);
+
+    let nid = scratch.nodes.len();
+    scratch.nodes.push(AssembledNodeFlat::Decay {
+        child_count: 2,
+        children,
+    });
+    nid
 }
 
 /// Recorded dynamic node produced during `SelfAssemblingRecoFrame` reconstruction
@@ -1005,57 +1493,87 @@ pub(crate) struct AssembledFrameRecord {
 }
 
 /// Runs `SelfAssemblingRecoFrame::Assemble()` + `ReconstructionFrame::AnalyzeEventRecursive()`
-/// on a list of element states already boosted into the `sX` frame.
-///
-/// Returns `(records, lab_leaves_in_dfs_order)`.
-pub(crate) fn run_self_assembly(
+/// on a list of element states already boosted into the `sX` frame, reusing `scratch` and
+/// writing directly into `records` (optional) and `lab_leaves` with zero heap allocations once warmed.
+pub(crate) fn run_self_assembly_into(
     frame_states: &[FourVector],
     to_lab_boosts: &[Vec3],
-) -> (Vec<AssembledFrameRecord>, Vec<FourVector>) {
-    if frame_states.is_empty() {
-        return (Vec::new(), Vec::new());
+    scratch: &mut SelfAssemblyScratch,
+    mut records: Option<&mut Vec<AssembledFrameRecord>>,
+    lab_leaves: &mut Vec<FourVector>,
+) {
+    if let Some(ref mut r) = records {
+        r.clear();
     }
-    let ps: Vec<FourVector> = frame_states
-        .iter()
-        .map(|&p| {
-            if p.m() < 0.0 {
-                FourVector::from_vect_m(p.vect(), 0.0)
-            } else {
-                p
-            }
-        })
-        .collect();
-    let indices: Vec<usize> = (0..frame_states.len()).collect();
-    let root = assemble_partition(&indices, &ps);
+    lab_leaves.clear();
+    if frame_states.is_empty() {
+        return;
+    }
 
-    let mut states = frame_states.to_vec();
-    let mut records = Vec::new();
-    let mut lab_leaves = Vec::new();
-    let mut boost_stack: Vec<Vec3> = to_lab_boosts.to_vec();
+    scratch.nodes.clear();
+    scratch.p_pool.clear();
+    scratch.idx_pool.clear();
+    scratch.slot_pool.clear();
+    scratch.hem_pool.clear();
+    scratch.members_pool.clear();
+
+    for (i, &p) in frame_states.iter().enumerate() {
+        scratch.idx_pool.push(i);
+        let p_fixed = if p.m() < 0.0 {
+            FourVector::from_vect_m(p.vect(), 0.0)
+        } else {
+            p
+        };
+        scratch.p_pool.push(p_fixed);
+    }
+    let root = assemble_partition_flat(scratch, 0, 0, frame_states.len());
+
+    scratch.states.clear();
+    scratch.states.extend_from_slice(frame_states);
+    scratch.boost_stack.clear();
+    scratch.boost_stack.extend_from_slice(to_lab_boosts);
+    // `to_lab_boosts` is ordered [self, parent, ..., CM], so reverse it so `rev()` iterates self->CM.
+    scratch.boost_stack.reverse();
 
     fn transport_rec(
-        node: &AssembledNode,
+        node_id: usize,
         local_parent: Option<usize>,
-        states: &mut [FourVector],
-        boost_stack: &mut Vec<Vec3>,
-        records: &mut Vec<AssembledFrameRecord>,
+        scratch: &mut SelfAssemblyScratch,
+        records: &mut Option<&mut Vec<AssembledFrameRecord>>,
         lab_leaves: &mut Vec<FourVector>,
     ) {
-        let AssembledNode::Decay(children) = node else {
+        let AssembledNodeFlat::Decay {
+            child_count,
+            children,
+        } = scratch.nodes[node_id]
+        else {
             return;
         };
+        let n_children = child_count as usize;
+        let members_base = scratch.members_pool.len();
 
         // ReconstructFrame pass: compute stored & child boost for every child before recursing.
-        let mut child_meta = Vec::with_capacity(children.len());
-        let mut idx_buf = Vec::new();
-        for child in children {
-            idx_buf.clear();
-            child.collect_indices(&mut idx_buf);
+        // Each Decay node has at most 2 children, so metadata stays completely on the stack.
+        let mut child_meta: [(usize, bool, Vec3, FourVector, usize, usize); 2] =
+            [(0, false, Vec3::ZERO, FourVector::ZERO, 0, 0); 2];
+
+        for i in 0..n_children {
+            let child_id = children[i];
+            let mem_start = scratch.members_pool.len();
+            scratch.collect_indices_into_members(child_id);
+            let mem_end = scratch.members_pool.len();
+
             let mut p = FourVector::ZERO;
-            for &idx in &idx_buf {
-                p += states[idx];
+            for pos in mem_start..mem_end {
+                let idx = scratch.members_pool[pos];
+                p += scratch.states[idx];
             }
-            let is_leaf = matches!(child, AssembledNode::Leaf(_));
+
+            let local_element_index = match scratch.nodes[child_id] {
+                AssembledNodeFlat::Leaf(idx) => Some(idx),
+                AssembledNodeFlat::Decay { .. } => None,
+            };
+            let is_leaf = local_element_index.is_some();
             let beta = if is_leaf || p.m() <= MIN_BOOSTABLE_MASS {
                 Vec3::ZERO
             } else {
@@ -1067,7 +1585,7 @@ pub(crate) fn run_self_assembly(
                 FourVector::ZERO
             } else {
                 let mut v = stored;
-                for &b in boost_stack.iter().rev() {
+                for &b in scratch.boost_stack.iter().rev() {
                     if b.mag() < 1.0 {
                         v = v.boost(b);
                     }
@@ -1075,64 +1593,53 @@ pub(crate) fn run_self_assembly(
                 v
             };
 
-            let local_element_index = match child {
-                AssembledNode::Leaf(idx) => Some(*idx),
-                AssembledNode::Decay(_) => None,
+            let rec_idx = if let Some(ref mut r) = records {
+                let idx = r.len();
+                r.push(AssembledFrameRecord {
+                    is_leaf,
+                    local_element_index,
+                    local_parent,
+                    stored,
+                    boost_in_parent: beta,
+                    p_in_lab,
+                });
+                idx
+            } else {
+                0
             };
-            let rec_idx = records.len();
-            records.push(AssembledFrameRecord {
-                is_leaf,
-                local_element_index,
-                local_parent,
-                stored,
-                boost_in_parent: beta,
-                p_in_lab,
-            });
-            child_meta.push((rec_idx, is_leaf, beta, idx_buf.clone()));
+
+            child_meta[i] = (rec_idx, is_leaf, beta, p_in_lab, mem_start, mem_end);
         }
 
         // Recurse pass: boost states into each non-leaf child, recurse, boost back.
-        for (child, (rec_idx, is_leaf, beta, members)) in children.iter().zip(child_meta) {
+        for i in 0..n_children {
+            let (rec_idx, is_leaf, beta, p_in_lab, mem_start, mem_end) = child_meta[i];
             if is_leaf {
-                lab_leaves.push(records[rec_idx].p_in_lab);
+                lab_leaves.push(p_in_lab);
             } else {
                 let usable = beta.mag() < 1.0;
                 if usable {
-                    for &idx in &members {
-                        states[idx] = states[idx].boost(-beta).state_clamped();
+                    for pos in mem_start..mem_end {
+                        let idx = scratch.members_pool[pos];
+                        scratch.states[idx] = scratch.states[idx].boost(-beta).state_clamped();
                     }
                 }
-                boost_stack.push(beta);
-                transport_rec(
-                    child,
-                    Some(rec_idx),
-                    states,
-                    boost_stack,
-                    records,
-                    lab_leaves,
-                );
-                boost_stack.pop();
+                scratch.boost_stack.push(beta);
+                transport_rec(children[i], Some(rec_idx), scratch, records, lab_leaves);
+                scratch.boost_stack.pop();
                 if usable {
-                    for &idx in &members {
-                        states[idx] = states[idx].boost(beta).state_clamped();
+                    for pos in mem_start..mem_end {
+                        let idx = scratch.members_pool[pos];
+                        scratch.states[idx] = scratch.states[idx].boost(beta).state_clamped();
                     }
                 }
             }
         }
+
+        scratch.members_pool.truncate(members_base);
     }
 
-    // `to_lab_boosts` is ordered [self, parent, ..., CM], so reverse it so `rev()` iterates self->CM.
-    boost_stack.reverse();
-    transport_rec(
-        &root,
-        None,
-        &mut states,
-        &mut boost_stack,
-        &mut records,
-        &mut lab_leaves,
-    );
-
-    (records, lab_leaves)
+    transport_rec(root, None, scratch, &mut records, lab_leaves);
 }
 
 // ============================================================================
@@ -1152,17 +1659,33 @@ pub(crate) struct SolvedT0Tree {
     pub assembly_lab_leaves: [Vec<FourVector>; 4],
 }
 
+impl Default for SolvedT0Tree {
+    fn default() -> Self {
+        Self {
+            stored: [FourVector::ZERO; frame_idx::COUNT],
+            beta_in_parent: [Vec3::ZERO; frame_idx::COUNT],
+            lab: [FourVector::ZERO; frame_idx::COUNT],
+            assembly_records: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            assembly_orig_indices: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            assembly_lab_leaves: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+}
+
 impl SolvedT0Tree {
-    /// Path of frame IDs from `LAB` (excluded) down to `target` (included).
-    pub(crate) fn path_from_lab(target: usize) -> Vec<usize> {
-        let mut chain = Vec::with_capacity(6);
+    /// Stack-allocated path of frame IDs from `LAB` (excluded) down to `target` (included).
+    #[inline]
+    pub(crate) fn path_from_lab(target: usize) -> ([usize; 6], usize) {
+        let mut chain = [0usize; 6];
+        let mut len = 0usize;
         let mut node = target;
         while node != frame_idx::LAB {
-            chain.push(node);
+            chain[len] = node;
+            len += 1;
             node = T0_PARENT[node];
         }
-        chain.reverse();
-        chain
+        chain[..len].reverse();
+        (chain, len)
     }
 
     /// Exact `RestFrame::GetFourVector(dest)` (`RestFrame.cc:451-488`) for any static frame.
@@ -1175,8 +1698,10 @@ impl SolvedT0Tree {
         if target == prod {
             return v;
         }
-        let src_path = Self::path_from_lab(prod);
-        let dst_path = Self::path_from_lab(target);
+        let (src_buf, src_len) = Self::path_from_lab(prod);
+        let (dst_buf, dst_len) = Self::path_from_lab(target);
+        let src_path = &src_buf[..src_len];
+        let dst_path = &dst_buf[..dst_len];
         let mut common = 0;
         let lim = src_path.len().min(dst_path.len());
         while common < lim && src_path[common] == dst_path[common] {
@@ -1314,61 +1839,69 @@ pub(crate) struct T0ObservableDiagnostics {
     pub v_p_inv_cm: Vec3,
 }
 
-/// Reconstructs the exact `t = 0` tree with mutable per-element state transport down and up
-/// (`ReconstructionFrame.cc:262-335`, `SelfAssemblingRecoFrame.cc:111-299`).
+/// Reconstructs the exact `t = 0` tree in place inside `ws.tree` with mutable per-element
+/// state transport down and up (`ReconstructionFrame.cc:262-335`,
+/// `SelfAssemblingRecoFrame.cc:111-299`), performing zero heap allocations once warmed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reconstruct_t0_tree(
-    norm_jets: &[FourVector],
-    norm_leps: &[FourVector],
+pub(crate) fn reconstruct_t0_tree_in_place(
     isr_mask: u64,
     lep_mask: u64,
     sjet_mask: u64,
     x1a_init: FourVector,
     x1b_init: FourVector,
     ws: &mut JetsLepsIsrWorkspace,
-) -> SolvedT0Tree {
+    collect_records: bool,
+) {
     // Populate individual element states in exact input index order.
     ws.state_isr.clear();
     ws.state_ja.clear();
     ws.state_jb.clear();
     ws.state_la.clear();
     ws.state_lb.clear();
-
-    let mut orig_ja = Vec::new();
-    let mut orig_jb = Vec::new();
-    let mut orig_la = Vec::new();
-    let mut orig_lb = Vec::new();
+    if collect_records {
+        for g in 0..4 {
+            ws.tree.assembly_orig_indices[g].clear();
+        }
+    }
 
     let mut s_pos = 0usize;
-    for (i, &j) in norm_jets.iter().enumerate() {
+    for (i, &j) in ws.norm_jets.iter().enumerate() {
         if ((isr_mask >> i) & 1) == 0 {
             ws.state_isr.push(j);
         } else {
             if ((sjet_mask >> s_pos) & 1) == 0 {
                 ws.state_ja.push(j);
-                orig_ja.push(i);
+                if collect_records {
+                    ws.tree.assembly_orig_indices[0].push(i);
+                }
             } else {
                 ws.state_jb.push(j);
-                orig_jb.push(i);
+                if collect_records {
+                    ws.tree.assembly_orig_indices[2].push(i);
+                }
             }
             s_pos += 1;
         }
     }
-    for (i, &l) in norm_leps.iter().enumerate() {
+    for (i, &l) in ws.norm_leps.iter().enumerate() {
         if ((lep_mask >> i) & 1) == 0 {
             ws.state_la.push(l);
-            orig_la.push(i);
+            if collect_records {
+                ws.tree.assembly_orig_indices[1].push(i);
+            }
         } else {
             ws.state_lb.push(l);
-            orig_lb.push(i);
+            if collect_records {
+                ws.tree.assembly_orig_indices[3].push(i);
+            }
         }
     }
 
     let mut state_x1a = x1a_init;
     let mut state_x1b = x1b_init;
 
-    let mut stored = [FourVector::ZERO; frame_idx::COUNT];
-    let mut beta_in_parent = [Vec3::ZERO; frame_idx::COUNT];
+    ws.tree.stored = [FourVector::ZERO; frame_idx::COUNT];
+    ws.tree.beta_in_parent = [Vec3::ZERO; frame_idx::COUNT];
 
     #[inline]
     fn sum_slice(s: &[FourVector]) -> FourVector {
@@ -1415,9 +1948,9 @@ pub(crate) fn reconstruct_t0_tree(
         + state_x1a
         + state_x1b;
     let b_cm = child_boost(p_cm, false);
-    beta_in_parent[frame_idx::CM] = b_cm;
-    stored[frame_idx::CM] = p_cm.state_clamped();
-    stored[frame_idx::LAB] = stored[frame_idx::CM];
+    ws.tree.beta_in_parent[frame_idx::CM] = b_cm;
+    ws.tree.stored[frame_idx::CM] = p_cm.state_clamped();
+    ws.tree.stored[frame_idx::LAB] = ws.tree.stored[frame_idx::CM];
 
     // Boost CM states into CM frame.
     let neg_b_cm = -b_cm;
@@ -1438,12 +1971,12 @@ pub(crate) fn reconstruct_t0_tree(
         + state_x1a
         + state_x1b;
     let b_s = child_boost(p_s, false);
-    beta_in_parent[frame_idx::S] = b_s;
-    stored[frame_idx::S] = p_s.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::S] = b_s;
+    ws.tree.stored[frame_idx::S] = p_s.state_clamped();
 
     let p_isr = sum_slice(&ws.state_isr);
-    beta_in_parent[frame_idx::ISR] = Vec3::ZERO;
-    stored[frame_idx::ISR] = p_isr.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::ISR] = Vec3::ZERO;
+    ws.tree.stored[frame_idx::ISR] = p_isr.state_clamped();
 
     // Boost S states into S frame.
     let neg_b_s = -b_s;
@@ -1458,13 +1991,13 @@ pub(crate) fn reconstruct_t0_tree(
     // X2a states = [Ja, La, X1a]; X2b states = [Jb, Lb, X1b].
     let p_x2a = sum_slice(&ws.state_ja) + sum_slice(&ws.state_la) + state_x1a;
     let b_x2a = child_boost(p_x2a, false);
-    beta_in_parent[frame_idx::X2A] = b_x2a;
-    stored[frame_idx::X2A] = p_x2a.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::X2A] = b_x2a;
+    ws.tree.stored[frame_idx::X2A] = p_x2a.state_clamped();
 
     let p_x2b = sum_slice(&ws.state_jb) + sum_slice(&ws.state_lb) + state_x1b;
     let b_x2b = child_boost(p_x2b, false);
-    beta_in_parent[frame_idx::X2B] = b_x2b;
-    stored[frame_idx::X2B] = p_x2b.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::X2B] = b_x2b;
+    ws.tree.stored[frame_idx::X2B] = p_x2b.state_clamped();
 
     // ---- 4. X2a -> {sJa, sLa, X1a} ----
     let neg_b_x2a = -b_x2a;
@@ -1474,29 +2007,49 @@ pub(crate) fn reconstruct_t0_tree(
 
     let p_sja = sum_slice(&ws.state_ja);
     let b_sja = child_boost(p_sja, false);
-    beta_in_parent[frame_idx::SJA] = b_sja;
-    stored[frame_idx::SJA] = p_sja.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::SJA] = b_sja;
+    ws.tree.stored[frame_idx::SJA] = p_sja.state_clamped();
 
     let p_sla = sum_slice(&ws.state_la);
     let b_sla = child_boost(p_sla, false);
-    beta_in_parent[frame_idx::SLA] = b_sla;
-    stored[frame_idx::SLA] = p_sla.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::SLA] = b_sla;
+    ws.tree.stored[frame_idx::SLA] = p_sla.state_clamped();
 
-    beta_in_parent[frame_idx::X1A] = Vec3::ZERO;
-    stored[frame_idx::X1A] = state_x1a.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::X1A] = Vec3::ZERO;
+    ws.tree.stored[frame_idx::X1A] = state_x1a.state_clamped();
 
     // sJa disassembled pass -> Ja, then self-assembly snapshot
     boost_slice(&mut ws.state_ja, -b_sja);
     let p_ja = sum_slice(&ws.state_ja);
-    stored[frame_idx::JA] = p_ja.state_clamped();
-    let (rec_sja, leaves_sja) = run_self_assembly(&ws.state_ja, &[b_sja, b_x2a, b_s, b_cm]);
+    ws.tree.stored[frame_idx::JA] = p_ja.state_clamped();
+    run_self_assembly_into(
+        &ws.state_ja,
+        &[b_sja, b_x2a, b_s, b_cm],
+        &mut ws.sa_scratch,
+        if collect_records {
+            Some(&mut ws.tree.assembly_records[0])
+        } else {
+            None
+        },
+        &mut ws.tree.assembly_lab_leaves[0],
+    );
     boost_slice(&mut ws.state_ja, b_sja);
 
     // sLa disassembled pass -> La, then self-assembly snapshot
     boost_slice(&mut ws.state_la, -b_sla);
     let p_la = sum_slice(&ws.state_la);
-    stored[frame_idx::LA] = p_la.state_clamped();
-    let (rec_sla, leaves_sla) = run_self_assembly(&ws.state_la, &[b_sla, b_x2a, b_s, b_cm]);
+    ws.tree.stored[frame_idx::LA] = p_la.state_clamped();
+    run_self_assembly_into(
+        &ws.state_la,
+        &[b_sla, b_x2a, b_s, b_cm],
+        &mut ws.sa_scratch,
+        if collect_records {
+            Some(&mut ws.tree.assembly_records[1])
+        } else {
+            None
+        },
+        &mut ws.tree.assembly_lab_leaves[1],
+    );
     boost_slice(&mut ws.state_la, b_sla);
 
     // Boost X2a states back to S frame (maintaining exact C++ round-trip symmetry).
@@ -1512,67 +2065,84 @@ pub(crate) fn reconstruct_t0_tree(
 
     let p_sjb = sum_slice(&ws.state_jb);
     let b_sjb = child_boost(p_sjb, false);
-    beta_in_parent[frame_idx::SJB] = b_sjb;
-    stored[frame_idx::SJB] = p_sjb.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::SJB] = b_sjb;
+    ws.tree.stored[frame_idx::SJB] = p_sjb.state_clamped();
 
     let p_slb = sum_slice(&ws.state_lb);
     let b_slb = child_boost(p_slb, false);
-    beta_in_parent[frame_idx::SLB] = b_slb;
-    stored[frame_idx::SLB] = p_slb.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::SLB] = b_slb;
+    ws.tree.stored[frame_idx::SLB] = p_slb.state_clamped();
 
-    beta_in_parent[frame_idx::X1B] = Vec3::ZERO;
-    stored[frame_idx::X1B] = state_x1b.state_clamped();
+    ws.tree.beta_in_parent[frame_idx::X1B] = Vec3::ZERO;
+    ws.tree.stored[frame_idx::X1B] = state_x1b.state_clamped();
 
     // sJb disassembled pass -> Jb, then self-assembly
     boost_slice(&mut ws.state_jb, -b_sjb);
     let p_jb = sum_slice(&ws.state_jb);
-    stored[frame_idx::JB] = p_jb.state_clamped();
-    let (rec_sjb, leaves_sjb) = run_self_assembly(&ws.state_jb, &[b_sjb, b_x2b, b_s, b_cm]);
+    ws.tree.stored[frame_idx::JB] = p_jb.state_clamped();
+    run_self_assembly_into(
+        &ws.state_jb,
+        &[b_sjb, b_x2b, b_s, b_cm],
+        &mut ws.sa_scratch,
+        if collect_records {
+            Some(&mut ws.tree.assembly_records[2])
+        } else {
+            None
+        },
+        &mut ws.tree.assembly_lab_leaves[2],
+    );
     boost_slice(&mut ws.state_jb, b_sjb);
 
     // sLb disassembled pass -> Lb, then self-assembly
     boost_slice(&mut ws.state_lb, -b_slb);
     let p_lb = sum_slice(&ws.state_lb);
-    stored[frame_idx::LB] = p_lb.state_clamped();
-    let (rec_slb, leaves_slb) = run_self_assembly(&ws.state_lb, &[b_slb, b_x2b, b_s, b_cm]);
+    ws.tree.stored[frame_idx::LB] = p_lb.state_clamped();
+    run_self_assembly_into(
+        &ws.state_lb,
+        &[b_slb, b_x2b, b_s, b_cm],
+        &mut ws.sa_scratch,
+        if collect_records {
+            Some(&mut ws.tree.assembly_records[3])
+        } else {
+            None
+        },
+        &mut ws.tree.assembly_lab_leaves[3],
+    );
     boost_slice(&mut ws.state_lb, b_slb);
 
-    let mut tree = SolvedT0Tree {
-        stored,
-        beta_in_parent,
-        lab: [FourVector::ZERO; frame_idx::COUNT],
-        assembly_records: [rec_sja, rec_sla, rec_sjb, rec_slb],
-        assembly_orig_indices: [orig_ja, orig_la, orig_jb, orig_lb],
-        assembly_lab_leaves: [leaves_sja, leaves_sla, leaves_sjb, leaves_slb],
-    };
+    ws.tree.lab = [FourVector::ZERO; frame_idx::COUNT];
     for f in 0..frame_idx::COUNT {
-        tree.lab[f] = tree.four_vector_in(f, frame_idx::LAB);
+        ws.tree.lab[f] = ws.tree.four_vector_in(f, frame_idx::LAB);
     }
-    tree
 }
 
-/// Computes all `t = 0` (`JetsLeps_ISR`) observables and Phase 4 diagnostic vectors
-/// from a reconstructed [`SolvedT0Tree`] and original inputs.
-pub(crate) fn compute_t0_observables(
+/// Computes all `t = 0` (`JetsLeps_ISR`) observables into `out` (reusing its index `Vec`
+/// capacities for zero heap allocations once warmed) and returns Phase 4 diagnostic vectors.
+pub(crate) fn compute_t0_observables_into(
     input: EventInputRef<'_>,
     isr_mask: u64,
     lep_mask: u64,
     sjet_mask: u64,
     tree: &SolvedT0Tree,
-) -> (JetsLepsIsrOutput, T0ObservableDiagnostics) {
+    out: &mut JetsLepsIsrOutput,
+) -> T0ObservableDiagnostics {
     // Post-reconstruction lab four-vectors determine hemisphere mass ordering (BSideIsA).
     let b_side_is_a = (tree.lab[frame_idx::LB] + tree.lab[frame_idx::JB]).m()
         > (tree.lab[frame_idx::LA] + tree.lab[frame_idx::JA]).m();
 
-    // Build relabeled index lists & counts in input index order.
+    // Build relabeled index lists & counts in input index order, reusing `out`'s buffers.
     let nj = input.jets.len();
     let nl = input.leptons.len();
     let has_btag = !input.jet_is_btag.is_empty();
 
-    let mut index_jet_isr = Vec::with_capacity(nj);
-    let mut index_jet_s = Vec::with_capacity(nj);
-    let mut index_jet_a = Vec::with_capacity(nj);
-    let mut index_jet_b = Vec::with_capacity(nj);
+    out.index_jet_isr.clear();
+    out.index_jet_s.clear();
+    out.index_jet_a.clear();
+    out.index_jet_b.clear();
+    out.index_lep_s.clear();
+    out.index_lep_a.clear();
+    out.index_lep_b.clear();
+
     let mut n_bjet_isr = 0usize;
     let mut n_bjet_s = 0usize;
     let mut n_bjet_a = 0usize;
@@ -1582,7 +2152,7 @@ pub(crate) fn compute_t0_observables(
     for i in 0..nj {
         let is_b = has_btag && input.jet_is_btag[i];
         if ((isr_mask >> i) & 1) == 0 {
-            index_jet_isr.push(i);
+            out.index_jet_isr.push(i);
             if is_b {
                 n_bjet_isr += 1;
             }
@@ -1590,17 +2160,17 @@ pub(crate) fn compute_t0_observables(
             let raw_is_b = ((sjet_mask >> s_pos) & 1) != 0;
             s_pos += 1;
             let relabeled_is_a = raw_is_b == b_side_is_a;
-            index_jet_s.push(i);
+            out.index_jet_s.push(i);
             if is_b {
                 n_bjet_s += 1;
             }
             if relabeled_is_a {
-                index_jet_a.push(i);
+                out.index_jet_a.push(i);
                 if is_b {
                     n_bjet_a += 1;
                 }
             } else {
-                index_jet_b.push(i);
+                out.index_jet_b.push(i);
                 if is_b {
                     n_bjet_b += 1;
                 }
@@ -1608,17 +2178,14 @@ pub(crate) fn compute_t0_observables(
         }
     }
 
-    let mut index_lep_s = Vec::with_capacity(nl);
-    let mut index_lep_a = Vec::with_capacity(nl);
-    let mut index_lep_b = Vec::with_capacity(nl);
     for i in 0..nl {
-        index_lep_s.push(i);
+        out.index_lep_s.push(i);
         let raw_is_b = ((lep_mask >> i) & 1) != 0;
         let relabeled_is_a = raw_is_b == b_side_is_a;
         if relabeled_is_a {
-            index_lep_a.push(i);
+            out.index_lep_a.push(i);
         } else {
-            index_lep_b.push(i);
+            out.index_lep_b.push(i);
         }
     }
 
@@ -1628,13 +2195,13 @@ pub(crate) fn compute_t0_observables(
         e_lep += l.e;
     }
     let mut e_had = 0.0_f64;
-    for &idx in &index_jet_s {
+    for &idx in &out.index_jet_s {
         e_had += input.jets[idx].e;
     }
     let lephad_e_ratio = e_lep / (e_lep + e_had);
 
     // Leading S-system jet soft-pT indicator (true when Njet_S == 0 or pT_lead < 45 GeV).
-    let lead_sjet_pt45 = index_jet_s.is_empty() || input.jets[index_jet_s[0]].pt() < 45.0;
+    let lead_sjet_pt45 = out.index_jet_s.is_empty() || input.jets[out.index_jet_s[0]].pt() < 45.0;
 
     // CM & S lab-frame and decay-angle observables.
     let cm_lab = tree.lab[frame_idx::CM];
@@ -1837,96 +2404,79 @@ pub(crate) fn compute_t0_observables(
         (raw_cos_pa, raw_cos_pb)
     };
 
-    let n_jet_isr = index_jet_isr.len();
-    let n_jet_s = index_jet_s.len();
-    let n_jet_a = index_jet_a.len();
-    let n_jet_b = index_jet_b.len();
-    let n_lep_s = index_lep_s.len();
-    let n_lep_a = index_lep_a.len();
-    let n_lep_b = index_lep_b.len();
+    out.pt_isr = pt_isr;
+    out.r_isr = r_isr;
+    out.m_perp = m_perp;
+    out.gamma_t = gamma_t;
+    out.pt_cm = pt_cm;
+    out.pz_cm = pz_cm;
+    out.dphi_cm_i = dphi_cm_i;
+    out.dphi_met_v = dphi_met_v;
+    out.lephad_e_ratio = lephad_e_ratio;
+    out.lead_sjet_pt45 = lead_sjet_pt45;
+    out.b_side_is_a = b_side_is_a;
+    out.n_jet_isr = out.index_jet_isr.len();
+    out.n_jet_s = out.index_jet_s.len();
+    out.n_jet_a = out.index_jet_a.len();
+    out.n_jet_b = out.index_jet_b.len();
+    out.n_bjet_isr = n_bjet_isr;
+    out.n_bjet_s = n_bjet_s;
+    out.n_bjet_a = n_bjet_a;
+    out.n_bjet_b = n_bjet_b;
+    out.n_lep_s = out.index_lep_s.len();
+    out.n_lep_a = out.index_lep_a.len();
+    out.n_lep_b = out.index_lep_b.len();
+    out.eta_cm = eta_cm;
+    out.phi_cm = phi_cm;
+    out.m_cm = m_cm;
+    out.cos_cm = cos_cm;
+    out.dphi_cm = dphi_cm;
+    out.p_s = p_s;
+    out.m_s = m_s;
+    out.cos_s = cos_s;
+    out.dphi_s = dphi_s;
+    out.dphi_si = dphi_si;
+    out.pt_s = pt_s;
+    out.eta_s = eta_s;
+    out.phi_s = phi_s;
+    out.pz_s = pz_s;
+    out.m_x2a = m_x2a;
+    out.m_x2b = m_x2b;
+    out.m_v = m_v;
+    out.m_va = m_va;
+    out.m_vb = m_vb;
+    out.m_ja = m_ja;
+    out.m_jb = m_jb;
+    out.m_la = m_la;
+    out.m_lb = m_lb;
+    out.cos_ja = cos_ja;
+    out.cos_jb = cos_jb;
+    out.cos_la = cos_la;
+    out.cos_lb = cos_lb;
+    out.p_isr = p_isr;
+    out.m_isr = m_isr;
+    out.r_isr_t = r_isr_t;
+    out.p_x2 = p_x2;
+    out.p_x2_boost_t = p_x2_boost_t;
+    out.m_x2a_boost_t = m_x2a_boost_t;
+    out.m_x2b_boost_t = m_x2b_boost_t;
+    out.m_s_perp_cm0 = m_s_perp_cm0;
+    out.m_a_perp_cm0 = m_a_perp_cm0;
+    out.m_b_perp_cm0 = m_b_perp_cm0;
+    out.m_q_perp_cm0 = m_q_perp_cm0;
+    out.gamma_perp_cm0 = gamma_perp_cm0;
+    out.m_s_cm0 = m_s_cm0;
+    out.m_a_cm0 = m_a_cm0;
+    out.m_b_cm0 = m_b_cm0;
+    out.m_q_cm0 = m_q_cm0;
+    out.gamma_cm0 = gamma_cm0;
+    out.m_qv = m_qv;
+    out.gamma_v = gamma_v;
+    out.cos_decay_angle_s = cos_decay_angle_s;
+    out.cos_decay_angle_pa = cos_decay_angle_pa;
+    out.cos_decay_angle_pb = cos_decay_angle_pb;
 
-    let output = JetsLepsIsrOutput {
-        pt_isr,
-        r_isr,
-        m_perp,
-        gamma_t,
-        pt_cm,
-        pz_cm,
-        dphi_cm_i,
-        dphi_met_v,
-        lephad_e_ratio,
-        lead_sjet_pt45,
-        b_side_is_a,
-        index_jet_isr,
-        index_jet_s,
-        index_jet_a,
-        index_jet_b,
-        index_lep_s,
-        index_lep_a,
-        index_lep_b,
-        n_jet_isr,
-        n_jet_s,
-        n_jet_a,
-        n_jet_b,
-        n_bjet_isr,
-        n_bjet_s,
-        n_bjet_a,
-        n_bjet_b,
-        n_lep_s,
-        n_lep_a,
-        n_lep_b,
-        eta_cm,
-        phi_cm,
-        m_cm,
-        cos_cm,
-        dphi_cm,
-        p_s,
-        m_s,
-        cos_s,
-        dphi_s,
-        dphi_si,
-        pt_s,
-        eta_s,
-        phi_s,
-        pz_s,
-        m_x2a,
-        m_x2b,
-        m_v,
-        m_va,
-        m_vb,
-        m_ja,
-        m_jb,
-        m_la,
-        m_lb,
-        cos_ja,
-        cos_jb,
-        cos_la,
-        cos_lb,
-        p_isr,
-        m_isr,
-        r_isr_t,
-        p_x2,
-        p_x2_boost_t,
-        m_x2a_boost_t,
-        m_x2b_boost_t,
-        m_s_perp_cm0,
-        m_a_perp_cm0,
-        m_b_perp_cm0,
-        m_q_perp_cm0,
-        gamma_perp_cm0,
-        m_s_cm0,
-        m_a_cm0,
-        m_b_cm0,
-        m_q_cm0,
-        gamma_cm0,
-        m_qv,
-        gamma_v,
-        cos_decay_angle_s,
-        cos_decay_angle_pa,
-        cos_decay_angle_pb,
-    };
-
-    let diag = T0ObservableDiagnostics {
+    T0ObservableDiagnostics {
         axis_d: da_boost,
         boost_vis,
         boost_inv,
@@ -1934,21 +2484,78 @@ pub(crate) fn compute_t0_observables(
         x2b_perp,
         v_p_isr_cm: v_p_isr,
         v_p_inv_cm: v_p_inv,
-    };
-
-    (output, diag)
+    }
 }
 
-/// Core fast-path solver using reusable workspace buffers (zero allocations in combinatoric loop).
-fn solve_with_workspace(
-    input: EventInputRef<'_>,
-    ws: &mut JetsLepsIsrWorkspace,
-) -> Result<JetsLepsIsrOutput, RjrError> {
-    validate_t0_input(input)?;
+// ============================================================================
+// Unified zero-cost generic search engine shared by jets_leps_isr and trace
+// ============================================================================
 
-    let nj = input.jets.len();
-    let nl = input.leptons.len();
+/// Complete evaluation of a single outer `CombSplit_ISR` partition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OuterEval {
+    pub isr_mask: u64,
+    pub best_lep_mask: u64,
+    pub best_sjet_mask: u64,
+    pub outer_metric: f64,
+    pub inner_metric: f64,
+    pub m_i: f64,
+    pub isr_sum: FourVector,
+    pub inv_eta: FourVector,
+    pub ja: FourVector,
+    pub jb: FourVector,
+    pub la: FourVector,
+    pub lb: FourVector,
+    pub va: FourVector,
+    pub vb: FourVector,
+}
 
+/// Global winning assignment returned by [`search_t0`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SearchWinner {
+    pub isr_mask: u64,
+    pub lep_mask: u64,
+    pub sjet_mask: u64,
+    pub outer_metric: f64,
+    pub va: FourVector,
+    pub vb: FourVector,
+    pub inv_eta: FourVector,
+}
+
+/// Static-dispatch visitor hooked into [`search_t0`].
+///
+/// Using [`NoTrace`] on the fast path compiles every hook away to zero instructions
+/// while guaranteeing structural 0-ULP parity between `solve` and `trace`.
+pub(crate) trait SearchVisitor {
+    /// Called before inner `(lep_mask, sjet_mask)` enumeration for `isr_code`.
+    #[inline]
+    fn begin_outer(&mut self, _isr_code: usize, _n_inner_trials: usize) {}
+
+    /// Called for each inner `(lep_mask, sjet_mask)` trial inside the current outer candidate.
+    #[inline]
+    fn on_inner_trial(
+        &mut self,
+        _lep_mask: u64,
+        _sjet_mask: u64,
+        _va: FourVector,
+        _vb: FourVector,
+        _metric: f64,
+    ) {
+    }
+
+    /// Called after evaluating the outer metric for `eval`.
+    #[inline]
+    fn on_outer_candidate(&mut self, _eval: &OuterEval, _is_new_best: bool) {}
+}
+
+/// Zero-cost visitor used by the fast path (`solve` / `solve_into`).
+pub(crate) struct NoTrace;
+
+impl SearchVisitor for NoTrace {}
+
+/// Normalizes input jets/leptons and builds exact ascending-index subset sums inside `ws`.
+pub(crate) fn prepare_t0_search(input: EventInputRef<'_>, ws: &mut JetsLepsIsrWorkspace) {
+    ws.reserve(input.jets.len(), input.leptons.len());
     ws.norm_jets.clear();
     ws.norm_jets
         .extend(input.jets.iter().copied().map(normalize_input));
@@ -1958,107 +2565,202 @@ fn solve_with_workspace(
 
     fill_subset_sums(&ws.norm_jets, &mut ws.jet_subsets);
     fill_subset_sums(&ws.norm_leps, &mut ws.lep_subsets);
+}
 
+/// Evaluates one outer `CombSplit_ISR` partition (`isr_code`) and its nested inner
+/// `CombSplit_L` x `CombSplit_J` minimization using exact RestFrames operation order.
+pub(crate) fn evaluate_outer_candidate<V: SearchVisitor>(
+    ws: &mut JetsLepsIsrWorkspace,
+    met: Vec3,
+    isr_code: usize,
+    visitor: &mut V,
+) -> OuterEval {
+    let nj = ws.norm_jets.len();
+    let nl = ws.norm_leps.len();
     let full_jet_mask = (1usize << nj) - 1;
     let full_lep_mask = (1usize << nl) - 1;
     let n_lep_comb = 1usize << nl;
     let leps_total = ws.lep_subsets[full_lep_mask];
 
-    let mut best_outer = f64::INFINITY;
-    let mut have_outer = false;
-    let mut best_isr_mask = 0u64;
-    let mut best_lep_mask = 0u64;
-    let mut best_sjet_mask = 0u64;
-    let mut best_va = FourVector::ZERO;
-    let mut best_vb = FourVector::ZERO;
-    let mut best_inv = FourVector::ZERO;
+    let isr_sum = ws.jet_subsets[full_jet_mask ^ isr_code];
+    let jets_s_sum = ws.jet_subsets[isr_code];
 
-    // Outer loop: CombSplit_ISR (c = 0 .. 2^nj - 2; c = full_jet_mask rejected by ISR >= 1).
-    for isr_code in 0..full_jet_mask {
-        let isr_sum = ws.jet_subsets[full_jet_mask ^ isr_code];
-        let jets_s_sum = ws.jet_subsets[isr_code];
-
-        // Gather S-jets in ascending index order and build exact subset sums.
-        ws.sjet_buf.clear();
-        ws.sjet_indices.clear();
-        for i in 0..nj {
-            if ((isr_code >> i) & 1) != 0 {
-                ws.sjet_buf.push(ws.norm_jets[i]);
-                ws.sjet_indices.push(i);
-            }
+    // Gather S-jets in ascending index order and build exact subset sums.
+    ws.sjet_buf.clear();
+    for i in 0..nj {
+        if ((isr_code >> i) & 1) != 0 {
+            ws.sjet_buf.push(ws.norm_jets[i]);
         }
-        let n_s = ws.sjet_buf.len();
-        fill_subset_sums(&ws.sjet_buf, &mut ws.sjet_subsets);
-        let full_s_mask = (1usize << n_s) - 1;
-        let n_s_comb = 1usize << n_s;
+    }
+    let n_s = ws.sjet_buf.len();
+    fill_subset_sums(&ws.sjet_buf, &mut ws.sjet_subsets);
+    let full_s_mask = (1usize << n_s) - 1;
+    let n_s_comb = 1usize << n_s;
 
-        // Inner loop: CombSplit_L (outer) x CombSplit_J (inner), lepton-major tie-breaking!
-        // Both minimize M^2(Ja + La) + M^2(Jb + Lb), strict `<` keeps earliest code.
-        let mut inner_min = f64::INFINITY;
-        let mut have_inner = false;
-        let mut win_lep = 0usize;
-        let mut win_sjet = 0usize;
-        let mut win_va = FourVector::ZERO;
-        let mut win_vb = FourVector::ZERO;
+    visitor.begin_outer(isr_code, n_lep_comb * n_s_comb);
 
-        for l_code in 0..n_lep_comb {
-            let la = ws.lep_subsets[full_lep_mask ^ l_code];
-            let lb = ws.lep_subsets[l_code];
-            for j_code in 0..n_s_comb {
-                let ja = ws.sjet_subsets[full_s_mask ^ j_code];
-                let jb = ws.sjet_subsets[j_code];
-                let va = ja + la;
-                let vb = jb + lb;
-                let metric = va.m2() + vb.m2();
-                if !have_inner || metric < inner_min {
-                    have_inner = true;
-                    inner_min = metric;
-                    win_lep = l_code;
-                    win_sjet = j_code;
-                    win_va = va;
-                    win_vb = vb;
-                }
+    // Inner loop: CombSplit_L (outer) x CombSplit_J (inner), lepton-major tie-breaking!
+    // Both minimize M^2(Ja + La) + M^2(Jb + Lb), strict `<` keeps earliest code.
+    let mut inner_min = f64::INFINITY;
+    let mut have_inner = false;
+    let mut win_lep = 0usize;
+    let mut win_sjet = 0usize;
+    let mut win_ja = FourVector::ZERO;
+    let mut win_jb = FourVector::ZERO;
+    let mut win_la = FourVector::ZERO;
+    let mut win_lb = FourVector::ZERO;
+    let mut win_va = FourVector::ZERO;
+    let mut win_vb = FourVector::ZERO;
+
+    for l_code in 0..n_lep_comb {
+        let la = ws.lep_subsets[full_lep_mask ^ l_code];
+        let lb = ws.lep_subsets[l_code];
+        for j_code in 0..n_s_comb {
+            let ja = ws.sjet_subsets[full_s_mask ^ j_code];
+            let jb = ws.sjet_subsets[j_code];
+            let va = ja + la;
+            let vb = jb + lb;
+            let metric = va.m2() + vb.m2();
+            visitor.on_inner_trial(l_code as u64, j_code as u64, va, vb, metric);
+            if !have_inner || metric < inner_min {
+                have_inner = true;
+                inner_min = metric;
+                win_lep = l_code;
+                win_sjet = j_code;
+                win_ja = ja;
+                win_jb = jb;
+                win_la = la;
+                win_lb = lb;
+                win_va = va;
+                win_vb = vb;
             }
-        }
-
-        // InvM -> InvEta inside CombSplit_ISR (with exact collapsed S-jet + all-lepton sum order).
-        let m_i = minimum_mass(win_va, win_vb);
-        let inv_m = set_mass_inv(input.met, m_i);
-        let inv_eta = set_rapidity_inv(inv_m, jets_s_sum + leps_total);
-
-        let outer = outer_transverse_metric(isr_sum, jets_s_sum, leps_total, inv_eta);
-        if !have_outer || outer < best_outer {
-            have_outer = true;
-            best_outer = outer;
-            best_isr_mask = isr_code as u64;
-            best_lep_mask = win_lep as u64;
-            best_sjet_mask = win_sjet as u64;
-            best_va = win_va;
-            best_vb = win_vb;
-            best_inv = inv_eta;
         }
     }
 
-    // InvSplit runs once at top level for the winning assignment.
-    let split = split_invisible(best_inv, best_va, best_vb);
+    // InvM -> InvEta inside CombSplit_ISR (with exact collapsed S-jet + all-lepton sum order).
+    let m_i = minimum_mass(win_va, win_vb);
+    let inv_m = set_mass_inv(met, m_i);
+    let inv_eta = set_rapidity_inv(inv_m, jets_s_sum + leps_total);
+    let outer_metric = outer_transverse_metric(isr_sum, jets_s_sum, leps_total, inv_eta);
 
-    // Clone normalized slices out of ws before mutable tree transport (small stack/heap copies <= 20).
-    let norm_jets = ws.norm_jets.clone();
-    let norm_leps = ws.norm_leps.clone();
-    let tree = reconstruct_t0_tree(
-        &norm_jets,
-        &norm_leps,
-        best_isr_mask,
-        best_lep_mask,
-        best_sjet_mask,
+    OuterEval {
+        isr_mask: isr_code as u64,
+        best_lep_mask: win_lep as u64,
+        best_sjet_mask: win_sjet as u64,
+        outer_metric,
+        inner_metric: inner_min,
+        m_i,
+        isr_sum,
+        inv_eta,
+        ja: win_ja,
+        jb: win_jb,
+        la: win_la,
+        lb: win_lb,
+        va: win_va,
+        vb: win_vb,
+    }
+}
+
+/// Runs the exhaustive `CombSplit_ISR` -> `CombSplit_L` x `CombSplit_J` search using `ws`
+/// (must have been prepared via [`prepare_t0_search`]).
+pub(crate) fn search_t0<V: SearchVisitor>(
+    ws: &mut JetsLepsIsrWorkspace,
+    met: Vec3,
+    visitor: &mut V,
+) -> SearchWinner {
+    let nj = ws.norm_jets.len();
+    let full_jet_mask = (1usize << nj) - 1;
+
+    let mut best_outer = f64::INFINITY;
+    let mut have_outer = false;
+    let mut winner = SearchWinner {
+        isr_mask: 0,
+        lep_mask: 0,
+        sjet_mask: 0,
+        outer_metric: f64::INFINITY,
+        va: FourVector::ZERO,
+        vb: FourVector::ZERO,
+        inv_eta: FourVector::ZERO,
+    };
+
+    // Outer loop: CombSplit_ISR (c = 0 .. 2^nj - 2; c = full_jet_mask rejected by ISR >= 1).
+    for isr_code in 0..full_jet_mask {
+        let eval = evaluate_outer_candidate(ws, met, isr_code, visitor);
+        let is_new_best = !have_outer || eval.outer_metric < best_outer;
+        if is_new_best {
+            have_outer = true;
+            best_outer = eval.outer_metric;
+            winner = SearchWinner {
+                isr_mask: eval.isr_mask,
+                lep_mask: eval.best_lep_mask,
+                sjet_mask: eval.best_sjet_mask,
+                outer_metric: eval.outer_metric,
+                va: eval.va,
+                vb: eval.vb,
+                inv_eta: eval.inv_eta,
+            };
+        }
+        visitor.on_outer_candidate(&eval, is_new_best);
+    }
+
+    winner
+}
+
+/// Core fast-path solver writing directly into `out` with zero heap allocations once warmed.
+/// Returns `Ok(false)` if the winning partition leaves `S` with zero visible objects.
+fn solve_with_workspace_into_opt(
+    input: EventInputRef<'_>,
+    ws: &mut JetsLepsIsrWorkspace,
+    max_trials: u128,
+    out: &mut JetsLepsIsrOutput,
+) -> Result<bool, RjrError> {
+    validate_t0_input(input, max_trials)?;
+    prepare_t0_search(input, ws);
+    let winner = search_t0(ws, input.met, &mut NoTrace);
+
+    // Reject empty S (all jets in ISR and zero leptons): leaves `lephad_e_ratio = 0/0`
+    // and spurious `r_isr = 1.0`.
+    if winner.isr_mask == 0 && input.leptons.is_empty() {
+        return Ok(false);
+    }
+
+    // InvSplit runs once at top level for the winning assignment.
+    let split = split_invisible(winner.inv_eta, winner.va, winner.vb);
+
+    reconstruct_t0_tree_in_place(
+        winner.isr_mask,
+        winner.lep_mask,
+        winner.sjet_mask,
         split.x1a,
         split.x1b,
         ws,
+        false,
     );
 
-    let (output, _) =
-        compute_t0_observables(input, best_isr_mask, best_lep_mask, best_sjet_mask, &tree);
-    Ok(output)
+    let _ = compute_t0_observables_into(
+        input,
+        winner.isr_mask,
+        winner.lep_mask,
+        winner.sjet_mask,
+        &ws.tree,
+        out,
+    );
+    Ok(true)
+}
+
+/// Core fast-path allocating wrapper returning an owned [`JetsLepsIsrOutput`].
+fn solve_with_workspace(
+    input: EventInputRef<'_>,
+    ws: &mut JetsLepsIsrWorkspace,
+    max_trials: u128,
+) -> Result<JetsLepsIsrOutput, RjrError> {
+    let mut out = JetsLepsIsrOutput::with_capacity(input.jets.len(), input.leptons.len());
+    if !solve_with_workspace_into_opt(input, ws, max_trials, &mut out)? {
+        return Err(RjrError::InvalidInput {
+            message: "JetsLeps_ISR winning partition assigns no visible object to S (Njet_S == 0 and Nlep == 0)".to_string(),
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2258,9 +2960,11 @@ mod tests {
     #[test]
     fn parity_against_golden_events_t0() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden_events.json");
-        if !path.exists() {
-            return;
-        }
+        assert!(
+            path.exists(),
+            "missing required golden fixture file at {}",
+            path.display()
+        );
         let raw = std::fs::read_to_string(&path).expect("read golden_events.json");
         let doc = ExactJson::parse(&raw);
         let ExactJson::Arr(events) = doc.field("events") else {
