@@ -2206,4 +2206,49 @@ mod tests {
         assert_eq!(solved.valid, vec![true]);
         assert!(solved.pt_isr[0].is_finite());
     }
+
+    #[test]
+    fn entry_range_bounds_and_empty_slices_match_hep_root_0_8() {
+        let mut dir = Directory::new();
+        let tree = WriteTree::new(
+            "Events",
+            vec![
+                ("PTISR".into(), Column::F64(vec![250.5, 310.25])),
+                ("Njet_ISR".into(), Column::I32(vec![1, 2])),
+            ],
+        );
+        dir.add_tree(tree).unwrap();
+        let bytes = dir.to_bytes("bounds.root", &Options::default()).unwrap();
+        let rf = RootFile::open(MemorySource(bytes)).unwrap();
+
+        // Empty slices succeed cleanly with zero entries.
+        let empty0 = read_ntuple_reference_range(&rf, "Events", 0, 0).unwrap();
+        assert!(empty0.is_empty());
+        assert_eq!(empty0.pt_isr.as_deref(), Some(&[][..]));
+        let empty1 = read_ntuple_reference_range(&rf, "Events", 1, 1).unwrap();
+        assert!(empty1.is_empty());
+
+        // Out-of-range and inverted bounds return clear RjrError::Io errors.
+        assert!(matches!(
+            read_ntuple_reference_range(&rf, "Events", 2, 1),
+            Err(RjrError::Io { .. })
+        ));
+        assert!(matches!(
+            read_ntuple_reference_range(&rf, "Events", 0, 3),
+            Err(RjrError::Io { .. })
+        ));
+
+        // Direct hep-root 0.8 Error::EntryOutOfRange maps cleanly to RjrError::Io.
+        let tree = rf.tree("Events").unwrap();
+        let br = tree.branch("PTISR").unwrap();
+        let err = rf.read_range(br, 0, 3).unwrap_err();
+        assert!(matches!(
+            err,
+            hep_root::Error::EntryOutOfRange {
+                entry: 3,
+                entries: 2
+            }
+        ));
+        assert!(matches!(root_err("bounds check", err), RjrError::Io { .. }));
+    }
 }
