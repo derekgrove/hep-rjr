@@ -4,6 +4,8 @@ from collections.abc import Callable, Mapping, Sequence
 import os
 from typing import Any, Literal, TypeAlias
 
+import numpy as np
+
 from . import (
     EventTrace,
     JetsLepsIsrEvent,
@@ -16,19 +18,21 @@ from . import (
 )
 
 PathLike: TypeAlias = str | os.PathLike[str]
-ResultLike: TypeAlias = (
+
+_ResultLike: TypeAlias = (
     JetsLepsIsrResult
     | LepsIsrResult
     | Mapping[str, Any]
     | Sequence[JetsLepsIsrEvent | LepsIsrEvent | EventTrace]
+    | None
 )
-TraceLike: TypeAlias = EventTrace | SolvedTree
-TreeLike: TypeAlias = LabTree | TreeBuilder | Mapping[str, Any]
-TreeSeriesEntry: TypeAlias = tuple[LabTree, Sequence[Any], str | int | Callable[[SolvedTree], float]]
-JigsawSeriesValue: TypeAlias = Sequence[float] | Any | TreeSeriesEntry
+_TraceLike: TypeAlias = EventTrace | SolvedTree
+_TreeLike: TypeAlias = LabTree | TreeBuilder | Mapping[str, Any]
+_TreeSeriesEntry: TypeAlias = tuple[LabTree, Sequence[Any], str | int | Callable[[SolvedTree], float]]
+_JigsawSeriesValue: TypeAlias = Sequence[float] | np.ndarray[Any, Any] | Any | _TreeSeriesEntry
 
-Bins1D: TypeAlias = int | Sequence[float]
-Bins2D: TypeAlias = int | tuple[Bins1D, Bins1D]
+_Bins1D: TypeAlias = int | Sequence[float] | np.ndarray[Any, Any]
+_BinsPair: TypeAlias = _Bins1D | tuple[_Bins1D, _Bins1D]
 
 __all__ = [
     "isr_plateau",
@@ -39,15 +43,17 @@ __all__ = [
     "candidate_sensitivity",
     "overview",
     "tree_diagram",
+    "resolution_profile",
+    "combinatoric_efficiency",
 ]
 
 def isr_plateau(
-    result: ResultLike,
+    result: _ResultLike,
     *,
     pt_range: tuple[float, float] | None = None,
     risr_range: tuple[float, float] | None = None,
-    bins: Bins2D = (36, 36),
-    profile_bins: Bins1D | None = None,
+    bins: _BinsPair = (36, 36),
+    profile_bins: _Bins1D | None = None,
     reference_ratio: float | None = None,
     reference_label: str | None = None,
     show_profile: bool = True,
@@ -65,7 +71,7 @@ def combinatoric_margin(
     traces: Sequence[EventTrace] | None = None,
     *,
     groups: Mapping[str, Sequence[EventTrace]] | None = None,
-    bins: Bins1D = 30,
+    bins: _Bins1D = 30,
     x_range: tuple[float, float] | None = None,
     ambiguous_threshold: float | None = 0.03,
     experiment: str = "none",
@@ -77,9 +83,9 @@ def combinatoric_margin(
 ) -> Any: ...
 
 def jigsaw_comparison(
-    series: Mapping[str, JigsawSeriesValue],
+    series: Mapping[str, _JigsawSeriesValue],
     *,
-    bins: int | Sequence[float] = 36,
+    bins: _Bins1D = 36,
     x_range: tuple[float, float] | None = None,
     x_title: str = "Reconstructed mass scale [GeV]",
     y_title: str | None = None,
@@ -96,7 +102,7 @@ def jigsaw_comparison(
 ) -> Any: ...
 
 def correlation_matrix(
-    result: ResultLike,
+    result: _ResultLike,
     *,
     traces: Sequence[EventTrace] | None = None,
     observables: Mapping[str, Any] | Sequence[tuple[str, str]] | None = None,
@@ -112,11 +118,11 @@ def correlation_matrix(
 ) -> Any: ...
 
 def boost_ladder(
-    traces: Sequence[TraceLike],
+    traces: Sequence[_TraceLike],
     *,
-    frames: Sequence[str] = ("CM", "S", "X2a", "X2b"),
+    frames: str | Sequence[str] = ("CM", "S", "X2a", "X2b"),
     quantity: Literal["gamma", "beta"] = "gamma",
-    bins: Bins1D = 36,
+    bins: _Bins1D = 36,
     x_range: tuple[float, float] | None = None,
     log_x: bool | None = None,
     log_y: bool | None = None,
@@ -133,7 +139,7 @@ def candidate_sensitivity(
     traces: Sequence[EventTrace],
     *,
     rank: int = 1,
-    bins: Bins1D | tuple[Bins1D, Bins1D] = 32,
+    bins: _BinsPair = 32,
     risr_range: tuple[float, float] | None = None,
     mperp_rel_range: tuple[float, float] | None = None,
     experiment: str = "none",
@@ -145,12 +151,12 @@ def candidate_sensitivity(
 ) -> Any: ...
 
 def overview(
-    result: ResultLike,
+    result: _ResultLike,
     *,
     traces: Sequence[EventTrace] | None = None,
     reference_ratio: float | None = None,
     bins: int | Mapping[str, Any] | None = None,
-    profile_bins: Bins1D | None = None,
+    profile_bins: _Bins1D | None = None,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,
@@ -160,11 +166,55 @@ def overview(
 ) -> Any: ...
 
 def tree_diagram(
-    tree: TreeLike,
+    tree: _TreeLike,
     *,
     show_groups: bool = True,
     show_jigsaws: bool = True,
     show_constraints: bool = True,
+    experiment: str = "none",
+    status: str | None = None,
+    lumi: str | None = None,
+    title: str | None = None,
+    out: PathLike | None = None,
+    dpi: float = 200.0,
+) -> Any: ...
+
+def resolution_profile(
+    reco: Any,
+    truth: Any,
+    *,
+    x: Any | None = None,
+    x_label: str = "Truth observable",
+    var_label: str = "Observable",
+    mode: Literal["relative", "residual"] = "relative",
+    bins: _Bins1D = 20,
+    x_range: tuple[float, float] | None = None,
+    y_range: tuple[float, float] | None = None,
+    show_iqr: bool = True,
+    show_68: bool = True,
+    min_bin_count: int = 3,
+    experiment: str = "none",
+    status: str | None = None,
+    lumi: str | None = None,
+    title: str | None = None,
+    out: PathLike | None = None,
+    dpi: float = 200.0,
+) -> Any: ...
+
+def combinatoric_efficiency(
+    correct_mask: Any,
+    x: Any,
+    *,
+    bins: _Bins1D = 16,
+    x_range: tuple[float, float] | None = None,
+    y_range: tuple[float, float] = (0.0, 1.08),
+    x_label: str = "Kinematic variable",
+    y_label: str = "Combinatoric efficiency",
+    interval: Literal["clopper-pearson", "wilson"] = "clopper-pearson",
+    confidence: float = 0.6826894921370859,
+    show_band: bool = True,
+    reference_efficiency: float | None = None,
+    reference_label: str | None = None,
     experiment: str = "none",
     status: str | None = None,
     lumi: str | None = None,
