@@ -43,4 +43,6 @@ all = ["awkward", "pyarrow", "hep-fig>=1.0"]
 python-source = "python"
 module-name = "hep_rjr._hep_rjr"
 features = ["pyo3/extension-module"]
-include = ["THIRD-PARTY-NOTICES"]
+# Parent crate's Cargo.toml already ships THIRD-PARTY-NOTICES in `maturin sdist`;
+# scope the explicit include to `wheel` so sdist does not collide on the same path.
+include = [{ path = "THIRD-PARTY-NOTICES", format = "wheel" }]
