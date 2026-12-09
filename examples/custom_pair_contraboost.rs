@@ -105,8 +105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "dphi_decay_planes  = {:.12}",
             solved.delta_phi_decay_planes(h.xa, h.xb, Vec3::Z_AXIS)?
         );
-        println!("gamma(X -> Xa)     = {:.12}", gamma_xa);
-        println!("gamma(X -> Xb)     = {:.12}", gamma_xb);
+        println!("gamma(X -> Xa)     = {gamma_xa:.12}");
+        println!("gamma(X -> Xb)     = {gamma_xb:.12}");
         println!();
     }
 

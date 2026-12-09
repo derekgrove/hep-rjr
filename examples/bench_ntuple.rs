@@ -220,8 +220,7 @@ mod validator {
             .count();
 
         println!(
-            "Loaded     : {n_total} entries in {:.3} s ({n_zero_jet} with Njet==0, {n_lt2_lep} with Nlep<2)",
-            read_secs
+            "Loaded     : {n_total} entries in {read_secs:.3} s ({n_zero_jet} with Njet==0, {n_lt2_lep} with Nlep<2)"
         );
 
         // ---- t = 0: JetsLeps_ISR ----

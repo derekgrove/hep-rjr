@@ -678,13 +678,14 @@ fn override_bookkeeping_tied_with_winner_and_rank_lookup() {
         capped_ov.phase2_invisible_split.x1b_lab
     );
     // Verify recorded lep_side matches forced_lep (bit 0 = SideA/SideB).
-    for i in 0..ev.leptons.len() {
+    assert_eq!(ov_entry.lep_side.len(), ev.leptons.len());
+    for (i, &got_side) in ov_entry.lep_side.iter().enumerate() {
         let want_side = if ((forced_lep >> i) & 1) == 0 {
             ObjectSide::SideA
         } else {
             ObjectSide::SideB
         };
-        assert_eq!(ov_entry.lep_side[i], want_side);
+        assert_eq!(got_side, want_side);
     }
     // Natural winner metadata on Phase1SearchSpace stays intact.
     assert_eq!(
