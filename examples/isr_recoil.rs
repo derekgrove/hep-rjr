@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let met_pt = 265.0_f64;
     let met_phi = -2.98_f64;
-    let met = Vec3::new(met_pt * met_phi.cos(), met_pt * met_phi.sin(), 0.0);
+    let met = Vec3::from_pt_phi(met_pt, met_phi);
 
     // 1. Fast Layer 2 solver (reusable workspace, zero heap allocations on hot loops).
     let mut solver = JetsLepsIsrSolver::new();

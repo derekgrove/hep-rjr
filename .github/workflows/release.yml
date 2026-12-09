@@ -26,8 +26,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: rustup toolchain install $RUST --profile minimal --component clippy && rustup default $RUST
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify tagged commit is on main
+        if: github.event_name == 'push'
+        run: |
+          git fetch origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Error: tagged commit $GITHUB_SHA is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+      - run: |
+          rustup toolchain install $RUST --profile minimal --component rustfmt --component clippy
+          rustup default $RUST
+          rustup target add wasm32-unknown-unknown
       - run: |
           python3 - <<'PY'
           import os, tomllib
@@ -47,6 +60,7 @@ jobs:
               raise SystemExit(f"Tag {tag} does not match crate version {py_ver}")
           print(f"Release check OK: tag={tag}, crate version={py_ver}")
           PY
+      - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy --manifest-path python/Cargo.toml --features pyo3/extension-module --locked -- -D warnings
@@ -54,6 +68,7 @@ jobs:
       - run: cargo test --doc --locked
       - run: cargo test --all-targets --all-features --locked
       - run: cargo test --doc --all-features --locked
+      - run: cargo build --target wasm32-unknown-unknown --locked
       - run: cargo package --locked
 
   wheels:
@@ -138,7 +153,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: ${{ github.event_name == 'push' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
-          skip-existing: true
+          skip-existing: ${{ github.event_name != 'push' }}
 
   crates-io:
     needs: [check, test-wheels, sdist]
@@ -154,20 +169,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - id: status
+      - name: Fail if version is already on crates.io
         run: |
           v=$(cargo metadata --format-version 1 --no-deps --locked | jq -r '.packages[] | select(.name == "hep-rjr") | .version')
           if curl -sf -A "hep-rjr-release" "https://crates.io/api/v1/crates/hep-rjr/$v" > /dev/null; then
-            echo "hep-rjr $v is on crates.io already"
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "Error: hep-rjr $v is already published on crates.io" >&2
+            exit 1
           fi
-      - if: steps.status.outputs.published == 'false'
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - if: steps.status.outputs.published == 'false'
-        run: cargo publish --locked
+      - run: cargo publish --locked
         env: { CARGO_REGISTRY_TOKEN: "${{ steps.auth.outputs.token }}" }
 
   github-release:

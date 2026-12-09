@@ -89,9 +89,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("M_Xb               = {:.12}", solved.mass(h.xb)?);
         println!("M_Ia               = {:.12}", solved.mass(h.ia)?);
         println!("M_Ib               = {:.12}", solved.mass(h.ib)?);
-        println!("cos_X              = {:.12}", solved.cos_decay_angle(h.x, None)?);
-        println!("cos_Xa             = {:.12}", solved.cos_decay_angle(h.xa, None)?);
-        println!("cos_Xb             = {:.12}", solved.cos_decay_angle(h.xb, None)?);
+        println!(
+            "cos_X              = {:.12}",
+            solved.cos_decay_angle(h.x, None)?
+        );
+        println!(
+            "cos_Xa             = {:.12}",
+            solved.cos_decay_angle(h.xa, None)?
+        );
+        println!(
+            "cos_Xb             = {:.12}",
+            solved.cos_decay_angle(h.xb, None)?
+        );
         println!(
             "dphi_decay_planes  = {:.12}",
             solved.delta_phi_decay_planes(h.xa, h.xb, Vec3::Z_AXIS)?
