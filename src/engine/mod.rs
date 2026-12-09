@@ -12,6 +12,7 @@ pub mod group;
 pub mod jigsaw;
 pub mod solve;
 pub mod state;
+mod viz;
 
 pub use frame::{FrameId, FrameInfo, FrameKind, JigsawInfo, LabTree, SolvedFrame, TreeBuilder};
 pub use group::{CombinatoricGroup, ElementConstraint, Group, GroupId, GroupKind, InvisibleGroup};
@@ -29,6 +30,7 @@ pub use solve::{
     JetsLepsIsrHandles, LepsIsrHandles, SolvedTree,
 };
 pub use state::{Charge, StateId, StateKind};
+pub use viz::*;
 
 #[cfg(test)]
 mod tests {

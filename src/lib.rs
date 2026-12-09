@@ -33,12 +33,14 @@
 pub mod columns;
 pub mod engine;
 pub mod error;
+pub mod gen;
 pub mod isr;
 pub(crate) mod kernels;
 pub mod lorentz;
 pub(crate) mod math;
 #[cfg(feature = "root")]
 pub mod root;
+pub mod topologies;
 
 pub use engine::Charge;
 pub use error::RjrError;
