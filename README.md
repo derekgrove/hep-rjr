@@ -68,13 +68,7 @@ let out = jets_leps_isr::solve(&input)?;
 println!("PTISR={:.2}, RISR={:.4}, Mperp={:.2}", out.pt_isr, out.r_isr, out.m_perp);
 
 // Full five-phase trace (all 7 ISR/S candidates, boosts, and arbitrary-frame LCA queries).
-let trace = solve_traced(
-    &input,
-    TraceOptions {
-        include_inner_trials: true,
-        max_outer_candidates: None,
-    },
-)?;
+let trace = solve_traced(&input, TraceOptions::new().with_inner_trials(true))?;
 let s_id = trace.phase3_frame_tree.node_by_name("S").unwrap().id;
 let s_in_s = trace.phase3_frame_tree.four_vector_in(s_id, s_id)?;
 assert!(s_in_s.p() < 1e-10);

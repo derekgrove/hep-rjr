@@ -580,10 +580,7 @@ fn golden_five_phase_trace_lca_and_overrides() {
         let (input, _) = parse_golden_input(ev);
         let fast = jets_leps_isr::solve(&input).unwrap();
 
-        let opts = TraceOptions {
-            include_inner_trials: input.jets.len() <= 5,
-            max_outer_candidates: None,
-        };
+        let opts = TraceOptions::new().with_inner_trials(input.jets.len() <= 5);
         let trace = solve_traced(&input, opts).unwrap();
 
         // Schema & Phase 4 bit-exact equality with fast solver.
@@ -673,10 +670,7 @@ fn golden_five_phase_trace_lca_and_overrides() {
                     lep_mask: runner_up.best_lep_mask,
                     sjet_mask: runner_up.best_sjet_mask,
                 },
-                TraceOptions {
-                    include_inner_trials: false,
-                    max_outer_candidates: Some(5),
-                },
+                TraceOptions::new().with_max_outer_candidates(Some(5)),
             )
             .unwrap();
             assert!(alt.phase1_search.is_overridden);

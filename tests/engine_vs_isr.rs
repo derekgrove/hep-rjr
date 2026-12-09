@@ -495,17 +495,38 @@ fn engine_vs_isr_t0_synthetic_stress_suite() {
     let (tree, h) = LabTree::jets_leps_isr();
     let mut fast = jets_leps_isr::JetsLepsIsrSolver::new();
 
+    // Empty-S case (1 jet, 0 leptons -> all jets in ISR, 0 visible objects in S):
+    // Layer 1 `LabTree::jets_leps_isr()` stays faithful to raw RestFrames, while Layer 2
+    // rejects empty `S` in `solve`/`solve_traced` and returns `Ok(false)` from `solve_ref_into_opt`.
+    {
+        let empty_s_input = EventInput::new(
+            vec![FourVector::from_pt_eta_phi_m(240.0, 0.3, 0.5, 16.0)],
+            vec![],
+            Vec3::from_pt_phi(230.0, -2.6),
+        );
+        let mut ev = EventData::new();
+        ev.set_combinatoric(h.comb_j, &empty_s_input.jets)
+            .set_combinatoric(h.comb_l, &empty_s_input.leptons)
+            .set_invisible_met(h.inv, empty_s_input.met);
+        let solved = tree.analyze(&ev).unwrap();
+        let eng = extract_engine_t0(&solved, &h, empty_s_input.met, 1, 0);
+        assert!(eng.index_jet_s.is_empty());
+
+        assert!(matches!(
+            fast.solve(&empty_s_input),
+            Err(hep_rjr::RjrError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            solve_traced(&empty_s_input, TraceOptions::default()),
+            Err(hep_rjr::RjrError::InvalidInput { .. })
+        ));
+        let mut out = jets_leps_isr::JetsLepsIsrOutput::default();
+        assert!(!fast
+            .solve_ref_into_opt(empty_s_input.as_ref(), &mut out)
+            .unwrap());
+    }
+
     let mut cases: Vec<(&str, EventInput, Option<SplitBranch>)> = vec![
-        // Degenerate BranchA: 1 jet, 0 leptons -> empty S visible system.
-        (
-            "branch_a_1j_0l",
-            EventInput::new(
-                vec![FourVector::from_pt_eta_phi_m(240.0, 0.3, 0.5, 16.0)],
-                vec![],
-                Vec3::from_pt_phi(230.0, -2.6),
-            ),
-            Some(SplitBranch::BranchA),
-        ),
         // Degenerate BranchA: 2 jets, 0 leptons with 1 jet in S -> one visible side empty.
         (
             "branch_a_2j_0l",
