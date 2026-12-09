@@ -53,6 +53,37 @@ pub enum RjrError {
     },
 }
 
+impl RjrError {
+    /// Annotates this error with a zero-based batch event index, prefixing its
+    /// message with `"event {event}: ..."` while preserving the error variant.
+    #[must_use]
+    pub fn in_event(self, event: usize) -> Self {
+        match self {
+            Self::InvalidTopology { message } => Self::InvalidTopology {
+                message: format!("event {event}: {message}"),
+            },
+            Self::InvalidConfiguration { message } => Self::InvalidConfiguration {
+                message: format!("event {event}: {message}"),
+            },
+            Self::InvalidInput { message } => Self::InvalidInput {
+                message: format!("event {event}: {message}"),
+            },
+            Self::InvalidOverride { message } => Self::InvalidOverride {
+                message: format!("event {event}: {message}"),
+            },
+            Self::ShapeMismatch { message } => Self::ShapeMismatch {
+                message: format!("event {event}: {message}"),
+            },
+            Self::Io { message } => Self::Io {
+                message: format!("event {event}: {message}"),
+            },
+            other @ (Self::UnknownFrame { .. }
+            | Self::UnknownGroup { .. }
+            | Self::UnknownJigsaw { .. }) => other,
+        }
+    }
+}
+
 impl fmt::Display for RjrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

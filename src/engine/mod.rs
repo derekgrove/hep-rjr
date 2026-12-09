@@ -13,23 +13,29 @@ pub mod jigsaw;
 pub mod solve;
 pub mod state;
 
-pub use frame::{FrameId, FrameKind, FrameSpec, LabTree, SolvedFrame, TreeBuilder};
+pub use frame::{FrameId, FrameInfo, FrameKind, JigsawInfo, LabTree, SolvedFrame, TreeBuilder};
 pub use group::{CombinatoricGroup, ElementConstraint, Group, GroupId, GroupKind, InvisibleGroup};
+#[cfg(feature = "serde")]
+pub use jigsaw::RuleRegistry;
 pub use jigsaw::{
-    CombinatoricCandidateTrace, CombinatoricJigsawTrace, InvisibleJigsawTrace,
-    InvisibleSplitBranch, Jigsaw, JigsawId, JigsawKind, JigsawOverride,
+    CombinatoricCandidateTrace, CombinatoricJigsawTrace, CombinatoricMetric,
+    CombinatoricMetricHandle, CombinatoricObject, CombinatoricRule, CombinatoricRuleContext,
+    CombinatoricRuleHandle, CombinatoricSearchMode, CombinatoricSolveContext, InvisibleJigsawTrace,
+    InvisibleRule, InvisibleRuleContext, InvisibleRuleHandle, InvisibleSplitBranch, JigsawId,
+    JigsawKind, JigsawOverride, DEFAULT_MAX_COMBINATORIC_TRIALS, MAX_JIGSAW_SLOTS,
 };
 pub use solve::{
-    EngineTrace, EngineTraceOptions, EventData, FrameTraceNode, JetsLepsIsrHandles, LepsIsrHandles,
-    SolvedTree,
+    EngineTrace, EngineTraceOptions, EngineWorkspace, EventData, FrameTraceNode,
+    JetsLepsIsrHandles, LepsIsrHandles, SolvedTree,
 };
-pub use state::{State, StateId, StateKind, StateStore};
+pub use state::{Charge, StateId, StateKind};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::jigsaw::svd_3x3;
+    use crate::engine::state::StateStore;
     use crate::error::RjrError;
+    use crate::kernels::svd_3x3;
     use crate::lorentz::{FourVector, Vec3};
 
     #[test]
@@ -78,28 +84,28 @@ mod tests {
         // CombSplitSq_ISR nests [CombSplit_L], CombSplit_L nests [CombSplitSq_J],
         // and CombSplitSq_J nests [InvM, InvEta] (exact C++ RestFrames ISR ⊃ L ⊃ J ⊃ {InvM, InvEta}).
         assert_eq!(
-            tree.jigsaws()[h.comb_split_isr.0].execute_jigsaws,
+            tree.jigsaw_specs()[h.comb_split_isr.0].execute_jigsaws,
             vec![h.comb_split_l]
         );
         assert_eq!(
-            tree.jigsaws()[h.comb_split_l.0].execute_jigsaws,
+            tree.jigsaw_specs()[h.comb_split_l.0].execute_jigsaws,
             vec![h.comb_split_j]
         );
         assert_eq!(
-            tree.jigsaws()[h.comb_split_j.0].execute_jigsaws,
+            tree.jigsaw_specs()[h.comb_split_j.0].execute_jigsaws,
             vec![h.inv_m, h.inv_eta]
         );
 
         // CombSplitSq_ISR object slot 1 (S) must collapse to exactly 3 states:
         // [S-jets (CombSplitSq_ISR_1), all-leps (COMB_L_parent), unsplit inv (InvEta_0)].
-        let dep1 = &tree.jigsaws()[h.comb_split_isr.0].dep_states[1];
+        let dep1 = &tree.jigsaw_specs()[h.comb_split_isr.0].dep_states[1];
         assert_eq!(dep1.len(), 3);
         assert_eq!(tree.template_states.get(dep1[0]).name, "CombSplitSq_ISR_1");
         assert_eq!(tree.template_states.get(dep1[1]).name, "COMB_L_parent");
         assert_eq!(tree.template_states.get(dep1[2]).name, "InvEta_0");
 
         // InvEta visible slot 0 must collapse to [CombSplitSq_ISR_1, COMB_L_parent].
-        let eta_dep = &tree.jigsaws()[h.inv_eta.0].dep_states[0];
+        let eta_dep = &tree.jigsaw_specs()[h.inv_eta.0].dep_states[0];
         assert_eq!(eta_dep.len(), 2);
         assert_eq!(
             tree.template_states.get(eta_dep[0]).name,

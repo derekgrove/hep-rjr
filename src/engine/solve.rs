@@ -1,23 +1,28 @@
-//! Event inputs, solved tree queries, phase-by-phase engine tracing,
-//! combinatoric candidate overrides, and prebuilt ISR-recoil
-//! (`JetsLeps_ISR` and `Leps_ISR`) factory builders.
+//! Event inputs, reusable [`EngineWorkspace`], serial/parallel batch solving,
+//! solved tree queries, phase-by-phase engine tracing, combinatoric candidate
+//! overrides, and prebuilt ISR-recoil (`JetsLeps_ISR` and `Leps_ISR`) factory builders.
 
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::engine::frame::{
-    query_boost_four_vector, query_cos_decay_angle, query_decay_plane_normal,
+    query_boost_four_vector, query_charge, query_cos_decay_angle, query_decay_plane_normal,
     query_delta_phi_boost_visible, query_delta_phi_decay_angle, query_delta_phi_decay_planes,
-    query_delta_phi_decay_visible, query_delta_phi_visible, query_four_vector_in,
-    query_invisible_four_vector_in, query_transverse_four_vector, query_visible_four_vector_in,
-    query_visible_shape, reconstruct_tree, FrameId, FrameKind, LabTree, SolvedFrame, TreeBuilder,
+    query_delta_phi_decay_visible, query_delta_phi_invisible, query_delta_phi_visible, query_depth,
+    query_descendants, query_four_vector_in, query_frame_at_depth, query_frame_depth,
+    query_invisible_four_vector_in, query_sibling_frame, query_sum_invisible_momentum,
+    query_sum_visible_momentum, query_transverse_four_vector, query_visible_four_vector_in,
+    query_visible_shape, reconstruct_tree_with, FrameId, FrameKind, LabTree, SolvedFrame,
+    TreeBuilder,
 };
 use crate::engine::group::{Group, GroupId};
 use crate::engine::jigsaw::{
-    execute_jigsaw, CombinatoricJigsawTrace, InvisibleJigsawTrace, JigsawId, JigsawOverride,
-    JigsawTraceSink,
+    execute_jigsaw, CombinatoricJigsawTrace, CombinatoricObject, InvisibleJigsawTrace,
+    JigsawExecScratch, JigsawId, JigsawOverride, JigsawTraceSink,
 };
-use crate::engine::state::{StateId, StateKind, StateStore};
+use crate::engine::state::{Charge, StateId, StateStore};
 use crate::error::RjrError;
 use crate::lorentz::{clamp_nonneg, FourVector, Vec3};
 
@@ -25,10 +30,11 @@ use crate::lorentz::{clamp_nonneg, FourVector, Vec3};
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct EventData {
-    /// Four-vectors and charges for ungrouped [`FrameKind::Visible`] frames.
-    pub visible_inputs: Vec<(FrameId, FourVector, i32)>,
-    /// Ordered object lists `(four_vector, charge)` for [`CombinatoricGroup`](crate::engine::group::CombinatoricGroup)s.
-    pub combinatoric_inputs: Vec<(GroupId, Vec<(FourVector, i32)>)>,
+    /// Four-vectors and optional per-event charge overrides for ungrouped
+    /// [`FrameKind::Visible`] frames.
+    pub visible_inputs: Vec<(FrameId, FourVector, Option<Charge>)>,
+    /// Ordered object lists for [`CombinatoricGroup`](crate::engine::group::CombinatoricGroup)s.
+    pub combinatoric_inputs: Vec<(GroupId, Vec<CombinatoricObject>)>,
     /// Missing-momentum four-vectors for [`InvisibleGroup`](crate::engine::group::InvisibleGroup)s.
     pub invisible_inputs: Vec<(GroupId, FourVector)>,
 }
@@ -39,54 +45,102 @@ impl EventData {
         Self::default()
     }
 
-    /// Sets the lab-frame four-vector of an ungrouped visible frame (charge `0`).
-    pub fn set_visible(&mut self, frame: FrameId, p: FourVector) -> &mut Self {
-        self.set_visible_with_charge(frame, p, 0)
+    /// Clears all stored inputs while retaining allocated vector capacities for reuse.
+    pub fn clear(&mut self) -> &mut Self {
+        self.visible_inputs.clear();
+        for (_, items) in &mut self.combinatoric_inputs {
+            items.clear();
+        }
+        self.combinatoric_inputs.clear();
+        self.invisible_inputs.clear();
+        self
     }
 
-    /// Sets the lab-frame four-vector and charge of an ungrouped visible frame.
-    pub fn set_visible_with_charge(
-        &mut self,
-        frame: FrameId,
-        p: FourVector,
-        charge: i32,
-    ) -> &mut Self {
+    /// Sets the lab-frame four-vector of an ungrouped visible frame, preserving
+    /// any static charge configured via [`TreeBuilder::set_visible_charge`].
+    pub fn set_visible(&mut self, frame: FrameId, p: FourVector) -> &mut Self {
         if let Some(entry) = self.visible_inputs.iter_mut().find(|(f, _, _)| *f == frame) {
             entry.1 = p;
-            entry.2 = charge;
+            entry.2 = None;
         } else {
-            self.visible_inputs.push((frame, p, charge));
+            self.visible_inputs.push((frame, p, None));
         }
         self
     }
 
-    /// Appends a lab-frame four-vector (charge `0`) to a combinatoric group.
-    pub fn add_combinatoric(&mut self, group: GroupId, p: FourVector) -> &mut Self {
-        self.add_combinatoric_with_charge(group, p, 0)
+    /// Sets the lab-frame four-vector and electric charge of an ungrouped visible
+    /// frame (accepts `i32` or [`Charge`]).
+    pub fn set_visible_with_charge(
+        &mut self,
+        frame: FrameId,
+        p: FourVector,
+        charge: impl Into<Charge>,
+    ) -> &mut Self {
+        let q = Some(charge.into());
+        if let Some(entry) = self.visible_inputs.iter_mut().find(|(f, _, _)| *f == frame) {
+            entry.1 = p;
+            entry.2 = q;
+        } else {
+            self.visible_inputs.push((frame, p, q));
+        }
+        self
     }
 
-    /// Appends a lab-frame four-vector and charge to a combinatoric group.
+    /// Appends a neutral, untagged lab-frame four-vector to a combinatoric group.
+    pub fn add_combinatoric(&mut self, group: GroupId, p: FourVector) -> &mut Self {
+        self.add_combinatoric_full(group, p, Charge::ZERO, 0)
+    }
+
+    /// Appends a lab-frame four-vector and electric charge to a combinatoric group
+    /// (accepts `i32` or [`Charge`]).
     pub fn add_combinatoric_with_charge(
         &mut self,
         group: GroupId,
         p: FourVector,
-        charge: i32,
+        charge: impl Into<Charge>,
     ) -> &mut Self {
+        self.add_combinatoric_full(group, p, charge, 0)
+    }
+
+    /// Appends a neutral lab-frame four-vector with a 64-bit metadata tag bitmask
+    /// to a combinatoric group.
+    pub fn add_combinatoric_with_tag(
+        &mut self,
+        group: GroupId,
+        p: FourVector,
+        tags: u64,
+    ) -> &mut Self {
+        self.add_combinatoric_full(group, p, Charge::ZERO, tags)
+    }
+
+    /// Appends a lab-frame four-vector with electric charge and 64-bit metadata tag
+    /// bitmask to a combinatoric group.
+    pub fn add_combinatoric_full(
+        &mut self,
+        group: GroupId,
+        p: FourVector,
+        charge: impl Into<Charge>,
+        tags: u64,
+    ) -> &mut Self {
+        let obj = CombinatoricObject::with_charge_and_tags(p, charge, tags);
         if let Some((_, list)) = self
             .combinatoric_inputs
             .iter_mut()
             .find(|(g, _)| *g == group)
         {
-            list.push((p, charge));
+            list.push(obj);
         } else {
-            self.combinatoric_inputs.push((group, vec![(p, charge)]));
+            self.combinatoric_inputs.push((group, vec![obj]));
         }
         self
     }
 
-    /// Replaces the lab-frame four-vectors of a combinatoric group (all with charge `0`).
+    /// Replaces the lab-frame four-vectors of a combinatoric group (neutral, untagged).
     pub fn set_combinatoric(&mut self, group: GroupId, vectors: &[FourVector]) -> &mut Self {
-        let items: Vec<(FourVector, i32)> = vectors.iter().map(|&v| (v, 0)).collect();
+        let items: Vec<CombinatoricObject> = vectors
+            .iter()
+            .map(|&v| CombinatoricObject::new(v))
+            .collect();
         if let Some((_, list)) = self
             .combinatoric_inputs
             .iter_mut()
@@ -95,6 +149,25 @@ impl EventData {
             *list = items;
         } else {
             self.combinatoric_inputs.push((group, items));
+        }
+        self
+    }
+
+    /// Replaces the objects of a combinatoric group with explicit [`CombinatoricObject`]s.
+    pub fn set_combinatoric_objects(
+        &mut self,
+        group: GroupId,
+        objects: &[CombinatoricObject],
+    ) -> &mut Self {
+        if let Some((_, list)) = self
+            .combinatoric_inputs
+            .iter_mut()
+            .find(|(g, _)| *g == group)
+        {
+            list.clear();
+            list.extend_from_slice(objects);
+        } else {
+            self.combinatoric_inputs.push((group, objects.to_vec()));
         }
         self
     }
@@ -132,10 +205,49 @@ impl EventData {
     }
 }
 
+/// Reusable per-thread scratch memory for high-throughput [`LabTree`] evaluation
+/// without repeated template cloning or per-trial combinatoric heap allocations.
+///
+/// Construct with [`LabTree::new_workspace`] and pass to [`LabTree::analyze_with`].
+#[derive(Debug, Clone)]
+pub struct EngineWorkspace {
+    tree_uid: u64,
+    store: StateStore,
+    active_child_states: Vec<Vec<Vec<StateId>>>,
+    assembled: Vec<bool>,
+    jigsaw_scratch: JigsawExecScratch,
+}
+
+impl EngineWorkspace {
+    fn for_tree(tree: &LabTree) -> Self {
+        let active_child_states = tree.frames.iter().map(|f| f.child_states.clone()).collect();
+        Self {
+            tree_uid: tree.tree_uid,
+            store: tree.template_states.clone(),
+            active_child_states,
+            assembled: vec![false; tree.frames.len()],
+            jigsaw_scratch: JigsawExecScratch::new(),
+        }
+    }
+
+    fn reset_for(&mut self, tree: &LabTree) {
+        if self.tree_uid == tree.tree_uid {
+            self.store.reset_from_template(&tree.template_states);
+        } else {
+            self.tree_uid = tree.tree_uid;
+            self.store = tree.template_states.clone();
+            self.active_child_states = tree.frames.iter().map(|f| f.child_states.clone()).collect();
+            self.assembled.clear();
+            self.assembled.resize(tree.frames.len(), false);
+        }
+    }
+}
+
 /// Options controlling trace detail in [`LabTree::analyze_traced`] and
 /// [`LabTree::analyze_with_override`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct EngineTraceOptions {
     /// If `true`, record nested jigsaw evaluations inside every combinatoric
     /// search trial; if `false` (default), record all candidates of top-level
@@ -143,10 +255,29 @@ pub struct EngineTraceOptions {
     pub include_nested_trials: bool,
 }
 
+impl EngineTraceOptions {
+    /// Creates default trace options (`include_nested_trials = false`).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            include_nested_trials: false,
+        }
+    }
+
+    /// Sets whether nested jigsaw evaluations are recorded for every outer combinatoric trial.
+    #[inline]
+    #[must_use]
+    pub const fn with_nested_trials(mut self, include: bool) -> Self {
+        self.include_nested_trials = include;
+        self
+    }
+}
+
 /// Snapshot of a single frame in an [`EngineTrace`], including lab momentum and
 /// per-edge boost `(beta, gamma)` from its parent.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct FrameTraceNode {
     /// Frame identifier.
     pub id: FrameId,
@@ -176,13 +307,15 @@ pub struct FrameTraceNode {
     /// Lorentz factor `gamma` of this frame in its parent's rest frame
     /// (`GetGammaInParentFrame`).
     pub gamma_from_parent: f64,
-    /// Reconstructed electric charge.
-    pub charge: i32,
+    /// Reconstructed rational electric charge.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub charge: Charge,
 }
 
 /// Complete "inside-the-box" execution trace of a general [`LabTree`] solve.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct EngineTrace {
     /// Top-level jigsaw execution order.
     pub execution_order: Vec<JigsawId>,
@@ -221,9 +354,9 @@ impl EngineTrace {
 pub struct SolvedTree {
     lab_frame: FrameId,
     frames: Vec<SolvedFrame>,
-    states: StateStore,
     group_element_states: Vec<Vec<StateId>>,
-    group_states: Vec<Vec<StateId>>,
+    group_element_frames: Vec<Vec<Option<FrameId>>>,
+    group_frame_elements: Vec<Vec<(FrameId, Vec<usize>)>>,
 }
 
 impl SolvedTree {
@@ -250,12 +383,6 @@ impl SolvedTree {
     /// Looks up a reconstructed frame (static or generated) by name.
     pub fn frame_by_name(&self, name: &str) -> Option<FrameId> {
         self.frames.iter().find(|f| f.name == name).map(|f| f.id)
-    }
-
-    /// Returns a reference to the final post-reconstruction [`StateStore`].
-    #[inline]
-    pub fn states(&self) -> &StateStore {
-        &self.states
     }
 
     /// Returns the four-vector of `frame` in the laboratory frame
@@ -323,6 +450,12 @@ impl SolvedTree {
         Ok(self.frame(frame)?.p_in_prod.m())
     }
 
+    /// Returns the reconstructed rational electric [`Charge`] of `frame`
+    /// (`RestFrame::GetCharge()`, summing visible descendants for composite frames).
+    pub fn charge(&self, frame: FrameId) -> Result<Charge, RjrError> {
+        query_charge(&self.frames, frame)
+    }
+
     /// Returns the energy of `frame` in `ref_frame` (`RestFrame::GetEnergy`).
     pub fn energy_in(&self, frame: FrameId, ref_frame: FrameId) -> Result<f64, RjrError> {
         Ok(self.four_vector_in(frame, ref_frame)?.e)
@@ -377,6 +510,37 @@ impl SolvedTree {
             axis_frame,
             axis,
         )
+    }
+
+    /// Wigner-free transverse invariant mass of `frame` evaluated in `ref_frame`
+    /// perpendicular to `axis` defined in `axis_frame`
+    /// (`GetTransverseFourVector().M()`).
+    pub fn transverse_mass(
+        &self,
+        frame: FrameId,
+        ref_frame: FrameId,
+        axis_frame: FrameId,
+        axis: Vec3,
+    ) -> Result<f64, RjrError> {
+        Ok(self
+            .transverse_four_vector(frame, ref_frame, axis_frame, axis)?
+            .m())
+    }
+
+    /// Wigner-free transverse momentum magnitude of `frame` evaluated in `ref_frame`
+    /// perpendicular to `axis` defined in `axis_frame`
+    /// (`RestFrame::GetTransverseMomentum`).
+    pub fn transverse_momentum(
+        &self,
+        frame: FrameId,
+        ref_frame: FrameId,
+        axis_frame: FrameId,
+        axis: Vec3,
+    ) -> Result<f64, RjrError> {
+        Ok(self
+            .transverse_four_vector(frame, ref_frame, axis_frame, axis)?
+            .vect()
+            .mag())
     }
 
     /// Cosine of `frame`'s decay angle using [`Vec3::Z_AXIS`] as the lab axis
@@ -462,9 +626,80 @@ impl SolvedTree {
         query_delta_phi_visible(&self.frames, frame, axis, ref_frame)
     }
 
+    /// Azimuthal angle between the invisible descendants of `frame`'s two children
+    /// in `frame`'s transverse rest frame perpendicular to `axis`.
+    pub fn delta_phi_invisible(
+        &self,
+        frame: FrameId,
+        axis: Vec3,
+        ref_frame: FrameId,
+    ) -> Result<f64, RjrError> {
+        query_delta_phi_invisible(&self.frames, frame, axis, ref_frame)
+    }
+
     /// Visible shape observable (`RestFrame::GetVisibleShape`).
     pub fn visible_shape(&self, frame: FrameId) -> Result<f64, RjrError> {
         query_visible_shape(&self.frames, frame)
+    }
+
+    /// Scalar sum of child visible momenta in `frame` (`RestFrame::GetSumVisibleMomentum`).
+    pub fn sum_visible_momentum(&self, frame: FrameId) -> Result<f64, RjrError> {
+        query_sum_visible_momentum(&self.frames, frame)
+    }
+
+    /// Scalar sum of child invisible momenta in `frame` (`RestFrame::GetSumInvisibleMomentum`).
+    pub fn sum_invisible_momentum(&self, frame: FrameId) -> Result<f64, RjrError> {
+        query_sum_invisible_momentum(&self.frames, frame)
+    }
+
+    /// Depth of `frame` below the root lab frame (`0` for `lab_frame`).
+    pub fn depth(&self, frame: FrameId) -> Result<usize, RjrError> {
+        query_depth(&self.frames, frame)
+    }
+
+    /// Relative depth of `descendant` beneath `ancestor` (`RestFrame::GetFrameDepth`),
+    /// returning `Some(0)` when equal, `Some(d)` when `descendant` is `d` edges
+    /// below `ancestor`, or `None` when not a descendant.
+    pub fn frame_depth(
+        &self,
+        ancestor: FrameId,
+        descendant: FrameId,
+    ) -> Result<Option<usize>, RjrError> {
+        query_frame_depth(&self.frames, ancestor, descendant)
+    }
+
+    /// Returns the frame at `depth` edges below `ancestor` along the path toward
+    /// `target` (`RestFrame::GetFrameAtDepth`).
+    pub fn frame_at_depth(
+        &self,
+        ancestor: FrameId,
+        depth: usize,
+        target: FrameId,
+    ) -> Result<Option<FrameId>, RjrError> {
+        query_frame_at_depth(&self.frames, ancestor, depth, target)
+    }
+
+    /// Returns the first sibling frame of `frame` (`RestFrame::GetSiblingFrame`).
+    pub fn sibling_frame(&self, frame: FrameId) -> Result<Option<FrameId>, RjrError> {
+        query_sibling_frame(&self.frames, frame)
+    }
+
+    /// Returns all frames in the reconstructed subtree rooted at `frame` in
+    /// depth-first pre-order (`RestFrame::GetListFrames`).
+    pub fn descendant_frames(&self, frame: FrameId) -> Result<Vec<FrameId>, RjrError> {
+        query_descendants(&self.frames, frame, None)
+    }
+
+    /// Returns all [`FrameKind::Visible`] frames in the reconstructed subtree
+    /// rooted at `frame` (`RestFrame::GetListVisibleFrames`).
+    pub fn visible_descendants(&self, frame: FrameId) -> Result<Vec<FrameId>, RjrError> {
+        query_descendants(&self.frames, frame, Some(FrameKind::Visible))
+    }
+
+    /// Returns all [`FrameKind::Invisible`] frames in the reconstructed subtree
+    /// rooted at `frame` (`RestFrame::GetListInvisibleFrames`).
+    pub fn invisible_descendants(&self, frame: FrameId) -> Result<Vec<FrameId>, RjrError> {
+        query_descendants(&self.frames, frame, Some(FrameKind::Invisible))
     }
 
     /// Returns the visible leaf [`FrameId`] to which input object `element_index`
@@ -474,39 +709,24 @@ impl SolvedTree {
         group: GroupId,
         element_index: usize,
     ) -> Result<Option<FrameId>, RjrError> {
-        let elems = self
-            .group_element_states
+        let frames = self
+            .group_element_frames
             .get(group.0)
             .ok_or(RjrError::UnknownGroup { id: group.0 })?;
-        let Some(&elem_sid) = elems.get(element_index) else {
-            return Ok(None);
-        };
-        for &sid in self.group_states[group.0].iter().rev() {
-            let st = self.states.get(sid);
-            if st.elements.contains(&elem_sid) {
-                return Ok(st.frames.first().copied());
-            }
-        }
-        Ok(None)
+        Ok(frames.get(element_index).copied().flatten())
     }
 
     /// Returns the original input indices (in insertion order) assigned to
     /// `frame` within combinatoric group `group`.
     pub fn frame_elements(&self, group: GroupId, frame: FrameId) -> Result<Vec<usize>, RjrError> {
-        if group.0 >= self.group_states.len() {
-            return Err(RjrError::UnknownGroup { id: group.0 });
-        }
-        for &sid in self.group_states[group.0].iter().rev() {
-            let st = self.states.get(sid);
-            if st.is_single_frame(frame) {
-                return Ok(st
-                    .elements
-                    .iter()
-                    .filter_map(|&esid| self.states.get(esid).source_index)
-                    .collect());
-            }
-        }
-        Ok(Vec::new())
+        let entries = self
+            .group_frame_elements
+            .get(group.0)
+            .ok_or(RjrError::UnknownGroup { id: group.0 })?;
+        Ok(entries
+            .iter()
+            .find(|(f, _)| *f == frame)
+            .map_or_else(Vec::new, |(_, idxs)| idxs.clone()))
     }
 
     /// Returns the dynamically generated visible [`FrameId`] inside an assembled
@@ -553,9 +773,25 @@ fn find_generated_element_frame(
 }
 
 impl LabTree {
+    /// Creates a reusable [`EngineWorkspace`] pre-sized for this tree.
+    pub fn new_workspace(&self) -> EngineWorkspace {
+        EngineWorkspace::for_tree(self)
+    }
+
     /// Analyzes a single event, returning the reconstructed [`SolvedTree`].
     pub fn analyze(&self, event: &EventData) -> Result<SolvedTree, RjrError> {
-        let (solved, _) = self.analyze_internal(event, &[], None)?;
+        let mut ws = self.new_workspace();
+        self.analyze_with(&mut ws, event)
+    }
+
+    /// Analyzes a single event using a reusable [`EngineWorkspace`], avoiding
+    /// repeated template cloning and per-trial combinatoric heap allocations.
+    pub fn analyze_with(
+        &self,
+        ws: &mut EngineWorkspace,
+        event: &EventData,
+    ) -> Result<SolvedTree, RjrError> {
+        let (solved, _) = self.analyze_internal(ws, event, &[], None)?;
         Ok(solved)
     }
 
@@ -567,7 +803,18 @@ impl LabTree {
         event: &EventData,
         options: EngineTraceOptions,
     ) -> Result<(SolvedTree, EngineTrace), RjrError> {
-        let (solved, trace_opt) = self.analyze_internal(event, &[], Some(options))?;
+        let mut ws = self.new_workspace();
+        self.analyze_traced_with(&mut ws, event, options)
+    }
+
+    /// Analyzes a single event with tracing using a reusable [`EngineWorkspace`].
+    pub fn analyze_traced_with(
+        &self,
+        ws: &mut EngineWorkspace,
+        event: &EventData,
+        options: EngineTraceOptions,
+    ) -> Result<(SolvedTree, EngineTrace), RjrError> {
+        let (solved, trace_opt) = self.analyze_internal(ws, event, &[], Some(options))?;
         Ok((solved, trace_opt.expect("trace requested")))
     }
 
@@ -576,6 +823,18 @@ impl LabTree {
     /// jigsaws and frames.
     pub fn analyze_with_override(
         &self,
+        event: &EventData,
+        overrides: &[JigsawOverride],
+        options: EngineTraceOptions,
+    ) -> Result<(SolvedTree, EngineTrace), RjrError> {
+        let mut ws = self.new_workspace();
+        self.analyze_with_override_in(&mut ws, event, overrides, options)
+    }
+
+    /// Analyzes a single event with overrides and tracing using a reusable [`EngineWorkspace`].
+    pub fn analyze_with_override_in(
+        &self,
+        ws: &mut EngineWorkspace,
         event: &EventData,
         overrides: &[JigsawOverride],
         options: EngineTraceOptions,
@@ -591,24 +850,105 @@ impl LabTree {
                 });
             }
         }
-        let (solved, trace_opt) = self.analyze_internal(event, overrides, Some(options))?;
+        let (solved, trace_opt) = self.analyze_internal(ws, event, overrides, Some(options))?;
         Ok((solved, trace_opt.expect("trace requested")))
+    }
+
+    /// Analyzes a slice of events serially using a single reused [`EngineWorkspace`].
+    ///
+    /// # Errors
+    /// Returns the first failing event's error annotated with [`RjrError::in_event`].
+    pub fn analyze_batch(&self, events: &[EventData]) -> Result<Vec<SolvedTree>, RjrError> {
+        let mut ws = self.new_workspace();
+        let mut out = Vec::with_capacity(events.len());
+        for (ev_idx, event) in events.iter().enumerate() {
+            let solved = self
+                .analyze_with(&mut ws, event)
+                .map_err(|e| e.in_event(ev_idx))?;
+            out.push(solved);
+        }
+        Ok(out)
+    }
+
+    /// Analyzes a slice of events serially, collecting per-event results without
+    /// aborting the batch on bad events. Errors are annotated with [`RjrError::in_event`].
+    pub fn analyze_batch_lenient(&self, events: &[EventData]) -> Vec<Result<SolvedTree, RjrError>> {
+        let mut ws = self.new_workspace();
+        events
+            .iter()
+            .enumerate()
+            .map(|(ev_idx, event)| {
+                self.analyze_with(&mut ws, event)
+                    .map_err(|e| e.in_event(ev_idx))
+            })
+            .collect()
+    }
+
+    /// Analyzes a slice of events in parallel using Rayon with one [`EngineWorkspace`]
+    /// per worker thread and **deterministic lowest-index error reporting** via
+    /// [`RjrError::in_event`].
+    #[cfg(feature = "rayon")]
+    pub fn analyze_batch_par(&self, events: &[EventData]) -> Result<Vec<SolvedTree>, RjrError> {
+        let results: Vec<Result<SolvedTree, RjrError>> = events
+            .par_iter()
+            .map_init(|| self.new_workspace(), |ws, ev| self.analyze_with(ws, ev))
+            .collect();
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(ev_idx, res)| res.map_err(|e| e.in_event(ev_idx)))
+            .collect()
+    }
+
+    /// Analyzes a slice of events in parallel using Rayon, returning every event's
+    /// individual `Result` (errors annotated with [`RjrError::in_event`]).
+    #[cfg(feature = "rayon")]
+    pub fn analyze_batch_par_lenient(
+        &self,
+        events: &[EventData],
+    ) -> Vec<Result<SolvedTree, RjrError>> {
+        events
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || self.new_workspace(),
+                |ws, (ev_idx, ev)| self.analyze_with(ws, ev).map_err(|e| e.in_event(ev_idx)),
+            )
+            .collect()
     }
 
     fn analyze_internal(
         &self,
+        ws: &mut EngineWorkspace,
         event: &EventData,
         overrides: &[JigsawOverride],
         trace_options: Option<EngineTraceOptions>,
     ) -> Result<(SolvedTree, Option<EngineTrace>), RjrError> {
-        // Validate input IDs and finiteness.
+        // Validate input IDs, visible-frame eligibility, and finiteness.
         for &(fid, p, _) in &event.visible_inputs {
-            if fid.0 >= self.frames.len() {
-                return Err(RjrError::UnknownFrame { id: fid.0 });
+            let f = self
+                .frames
+                .get(fid.0)
+                .ok_or(RjrError::UnknownFrame { id: fid.0 })?;
+            if !f.kind.is_visible() {
+                return Err(RjrError::InvalidInput {
+                    message: format!(
+                        "set_visible target '{}' ({:?}) is not a Visible frame",
+                        f.name, f.kind
+                    ),
+                });
+            }
+            if f.group.is_some() {
+                return Err(RjrError::InvalidInput {
+                    message: format!(
+                        "frame '{}' belongs to a CombinatoricGroup; pass its inputs via the group rather than set_visible",
+                        f.name
+                    ),
+                });
             }
             if !p.is_finite() {
                 return Err(RjrError::InvalidInput {
-                    message: format!("non-finite visible four-vector for frame {fid}"),
+                    message: format!("non-finite visible four-vector for frame '{}'", f.name),
                 });
             }
         }
@@ -622,8 +962,8 @@ impl LabTree {
                     message: format!("group '{}' is not a combinatoric group", g.name()),
                 });
             }
-            for (idx, &(p, _)) in items.iter().enumerate() {
-                if !p.is_finite() {
+            for (idx, obj) in items.iter().enumerate() {
+                if !obj.p.is_finite() {
                     return Err(RjrError::InvalidInput {
                         message: format!(
                             "non-finite four-vector at index {idx} in combinatoric group '{}'",
@@ -650,17 +990,24 @@ impl LabTree {
             }
         }
 
-        // Clone template state store for this event.
-        let mut store = self.template_states.clone();
+        // Reset workspace state store in place from template (zero heap reallocs when warm).
+        ws.reset_for(self);
 
-        // 1. Populate ungrouped visible states (LabRecoFrame.cc:257-260).
+        // 1. Populate ungrouped visible states; every ungrouped visible frame must be explicitly supplied.
         for &sid in &self.ungrouped_visible_states {
-            let fid = store.get(sid).frames[0];
-            if let Some(&(_, p, q)) = event.visible_inputs.iter().find(|(f, _, _)| *f == fid) {
-                store.set_four_vector(sid, p);
-                store.get_mut(sid).charge = q;
-            } else {
-                store.set_four_vector(sid, FourVector::ZERO);
+            let fid = ws.store.get(sid).frames[0];
+            let Some(&(_, p, q_opt)) = event.visible_inputs.iter().find(|(f, _, _)| *f == fid)
+            else {
+                return Err(RjrError::InvalidInput {
+                    message: format!(
+                        "missing input for ungrouped visible frame '{}' (supply FourVector::ZERO explicitly if empty)",
+                        self.frames[fid.0].name
+                    ),
+                });
+            };
+            ws.store.set_four_vector(sid, p);
+            if let Some(q) = q_opt {
+                ws.store.get_mut(sid).charge = q;
             }
         }
 
@@ -678,28 +1025,24 @@ impl LabTree {
                                     cg.name
                                 ),
                             })?;
-                    store.get_mut(parent_sid).clear_elements();
+                    ws.store.get_mut(parent_sid).clear_elements();
                     if let Some((_, items)) =
                         event.combinatoric_inputs.iter().find(|(g, _)| *g == gid)
                     {
                         let mut elems = Vec::with_capacity(items.len());
-                        for (idx, &(v, charge)) in items.iter().enumerate() {
+                        for (idx, obj) in items.iter().enumerate() {
                             // CombinatoricGroup::AddLabFrameFourVector (CombinatoricGroup.cc:158-164):
                             // negative input mass is set to 0 first, then State::SetFourVector.
-                            let p = if v.m() < 0.0 {
-                                FourVector::from_vect_m(v.vect(), 0.0)
+                            let p = if obj.p.m() < 0.0 {
+                                FourVector::from_vect_m(obj.p.vect(), 0.0)
                             } else {
-                                v
+                                obj.p
                             };
-                            let elem_sid = store
-                                .allocate(format!("{}_{}", cg.name, idx + 1), StateKind::Visible);
-                            let elem = store.get_mut(elem_sid);
-                            elem.set_four_vector(p);
-                            elem.charge = charge;
-                            elem.source_index = Some(idx);
+                            let elem_sid =
+                                ws.store.allocate_element(gid, idx, p, obj.charge, obj.tags);
                             elems.push(elem_sid);
                         }
-                        store.get_mut(parent_sid).add_elements(&elems);
+                        ws.store.get_mut(parent_sid).add_elements(&elems);
                         group_element_states[g_idx] = elems;
                     }
                 }
@@ -714,7 +1057,7 @@ impl LabTree {
                         .iter()
                         .find(|(g, _)| *g == gid)
                         .map_or(FourVector::ZERO, |&(_, p)| p);
-                    store.set_four_vector(parent_sid, lab_p);
+                    ws.store.set_four_vector(parent_sid, lab_p);
                 }
             }
         }
@@ -726,24 +1069,72 @@ impl LabTree {
                 jid,
                 &self.frames,
                 &self.jigsaws,
-                &mut store,
+                &mut ws.store,
                 overrides,
                 trace_sink.as_mut(),
                 true,
+                self.max_combinatoric_trials,
+                &mut ws.jigsaw_scratch,
+                0,
+                None,
             )?;
         }
 
-        // 4. Recursively reconstruct frames (LabRecoFrame.cc:280-285).
-        let solved_frames = reconstruct_tree(self, &mut store)?;
-        let group_states: Vec<Vec<StateId>> =
-            self.groups.iter().map(|g| g.states().to_vec()).collect();
+        // 4. Recursively reconstruct frames using reusable workspace buffers.
+        let solved_frames = reconstruct_tree_with(
+            self,
+            &mut ws.store,
+            &mut ws.active_child_states,
+            &mut ws.assembled,
+        )?;
+
+        // Extract compact element-assignment maps from ws.store without cloning StateStore.
+        let mut group_element_frames: Vec<Vec<Option<FrameId>>> =
+            Vec::with_capacity(self.groups.len());
+        let mut group_frame_elements: Vec<Vec<(FrameId, Vec<usize>)>> =
+            Vec::with_capacity(self.groups.len());
+
+        for (g_idx, g) in self.groups.iter().enumerate() {
+            let elem_sids = &group_element_states[g_idx];
+            let mut elem_to_frame = Vec::with_capacity(elem_sids.len());
+            for &esid in elem_sids {
+                let mut found = None;
+                for &sid in g.states().iter().rev() {
+                    let st = ws.store.get(sid);
+                    if st.elements.contains(&esid) {
+                        found = st.frames.first().copied();
+                        break;
+                    }
+                }
+                elem_to_frame.push(found);
+            }
+            group_element_frames.push(elem_to_frame);
+
+            let mut per_frame = Vec::new();
+            for &fid in g.frames() {
+                let mut indices = Vec::new();
+                for &sid in g.states().iter().rev() {
+                    let st = ws.store.get(sid);
+                    if st.is_single_frame(fid) {
+                        indices = st
+                            .elements
+                            .iter()
+                            .filter_map(|&esid| ws.store.get(esid).source_index)
+                            .collect();
+                        break;
+                    }
+                }
+                per_frame.push((fid, indices));
+            }
+            group_frame_elements.push(per_frame);
+        }
 
         let solved = SolvedTree {
             lab_frame: self.lab_frame,
             frames: solved_frames,
-            states: store,
             group_element_states,
-            group_states,
+            group_element_frames,
+            group_frame_elements,
         };
 
         // 5. Assemble EngineTrace if requested.
@@ -855,7 +1246,6 @@ impl LabTree {
             .expect("CombSplitSq_J");
         b.add_comb_frame(comb_split_j, ja, 0).expect("comb_j 0");
         b.add_comb_frame(comb_split_j, jb, 1).expect("comb_j 1");
-        // Object slots include all visible descendants of X2a / X2b (Ja+La and Jb+Lb).
         for f in b.visible_descendants(x2a).expect("X2a vis") {
             b.add_object_frame(comb_split_j, f, 0).expect("obj_j 0");
         }
@@ -876,7 +1266,6 @@ impl LabTree {
             .expect("CombSplit_L");
         b.add_comb_frame(comb_split_l, la, 0).expect("comb_l 0");
         b.add_comb_frame(comb_split_l, lb, 1).expect("comb_l 1");
-        // Object slots include all visible descendants of X2a / X2b (Ja+La and Jb+Lb).
         for f in b.visible_descendants(x2a).expect("X2a vis") {
             b.add_object_frame(comb_split_l, f, 0).expect("obj_l 0");
         }
