@@ -1,0 +1,92 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+`hep-rjr` vendors pure-safe Rust IEEE-754 `f64` transcendental math kernels in
+`src/math/` derived from `rust-lang/compiler-builtins` (`libm` v0.2.16), which
+in turn ports routines from musl libc and FreeBSD `msun` / Sun Microsystems
+`fdlibm`. The licenses and copyright notices for those third-party works are
+reproduced below.
+
+================================================================================
+1. rust-lang/libm (v0.2.16, rust-lang/compiler-builtins)
+   https://github.com/rust-lang/compiler-builtins
+   Files: src/math/*
+================================================================================
+
+Copyright (c) 2018 Jorge Aparicio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+2. musl libc
+   https://www.musl-libc.org/
+   Files: src/math/asinh.rs, src/math/cosh.rs, src/math/k_expo2.rs,
+          src/math/sinh.rs, and `floor`/`scalbn` in src/math/mod.rs
+================================================================================
+
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+================================================================================
+3. FreeBSD msun / Sun Microsystems FDLIBM (SunPro / SunSoft)
+   Files: src/math/acos.rs, src/math/atan.rs, src/math/atan2.rs,
+          src/math/cos.rs, src/math/exp.rs, src/math/expm1.rs,
+          src/math/k_cos.rs, src/math/k_sin.rs, src/math/log.rs,
+          src/math/log1p.rs, src/math/rem_pio2.rs, src/math/rem_pio2_large.rs,
+          src/math/sin.rs, src/math/sincos.rs
+================================================================================
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+---
+
+Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+---
+
+Argument reduction in `src/math/rem_pio2.rs` includes optimizations by
+Bruce D. Evans (Copyright © 2003-2009 Bruce D. Evans, via FreeBSD `msun` and
+musl libc).

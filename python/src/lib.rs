@@ -9,7 +9,9 @@
 mod batch;
 mod convert;
 mod engine;
+mod gen;
 mod single;
+mod topologies;
 
 use pyo3::prelude::*;
 
@@ -17,8 +19,10 @@ use pyo3::prelude::*;
 fn _hep_rjr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     convert::register(m)?;
+    topologies::register(m)?;
     batch::register(m)?;
     single::register(m)?;
     engine::register(m)?;
+    gen::register(m)?;
     Ok(())
 }
