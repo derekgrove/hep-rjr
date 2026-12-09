@@ -592,13 +592,17 @@ fn decode_f64_values(branch_name: &str, values: &Values) -> Result<Vec<f64>, Rjr
     match values.kind {
         Kind::F64 => Ok(values
             .bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
             .collect()),
         Kind::F32 => Ok(values
             .bytes
-            .chunks_exact(4)
-            .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f64::from(f32::from_le_bytes(c)))
             .collect()),
         other => Err(io_err(format!(
             "branch '{branch_name}': expected floating-point column (double/float), got {}",
@@ -611,14 +615,18 @@ fn decode_i32_values(branch_name: &str, values: &Values) -> Result<Vec<i32>, Rjr
     match values.kind {
         Kind::I32 => Ok(values
             .bytes
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
             .collect()),
         Kind::U32 => values
             .bytes
-            .chunks_exact(4)
-            .map(|c| {
-                let u = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| {
+                let u = u32::from_le_bytes(c);
                 i32::try_from(u).map_err(|_| {
                     io_err(format!(
                         "branch '{branch_name}': uint32 value {u} overflows i32"
@@ -628,13 +636,17 @@ fn decode_i32_values(branch_name: &str, values: &Values) -> Result<Vec<i32>, Rjr
             .collect(),
         Kind::I16 => Ok(values
             .bytes
-            .chunks_exact(2)
-            .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i32::from(i16::from_le_bytes(c)))
             .collect()),
         Kind::U16 => Ok(values
             .bytes
-            .chunks_exact(2)
-            .map(|c| i32::from(u16::from_le_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i32::from(u16::from_le_bytes(c)))
             .collect()),
         Kind::I8 => Ok(values
             .bytes
@@ -654,14 +666,18 @@ fn decode_i64_values(branch_name: &str, values: &Values) -> Result<Vec<i64>, Rjr
     match values.kind {
         Kind::I64 => Ok(values
             .bytes
-            .chunks_exact(8)
-            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_le_bytes(c))
             .collect()),
         Kind::U64 => values
             .bytes
-            .chunks_exact(8)
-            .map(|c| {
-                let u = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| {
+                let u = u64::from_le_bytes(c);
                 i64::try_from(u).map_err(|_| {
                     io_err(format!(
                         "branch '{branch_name}': uint64 value {u} overflows i64"
@@ -671,13 +687,17 @@ fn decode_i64_values(branch_name: &str, values: &Values) -> Result<Vec<i64>, Rjr
             .collect(),
         Kind::I32 => Ok(values
             .bytes
-            .chunks_exact(4)
-            .map(|c| i64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i64::from(i32::from_le_bytes(c)))
             .collect()),
         Kind::U32 => Ok(values
             .bytes
-            .chunks_exact(4)
-            .map(|c| i64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i64::from(u32::from_le_bytes(c)))
             .collect()),
         other => Err(io_err(format!(
             "branch '{branch_name}': expected 64-bit integer column, got {}",
