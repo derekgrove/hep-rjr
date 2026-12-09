@@ -7,14 +7,19 @@
 //! return flat `Vec` + [`hep_columns::Jagged`] columns matching `hep-columns`
 //! idioms.
 //!
-//! Rows that cannot form the requested topology (`Njet == 0` for
-//! `JetsLeps_ISR`, `Nlep < 2` for `Leps_ISR`, or `mask[i] == false` in masked
+//! Rows that cannot form the requested topology (`Njet == 0` or empty `S`
+//! system where all jets go to `ISR` and `Nlep == 0` for `JetsLeps_ISR`;
+//! `Njet == 0` or `Nlep < 2` for `Leps_ISR`; or `mask[i] == false` in masked
 //! runners) are marked `valid[i] = false` with `NaN` floats, `false` flags,
 //! `0` counts, and empty index lists rather than aborting the batch. Genuinely
 //! malformed inputs (shape mismatches, non-finite values, or multiplicities
 //! exceeding [`MAX_JETS`](crate::isr::MAX_JETS) /
-//! [`MAX_LEPTONS`](crate::isr::MAX_LEPTONS)) return an explicit
-//! [`RjrError`].
+//! [`MAX_LEPTONS`](crate::isr::MAX_LEPTONS) /
+//! [`DEFAULT_MAX_TRIALS`](crate::isr::DEFAULT_MAX_TRIALS)) return an
+//! explicit [`RjrError`] annotated with the lowest failing zero-based event
+//! index (both sequentially and under Rayon), or can be marked invalid per row
+//! via the `*_lenient` / `*_with_policy` runners using
+//! [`BatchErrorPolicy::MarkInvalid`].
 
 use hep_columns::vectors::{Momentum, Particles, Transverse};
 use hep_columns::{Float, Jagged, JaggedSlice};
@@ -73,6 +78,28 @@ impl From<Vec3> for Transverse {
 }
 
 // ---------------------------------------------------------------------------
+// Batch error policy
+// ---------------------------------------------------------------------------
+
+/// Error handling policy for per-event solver failures in columnar batch runners.
+///
+/// Batch-level shape mismatches (such as differing event counts, mismatched
+/// `jet_is_btag` counts, or mismatched mask length) always return
+/// [`RjrError::ShapeMismatch`] regardless of policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum BatchErrorPolicy {
+    /// Abort the batch and return the lowest-index failing event's error
+    /// annotated via [`RjrError::in_event`].
+    #[default]
+    FailFast,
+    /// Mark any failing event row as invalid (`valid[i] = false`, `NaN` floats,
+    /// `false` flags, `0` counts, and empty jagged index lists) and continue
+    /// solving the remaining events.
+    MarkInvalid,
+}
+
+// ---------------------------------------------------------------------------
 // Columnar output containers
 // ---------------------------------------------------------------------------
 
@@ -81,13 +108,19 @@ impl From<Vec3> for Transverse {
 /// Every flat vector has length `self.len()`, and every [`Jagged<i32>`] index
 /// column has `self.len()` events (`offsets.len() == self.len() + 1`).
 ///
-/// Rows with `valid[i] == false` (for example `Njet == 0` events in an
-/// unfiltered ntuple, or events excluded by a caller-supplied mask) carry
-/// `f64::NAN` in float columns, `false` in boolean columns, `0` in count
-/// columns, and empty slices in jagged index columns.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Rows with `valid[i] == false` (for example `Njet == 0` events, empty-`S`
+/// events where all jets are assigned to `ISR` with `Nlep == 0`, events
+/// excluded by a caller-supplied mask, or failing events under
+/// [`BatchErrorPolicy::MarkInvalid`]) carry `f64::NAN` in float columns,
+/// `false` in boolean columns, `0` in count columns, and empty slices in
+/// jagged index columns.
+///
+/// [`PartialEq`] and [`Eq`] compare every floating-point column bit-for-bit via
+/// [`f64::to_bits`] (and all non-float columns by `==`), so two bitwise-identical
+/// tables containing `NaN` in invalid rows compare equal.
+#[derive(Debug, Clone, Default)]
 pub struct JetsLepsIsrColumns {
-    /// `true` if event `i` was reconstructed; `false` if skipped (`Njet == 0` or masked out).
+    /// `true` if event `i` was reconstructed; `false` if skipped or marked invalid.
     pub valid: Vec<bool>,
 
     // ---- Primary kinematics ----
@@ -396,14 +429,128 @@ impl JetsLepsIsrColumns {
     }
 }
 
+#[inline]
+fn bits_eq(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+impl PartialEq for JetsLepsIsrColumns {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            valid,
+            pt_isr,
+            r_isr,
+            m_perp,
+            gamma_t,
+            pt_cm,
+            pz_cm,
+            dphi_cm_i,
+            dphi_met_v,
+            lephad_e_ratio,
+            m_s,
+            m_x2a,
+            m_x2b,
+            m_va,
+            m_vb,
+            m_ja,
+            m_jb,
+            m_la,
+            m_lb,
+            m_isr,
+            p_isr,
+            p_s,
+            cos_cm,
+            cos_s,
+            dphi_cm,
+            dphi_s,
+            dphi_si,
+            lead_sjet_pt45,
+            b_side_is_a,
+            n_jet_isr,
+            n_jet_s,
+            n_jet_a,
+            n_jet_b,
+            n_bjet_isr,
+            n_bjet_s,
+            n_bjet_a,
+            n_bjet_b,
+            n_lep_s,
+            n_lep_a,
+            n_lep_b,
+            index_jet_isr,
+            index_jet_s,
+            index_jet_a,
+            index_jet_b,
+            index_lep_s,
+            index_lep_a,
+            index_lep_b,
+        } = self;
+
+        valid == &other.valid
+            && bits_eq(pt_isr, &other.pt_isr)
+            && bits_eq(r_isr, &other.r_isr)
+            && bits_eq(m_perp, &other.m_perp)
+            && bits_eq(gamma_t, &other.gamma_t)
+            && bits_eq(pt_cm, &other.pt_cm)
+            && bits_eq(pz_cm, &other.pz_cm)
+            && bits_eq(dphi_cm_i, &other.dphi_cm_i)
+            && bits_eq(dphi_met_v, &other.dphi_met_v)
+            && bits_eq(lephad_e_ratio, &other.lephad_e_ratio)
+            && bits_eq(m_s, &other.m_s)
+            && bits_eq(m_x2a, &other.m_x2a)
+            && bits_eq(m_x2b, &other.m_x2b)
+            && bits_eq(m_va, &other.m_va)
+            && bits_eq(m_vb, &other.m_vb)
+            && bits_eq(m_ja, &other.m_ja)
+            && bits_eq(m_jb, &other.m_jb)
+            && bits_eq(m_la, &other.m_la)
+            && bits_eq(m_lb, &other.m_lb)
+            && bits_eq(m_isr, &other.m_isr)
+            && bits_eq(p_isr, &other.p_isr)
+            && bits_eq(p_s, &other.p_s)
+            && bits_eq(cos_cm, &other.cos_cm)
+            && bits_eq(cos_s, &other.cos_s)
+            && bits_eq(dphi_cm, &other.dphi_cm)
+            && bits_eq(dphi_s, &other.dphi_s)
+            && bits_eq(dphi_si, &other.dphi_si)
+            && lead_sjet_pt45 == &other.lead_sjet_pt45
+            && b_side_is_a == &other.b_side_is_a
+            && n_jet_isr == &other.n_jet_isr
+            && n_jet_s == &other.n_jet_s
+            && n_jet_a == &other.n_jet_a
+            && n_jet_b == &other.n_jet_b
+            && n_bjet_isr == &other.n_bjet_isr
+            && n_bjet_s == &other.n_bjet_s
+            && n_bjet_a == &other.n_bjet_a
+            && n_bjet_b == &other.n_bjet_b
+            && n_lep_s == &other.n_lep_s
+            && n_lep_a == &other.n_lep_a
+            && n_lep_b == &other.n_lep_b
+            && index_jet_isr == &other.index_jet_isr
+            && index_jet_s == &other.index_jet_s
+            && index_jet_a == &other.index_jet_a
+            && index_jet_b == &other.index_jet_b
+            && index_lep_s == &other.index_lep_s
+            && index_lep_a == &other.index_lep_a
+            && index_lep_b == &other.index_lep_b
+    }
+}
+
+impl Eq for JetsLepsIsrColumns {}
+
 /// Columnar output table for a batch of `Leps_ISR` events.
 ///
-/// Rows with `valid[i] == false` (for example `Nlep < 2` events or masked-out
-/// events) carry `f64::NAN` in float columns, `false` in `b_side_is_a`, `0` in
-/// count columns, and empty slices in `index_lep_a` / `index_lep_b`.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Rows with `valid[i] == false` (for example `Njet == 0` or `Nlep < 2` events,
+/// masked-out events, or failing events under [`BatchErrorPolicy::MarkInvalid`])
+/// carry `f64::NAN` in float columns, `false` in `b_side_is_a`, `0` in count
+/// columns, and empty slices in `index_lep_a` / `index_lep_b`.
+///
+/// [`PartialEq`] and [`Eq`] compare every floating-point column bit-for-bit via
+/// [`f64::to_bits`] (and all non-float columns by `==`), so two bitwise-identical
+/// tables containing `NaN` in invalid rows compare equal.
+#[derive(Debug, Clone, Default)]
 pub struct LepsIsrColumns {
-    /// `true` if event `i` was reconstructed; `false` if skipped (`Nlep < 2` or masked out).
+    /// `true` if event `i` was reconstructed; `false` if skipped or marked invalid.
     pub valid: Vec<bool>,
 
     // ---- Scalar observables (*_LEP) ----
@@ -586,6 +733,66 @@ impl LepsIsrColumns {
     }
 }
 
+impl PartialEq for LepsIsrColumns {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            valid,
+            pt_isr,
+            r_isr,
+            m_perp,
+            gamma_t,
+            pt_cm,
+            pz_cm,
+            dphi_cm_i,
+            dphi_met_v,
+            m_s,
+            m_pa,
+            m_pb,
+            m_va,
+            m_vb,
+            m_a_ratio,
+            m_b_ratio,
+            m_qv,
+            gamma_v,
+            m_perp0,
+            gamma_t0,
+            b_side_is_a,
+            n_lep_a,
+            n_lep_b,
+            index_lep_a,
+            index_lep_b,
+        } = self;
+
+        valid == &other.valid
+            && bits_eq(pt_isr, &other.pt_isr)
+            && bits_eq(r_isr, &other.r_isr)
+            && bits_eq(m_perp, &other.m_perp)
+            && bits_eq(gamma_t, &other.gamma_t)
+            && bits_eq(pt_cm, &other.pt_cm)
+            && bits_eq(pz_cm, &other.pz_cm)
+            && bits_eq(dphi_cm_i, &other.dphi_cm_i)
+            && bits_eq(dphi_met_v, &other.dphi_met_v)
+            && bits_eq(m_s, &other.m_s)
+            && bits_eq(m_pa, &other.m_pa)
+            && bits_eq(m_pb, &other.m_pb)
+            && bits_eq(m_va, &other.m_va)
+            && bits_eq(m_vb, &other.m_vb)
+            && bits_eq(m_a_ratio, &other.m_a_ratio)
+            && bits_eq(m_b_ratio, &other.m_b_ratio)
+            && bits_eq(m_qv, &other.m_qv)
+            && bits_eq(gamma_v, &other.gamma_v)
+            && bits_eq(m_perp0, &other.m_perp0)
+            && bits_eq(gamma_t0, &other.gamma_t0)
+            && b_side_is_a == &other.b_side_is_a
+            && n_lep_a == &other.n_lep_a
+            && n_lep_b == &other.n_lep_b
+            && index_lep_a == &other.index_lep_a
+            && index_lep_b == &other.index_lep_b
+    }
+}
+
+impl Eq for LepsIsrColumns {}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -735,6 +942,7 @@ struct T0Scratch {
     solver: JetsLepsIsrSolver,
     jets: Vec<FourVector>,
     leptons: Vec<FourVector>,
+    out: JetsLepsIsrOutput,
 }
 
 #[derive(Default)]
@@ -742,6 +950,7 @@ struct T1Scratch {
     solver: LepsIsrSolver,
     jets: Vec<FourVector>,
     leptons: Vec<FourVector>,
+    out: LepsIsrOutput,
 }
 
 fn solve_t0_event<F: Float>(
@@ -752,20 +961,20 @@ fn solve_t0_event<F: Float>(
     met: MetColumn<'_, F>,
     mask: Option<&[bool]>,
     scratch: &mut T0Scratch,
-) -> Result<Option<JetsLepsIsrOutput>, RjrError> {
+) -> Result<bool, RjrError> {
     if let Some(m) = mask {
         if !m[ev] {
-            return Ok(None);
+            return Ok(false);
         }
     }
     if jets.pt().event(ev).is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     fill_event_four_vectors(jets, ev, &mut scratch.jets);
     fill_event_four_vectors(leptons, ev, &mut scratch.leptons);
     let btags = jet_is_btag.map_or(&[][..], |b| b.event(ev));
     let input = EventInputRef::with_btags(&scratch.jets, btags, &scratch.leptons, met.get_vec3(ev));
-    scratch.solver.solve_ref(input).map(Some)
+    scratch.solver.solve_ref_into_opt(input, &mut scratch.out)
 }
 
 fn solve_t1_event<F: Float>(
@@ -775,19 +984,20 @@ fn solve_t1_event<F: Float>(
     met: MetColumn<'_, F>,
     mask: Option<&[bool]>,
     scratch: &mut T1Scratch,
-) -> Result<Option<LepsIsrOutput>, RjrError> {
+) -> Result<bool, RjrError> {
     if let Some(m) = mask {
         if !m[ev] {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    if leptons.pt().event(ev).len() < 2 {
-        return Ok(None);
+    if leptons.pt().event(ev).len() < 2 || jets.pt().event(ev).is_empty() {
+        return Ok(false);
     }
     fill_event_four_vectors(jets, ev, &mut scratch.jets);
     fill_event_four_vectors(leptons, ev, &mut scratch.leptons);
     let input = EventInputRef::new(&scratch.jets, &scratch.leptons, met.get_vec3(ev));
-    scratch.solver.solve_ref(input).map(Some)
+    scratch.solver.solve_ref_into(input, &mut scratch.out)?;
+    Ok(true)
 }
 
 fn run_t0_seq<F: Float>(
@@ -796,14 +1006,19 @@ fn run_t0_seq<F: Float>(
     leptons: Particles<'_, F>,
     met: MetColumn<'_, F>,
     mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
 ) -> Result<JetsLepsIsrColumns, RjrError> {
     let n_events = validate_batch_shapes(jets, jet_is_btag, leptons, met, mask)?;
     let mut cols = JetsLepsIsrColumns::with_capacity(n_events);
     let mut scratch = T0Scratch::default();
     for ev in 0..n_events {
-        match solve_t0_event(ev, jets, jet_is_btag, leptons, met, mask, &mut scratch)? {
-            Some(out) => cols.push_valid(&out),
-            None => cols.push_invalid(),
+        match solve_t0_event(ev, jets, jet_is_btag, leptons, met, mask, &mut scratch) {
+            Ok(true) => cols.push_valid(&scratch.out),
+            Ok(false) => cols.push_invalid(),
+            Err(err) => match policy {
+                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
+                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
+            },
         }
     }
     Ok(cols)
@@ -816,15 +1031,31 @@ fn run_t0_par<F: Float>(
     leptons: Particles<'_, F>,
     met: MetColumn<'_, F>,
     mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
 ) -> Result<JetsLepsIsrColumns, RjrError> {
     let n_events = validate_batch_shapes(jets, jet_is_btag, leptons, met, mask)?;
-    let outputs: Vec<Option<JetsLepsIsrOutput>> = (0..n_events)
+    let results: Vec<Result<Option<JetsLepsIsrOutput>, RjrError>> = (0..n_events)
         .into_par_iter()
         .map_init(T0Scratch::default, |scratch, ev| {
-            solve_t0_event(ev, jets, jet_is_btag, leptons, met, mask, scratch)
+            if solve_t0_event(ev, jets, jet_is_btag, leptons, met, mask, scratch)? {
+                Ok(Some(scratch.out.clone()))
+            } else {
+                Ok(None)
+            }
         })
-        .collect::<Result<Vec<_>, RjrError>>()?;
-    Ok(JetsLepsIsrColumns::from_outputs(&outputs))
+        .collect();
+    let mut cols = JetsLepsIsrColumns::with_capacity(n_events);
+    for (ev, res) in results.into_iter().enumerate() {
+        match res {
+            Ok(Some(out)) => cols.push_valid(&out),
+            Ok(None) => cols.push_invalid(),
+            Err(err) => match policy {
+                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
+                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
+            },
+        }
+    }
+    Ok(cols)
 }
 
 fn run_t1_seq<F: Float>(
@@ -832,14 +1063,19 @@ fn run_t1_seq<F: Float>(
     leptons: Particles<'_, F>,
     met: MetColumn<'_, F>,
     mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
 ) -> Result<LepsIsrColumns, RjrError> {
     let n_events = validate_batch_shapes(jets, None, leptons, met, mask)?;
     let mut cols = LepsIsrColumns::with_capacity(n_events);
     let mut scratch = T1Scratch::default();
     for ev in 0..n_events {
-        match solve_t1_event(ev, jets, leptons, met, mask, &mut scratch)? {
-            Some(out) => cols.push_valid(&out),
-            None => cols.push_invalid(),
+        match solve_t1_event(ev, jets, leptons, met, mask, &mut scratch) {
+            Ok(true) => cols.push_valid(&scratch.out),
+            Ok(false) => cols.push_invalid(),
+            Err(err) => match policy {
+                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
+                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
+            },
         }
     }
     Ok(cols)
@@ -851,15 +1087,31 @@ fn run_t1_par<F: Float>(
     leptons: Particles<'_, F>,
     met: MetColumn<'_, F>,
     mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
 ) -> Result<LepsIsrColumns, RjrError> {
     let n_events = validate_batch_shapes(jets, None, leptons, met, mask)?;
-    let outputs: Vec<Option<LepsIsrOutput>> = (0..n_events)
+    let results: Vec<Result<Option<LepsIsrOutput>, RjrError>> = (0..n_events)
         .into_par_iter()
         .map_init(T1Scratch::default, |scratch, ev| {
-            solve_t1_event(ev, jets, leptons, met, mask, scratch)
+            if solve_t1_event(ev, jets, leptons, met, mask, scratch)? {
+                Ok(Some(scratch.out.clone()))
+            } else {
+                Ok(None)
+            }
         })
-        .collect::<Result<Vec<_>, RjrError>>()?;
-    Ok(LepsIsrColumns::from_outputs(&outputs))
+        .collect();
+    let mut cols = LepsIsrColumns::with_capacity(n_events);
+    for (ev, res) in results.into_iter().enumerate() {
+        match res {
+            Ok(Some(out)) => cols.push_valid(&out),
+            Ok(None) => cols.push_invalid(),
+            Err(err) => match policy {
+                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
+                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
+            },
+        }
+    }
+    Ok(cols)
 }
 
 // ---------------------------------------------------------------------------
@@ -868,13 +1120,15 @@ fn run_t1_par<F: Float>(
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially.
 ///
-/// Events with zero jets (`Njet == 0`) are marked `valid[i] = false` with
-/// `NaN` floats, `false` flags, `0` counts, and empty index lists.
+/// Events with zero jets (`Njet == 0`) or an empty `S` system (all jets assigned
+/// to `ISR` and `Nlep == 0`) are marked `valid[i] = false` with `NaN` floats,
+/// `false` flags, `0` counts, and empty index lists.
 ///
 /// # Errors
 /// Returns [`RjrError::ShapeMismatch`] if event counts or `jet_is_btag` counts
-/// disagree, or [`RjrError::InvalidInput`] if a reconstructed event has
-/// non-finite components or exceeds combinatoric limits.
+/// disagree, or [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`]
+/// for the lowest failing event index if a reconstructed event has non-finite
+/// components or exceeds combinatoric limits.
 pub fn solve_jets_leps_isr_columns<F: Float>(
     jets: Particles<'_, F>,
     jet_is_btag: Option<JaggedSlice<'_, bool>>,
@@ -891,15 +1145,72 @@ pub fn solve_jets_leps_isr_columns<F: Float>(
             phi: met_phi,
         },
         None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of `JetsLeps_ISR` events sequentially, marking any
+/// per-event solver failures (such as non-finite inputs, `> MAX_JETS`, or
+/// `> max_trials`) as invalid rows (`valid[i] = false`) instead of aborting.
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] if batch-level event counts or
+/// `jet_is_btag` counts disagree.
+pub fn solve_jets_leps_isr_columns_lenient<F: Float>(
+    jets: Particles<'_, F>,
+    jet_is_btag: Option<JaggedSlice<'_, bool>>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+) -> Result<JetsLepsIsrColumns, RjrError> {
+    run_t0_seq(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        None,
+        BatchErrorPolicy::MarkInvalid,
+    )
+}
+
+/// Solves a columnar batch of `JetsLeps_ISR` events sequentially with an
+/// optional event mask and explicit [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// first failing event's [`RjrError`] (annotated via [`RjrError::in_event`])
+/// when `policy == BatchErrorPolicy::FailFast`.
+pub fn solve_jets_leps_isr_columns_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    jet_is_btag: Option<JaggedSlice<'_, bool>>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<JetsLepsIsrColumns, RjrError> {
+    run_t0_seq(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        mask,
+        policy,
     )
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially,
-/// skipping any row where `mask[i] == false` (in addition to `Njet == 0`).
+/// skipping any row where `mask[i] == false` (in addition to `Njet == 0` or empty `S`).
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid inputs in active rows.
+/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] (annotated
+/// via [`RjrError::in_event`]) on inconsistent shapes or invalid inputs in active rows.
 pub fn solve_jets_leps_isr_columns_masked<F: Float>(
     jets: Particles<'_, F>,
     jet_is_btag: Option<JaggedSlice<'_, bool>>,
@@ -917,6 +1228,7 @@ pub fn solve_jets_leps_isr_columns_masked<F: Float>(
             phi: met_phi,
         },
         Some(mask),
+        BatchErrorPolicy::FailFast,
     )
 }
 
@@ -924,25 +1236,59 @@ pub fn solve_jets_leps_isr_columns_masked<F: Float>(
 /// using Cartesian [`Transverse`] MET vectors (`px`, `py`).
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid event inputs.
+/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] (annotated
+/// via [`RjrError::in_event`]) on inconsistent shapes or invalid event inputs.
 pub fn solve_jets_leps_isr_columns_transverse<F: Float>(
     jets: Particles<'_, F>,
     jet_is_btag: Option<JaggedSlice<'_, bool>>,
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(jets, jet_is_btag, leptons, MetColumn::Transverse(met), None)
+    run_t0_seq(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Transverse(met),
+        None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of `JetsLeps_ISR` events sequentially using
+/// Cartesian [`Transverse`] MET vectors with an optional mask and explicit
+/// [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// lowest failing event's [`RjrError`] when `policy == BatchErrorPolicy::FailFast`.
+pub fn solve_jets_leps_isr_columns_transverse_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    jet_is_btag: Option<JaggedSlice<'_, bool>>,
+    leptons: Particles<'_, F>,
+    met: &[Transverse],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<JetsLepsIsrColumns, RjrError> {
+    run_t0_seq(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Transverse(met),
+        mask,
+        policy,
+    )
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events in parallel
 /// using Rayon.
 ///
-/// Results are deterministic and identical to [`solve_jets_leps_isr_columns`].
+/// Both outputs and error reporting are deterministic and identical to
+/// [`solve_jets_leps_isr_columns`] (on multiple failures, the lowest failing
+/// event index is always returned).
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid event inputs.
+/// Returns [`RjrError::ShapeMismatch`] or the lowest failing event's
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_jets_leps_isr_columns_par<F: Float>(
     jets: Particles<'_, F>,
@@ -960,6 +1306,67 @@ pub fn solve_jets_leps_isr_columns_par<F: Float>(
             phi: met_phi,
         },
         None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of `JetsLeps_ISR` events in parallel using Rayon,
+/// marking any per-event solver failures as invalid rows (`valid[i] = false`)
+/// instead of aborting.
+///
+/// Results are bitwise identical to [`solve_jets_leps_isr_columns_lenient`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] if batch-level event counts or
+/// `jet_is_btag` counts disagree.
+#[cfg(feature = "rayon")]
+pub fn solve_jets_leps_isr_columns_par_lenient<F: Float>(
+    jets: Particles<'_, F>,
+    jet_is_btag: Option<JaggedSlice<'_, bool>>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+) -> Result<JetsLepsIsrColumns, RjrError> {
+    run_t0_par(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        None,
+        BatchErrorPolicy::MarkInvalid,
+    )
+}
+
+/// Solves a columnar batch of `JetsLeps_ISR` events in parallel using Rayon
+/// with an optional event mask and explicit [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// lowest failing event's [`RjrError`] (annotated via [`RjrError::in_event`])
+/// when `policy == BatchErrorPolicy::FailFast`.
+#[cfg(feature = "rayon")]
+pub fn solve_jets_leps_isr_columns_par_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    jet_is_btag: Option<JaggedSlice<'_, bool>>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<JetsLepsIsrColumns, RjrError> {
+    run_t0_par(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        mask,
+        policy,
     )
 }
 
@@ -967,8 +1374,8 @@ pub fn solve_jets_leps_isr_columns_par<F: Float>(
 /// parallel using Rayon.
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid inputs in active rows.
+/// Returns [`RjrError::ShapeMismatch`] or the lowest failing active row's
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_jets_leps_isr_columns_masked_par<F: Float>(
     jets: Particles<'_, F>,
@@ -987,6 +1394,7 @@ pub fn solve_jets_leps_isr_columns_masked_par<F: Float>(
             phi: met_phi,
         },
         Some(mask),
+        BatchErrorPolicy::FailFast,
     )
 }
 
@@ -994,8 +1402,8 @@ pub fn solve_jets_leps_isr_columns_masked_par<F: Float>(
 /// using Cartesian [`Transverse`] MET vectors.
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid event inputs.
+/// Returns [`RjrError::ShapeMismatch`] or the lowest failing event's
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_jets_leps_isr_columns_transverse_par<F: Float>(
     jets: Particles<'_, F>,
@@ -1003,19 +1411,52 @@ pub fn solve_jets_leps_isr_columns_transverse_par<F: Float>(
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(jets, jet_is_btag, leptons, MetColumn::Transverse(met), None)
+    run_t0_par(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Transverse(met),
+        None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of `JetsLeps_ISR` events in parallel using
+/// Cartesian [`Transverse`] MET vectors with an optional mask and explicit
+/// [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// lowest failing event's [`RjrError`] when `policy == BatchErrorPolicy::FailFast`.
+#[cfg(feature = "rayon")]
+pub fn solve_jets_leps_isr_columns_transverse_par_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    jet_is_btag: Option<JaggedSlice<'_, bool>>,
+    leptons: Particles<'_, F>,
+    met: &[Transverse],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<JetsLepsIsrColumns, RjrError> {
+    run_t0_par(
+        jets,
+        jet_is_btag,
+        leptons,
+        MetColumn::Transverse(met),
+        mask,
+        policy,
+    )
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events sequentially.
 ///
-/// Events with fewer than two leptons (`Nlep < 2`) are marked
-/// `valid[i] = false` with `NaN` floats, `false` flags, `0` counts, and empty
-/// index lists.
+/// Events with zero jets (`Njet == 0`) or fewer than two leptons (`Nlep < 2`)
+/// are marked `valid[i] = false` with `NaN` floats, `false` flags, `0` counts,
+/// and empty index lists.
 ///
 /// # Errors
 /// Returns [`RjrError::ShapeMismatch`] if event counts disagree, or
-/// [`RjrError::InvalidInput`] if a reconstructed event has non-finite
-/// components or exceeds combinatoric limits.
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`] if a
+/// reconstructed event has non-finite components or exceeds combinatoric limits.
 pub fn solve_leps_isr_columns<F: Float>(
     jets: Particles<'_, F>,
     leptons: Particles<'_, F>,
@@ -1030,15 +1471,67 @@ pub fn solve_leps_isr_columns<F: Float>(
             phi: met_phi,
         },
         None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of leptonic `Leps_ISR` events sequentially, marking
+/// any per-event solver failures (such as non-finite inputs or `> MAX_LEPTONS`)
+/// as invalid rows (`valid[i] = false`) instead of aborting.
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] if batch-level event counts disagree.
+pub fn solve_leps_isr_columns_lenient<F: Float>(
+    jets: Particles<'_, F>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+) -> Result<LepsIsrColumns, RjrError> {
+    run_t1_seq(
+        jets,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        None,
+        BatchErrorPolicy::MarkInvalid,
+    )
+}
+
+/// Solves a columnar batch of leptonic `Leps_ISR` events sequentially with an
+/// optional event mask and explicit [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// first failing event's [`RjrError`] (annotated via [`RjrError::in_event`])
+/// when `policy == BatchErrorPolicy::FailFast`.
+pub fn solve_leps_isr_columns_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<LepsIsrColumns, RjrError> {
+    run_t1_seq(
+        jets,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        mask,
+        policy,
     )
 }
 
 /// Solves a masked columnar batch of leptonic `Leps_ISR` events
-/// sequentially, skipping rows where `mask[i] == false` or `Nlep < 2`.
+/// sequentially, skipping rows where `mask[i] == false`, `Njet == 0`, or `Nlep < 2`.
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid inputs in active rows.
+/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] (annotated
+/// via [`RjrError::in_event`]) on inconsistent shapes or invalid inputs in active rows.
 pub fn solve_leps_isr_columns_masked<F: Float>(
     jets: Particles<'_, F>,
     leptons: Particles<'_, F>,
@@ -1054,6 +1547,7 @@ pub fn solve_leps_isr_columns_masked<F: Float>(
             phi: met_phi,
         },
         Some(mask),
+        BatchErrorPolicy::FailFast,
     )
 }
 
@@ -1061,24 +1555,49 @@ pub fn solve_leps_isr_columns_masked<F: Float>(
 /// sequentially using Cartesian [`Transverse`] MET vectors.
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid event inputs.
+/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] (annotated
+/// via [`RjrError::in_event`]) on inconsistent shapes or invalid event inputs.
 pub fn solve_leps_isr_columns_transverse<F: Float>(
     jets: Particles<'_, F>,
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(jets, leptons, MetColumn::Transverse(met), None)
+    run_t1_seq(
+        jets,
+        leptons,
+        MetColumn::Transverse(met),
+        None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of leptonic `Leps_ISR` events sequentially using
+/// Cartesian [`Transverse`] MET vectors with an optional mask and explicit
+/// [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// first failing event's [`RjrError`] when `policy == BatchErrorPolicy::FailFast`.
+pub fn solve_leps_isr_columns_transverse_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    leptons: Particles<'_, F>,
+    met: &[Transverse],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<LepsIsrColumns, RjrError> {
+    run_t1_seq(jets, leptons, MetColumn::Transverse(met), mask, policy)
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events in
 /// parallel using Rayon.
 ///
-/// Results are deterministic and identical to [`solve_leps_isr_columns`].
+/// Both outputs and error reporting are deterministic and identical to
+/// [`solve_leps_isr_columns`] (on multiple failures, the lowest failing event
+/// index is always returned).
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid event inputs.
+/// Returns [`RjrError::ShapeMismatch`] or the lowest failing event's
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_leps_isr_columns_par<F: Float>(
     jets: Particles<'_, F>,
@@ -1094,6 +1613,62 @@ pub fn solve_leps_isr_columns_par<F: Float>(
             phi: met_phi,
         },
         None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of leptonic `Leps_ISR` events in parallel using
+/// Rayon, marking any per-event solver failures as invalid rows
+/// (`valid[i] = false`) instead of aborting.
+///
+/// Results are bitwise identical to [`solve_leps_isr_columns_lenient`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] if batch-level event counts disagree.
+#[cfg(feature = "rayon")]
+pub fn solve_leps_isr_columns_par_lenient<F: Float>(
+    jets: Particles<'_, F>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+) -> Result<LepsIsrColumns, RjrError> {
+    run_t1_par(
+        jets,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        None,
+        BatchErrorPolicy::MarkInvalid,
+    )
+}
+
+/// Solves a columnar batch of leptonic `Leps_ISR` events in parallel using
+/// Rayon with an optional event mask and explicit [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// lowest failing event's [`RjrError`] (annotated via [`RjrError::in_event`])
+/// when `policy == BatchErrorPolicy::FailFast`.
+#[cfg(feature = "rayon")]
+pub fn solve_leps_isr_columns_par_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    leptons: Particles<'_, F>,
+    met_pt: &[F],
+    met_phi: &[F],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<LepsIsrColumns, RjrError> {
+    run_t1_par(
+        jets,
+        leptons,
+        MetColumn::Polar {
+            pt: met_pt,
+            phi: met_phi,
+        },
+        mask,
+        policy,
     )
 }
 
@@ -1101,8 +1676,8 @@ pub fn solve_leps_isr_columns_par<F: Float>(
 /// parallel using Rayon.
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid inputs in active rows.
+/// Returns [`RjrError::ShapeMismatch`] or the lowest failing active row's
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_leps_isr_columns_masked_par<F: Float>(
     jets: Particles<'_, F>,
@@ -1119,6 +1694,7 @@ pub fn solve_leps_isr_columns_masked_par<F: Float>(
             phi: met_phi,
         },
         Some(mask),
+        BatchErrorPolicy::FailFast,
     )
 }
 
@@ -1126,15 +1702,39 @@ pub fn solve_leps_isr_columns_masked_par<F: Float>(
 /// parallel using Cartesian [`Transverse`] MET vectors.
 ///
 /// # Errors
-/// Returns [`RjrError::ShapeMismatch`] or [`RjrError::InvalidInput`] on
-/// inconsistent shapes or invalid event inputs.
+/// Returns [`RjrError::ShapeMismatch`] or the lowest failing event's
+/// [`RjrError::InvalidInput`] annotated via [`RjrError::in_event`].
 #[cfg(feature = "rayon")]
 pub fn solve_leps_isr_columns_transverse_par<F: Float>(
     jets: Particles<'_, F>,
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(jets, leptons, MetColumn::Transverse(met), None)
+    run_t1_par(
+        jets,
+        leptons,
+        MetColumn::Transverse(met),
+        None,
+        BatchErrorPolicy::FailFast,
+    )
+}
+
+/// Solves a columnar batch of leptonic `Leps_ISR` events in parallel using
+/// Cartesian [`Transverse`] MET vectors with an optional mask and explicit
+/// [`BatchErrorPolicy`].
+///
+/// # Errors
+/// Returns [`RjrError::ShapeMismatch`] on batch-level shape mismatches, or the
+/// lowest failing event's [`RjrError`] when `policy == BatchErrorPolicy::FailFast`.
+#[cfg(feature = "rayon")]
+pub fn solve_leps_isr_columns_transverse_par_with_policy<F: Float>(
+    jets: Particles<'_, F>,
+    leptons: Particles<'_, F>,
+    met: &[Transverse],
+    mask: Option<&[bool]>,
+    policy: BatchErrorPolicy,
+) -> Result<LepsIsrColumns, RjrError> {
+    run_t1_par(jets, leptons, MetColumn::Transverse(met), mask, policy)
 }
 
 #[cfg(test)]
@@ -1162,40 +1762,44 @@ mod tests {
 
     #[test]
     fn t0_and_t1_columnar_match_row_solvers_and_skip_empty_rows() {
-        // 3 events:
+        // 4 events:
         //  ev 0: 3 jets, 2 leptons (valid for both t=0 and t=1)
-        //  ev 1: 0 jets, 2 leptons (skipped for t=0, valid for t=1)
-        //  ev 2: 2 jets, 1 lepton  (valid for t=0, skipped for t=1)
-        let jet_offsets = [0usize, 3, 3, 5];
-        let jet_pt = [220.0_f64, 55.0, 32.0, 180.0, 42.0];
-        let jet_eta = [0.4, -0.8, 1.1, -0.3, 0.9];
-        let jet_phi = [0.1, 2.9, -2.5, 0.2, -2.7];
-        let jet_m = [12.0, 6.0, 4.5, 10.0, 5.0];
-        let jet_b = [false, true, false, false, true];
+        //  ev 1: 0 jets, 2 leptons (skipped for both t=0 and t=1: Njet == 0)
+        //  ev 2: 2 jets, 1 lepton  (valid for t=0, skipped for t=1: Nlep < 2)
+        //  ev 3: 1 jet,  0 leptons (empty S for t=0 -> invalid; Nlep < 2 for t=1 -> invalid)
+        let jet_offsets = [0usize, 3, 3, 5, 6];
+        let jet_pt = [220.0_f64, 55.0, 32.0, 180.0, 42.0, 190.0];
+        let jet_eta = [0.4, -0.8, 1.1, -0.3, 0.9, 0.2];
+        let jet_phi = [0.1, 2.9, -2.5, 0.2, -2.7, 0.05];
+        let jet_m = [12.0, 6.0, 4.5, 10.0, 5.0, 8.0];
+        let jet_b = [false, true, false, false, true, false];
 
-        let lep_offsets = [0usize, 2, 4, 5];
+        let lep_offsets = [0usize, 2, 4, 5, 5];
         let lep_pt = [25.0_f64, 14.0, 40.0, 18.0, 30.0];
         let lep_eta = [-0.2, 0.7, 0.1, -0.5, 0.6];
         let lep_phi = [-2.9, -2.2, 1.0, -1.5, -2.8];
         let lep_m = [0.10566_f64, 0.000511, 0.10566, 0.10566, 0.000511];
 
-        let met_pt = [260.0_f64, 150.0, 210.0];
-        let met_phi = [-3.0_f64, 0.4, -2.95];
+        let met_pt = [260.0_f64, 150.0, 210.0, 185.0];
+        let met_phi = [-3.0_f64, 0.4, -2.95, -3.05];
 
         let jets = Particles::new(&jet_offsets, &jet_pt, &jet_eta, &jet_phi, Some(&jet_m));
         let btags = JaggedSlice::new(&jet_offsets, &jet_b);
         let leps = Particles::new(&lep_offsets, &lep_pt, &lep_eta, &lep_phi, Some(&lep_m));
 
         let t0 = solve_jets_leps_isr_columns(jets, Some(btags), leps, &met_pt, &met_phi).unwrap();
-        assert_eq!(t0.len(), 3);
+        assert_eq!(t0.len(), 4);
         assert!(!t0.is_empty());
-        assert_eq!(t0.valid, vec![true, false, true]);
+        assert_eq!(t0.valid, vec![true, false, true, false]);
         assert_eq!(t0.valid_count(), 2);
-        assert!(t0.pt_isr[1].is_nan());
-        assert!(t0.r_isr[1].is_nan());
-        assert_eq!(t0.n_jet_isr[1], 0);
-        assert!(t0.index_jet_isr.event(1).is_empty());
-        assert!(!t0.lead_sjet_pt45[1]);
+        for inv_ev in [1usize, 3] {
+            assert!(t0.pt_isr[inv_ev].is_nan());
+            assert!(t0.r_isr[inv_ev].is_nan());
+            assert!(t0.lephad_e_ratio[inv_ev].is_nan());
+            assert_eq!(t0.n_jet_isr[inv_ev], 0);
+            assert!(t0.index_jet_isr.event(inv_ev).is_empty());
+            assert!(!t0.lead_sjet_pt45[inv_ev]);
+        }
 
         // Compare ev 0 and ev 2 bit-for-bit against single-event row solver.
         for ev in [0usize, 2] {
@@ -1234,7 +1838,7 @@ mod tests {
             assert_eq!(t0.index_jet_isr.event(ev), expected_isr.as_slice());
         }
 
-        // Transverse MET runner must match polar MET runner.
+        // Transverse MET runner must match polar MET runner bit-for-bit (including NaN rows).
         let met_tr: Vec<Transverse> = met_pt
             .iter()
             .zip(&met_phi)
@@ -1242,8 +1846,7 @@ mod tests {
             .collect();
         let t0_tr =
             solve_jets_leps_isr_columns_transverse(jets, Some(btags), leps, &met_tr).unwrap();
-        assert_eq!(t0_tr.pt_isr[0].to_bits(), t0.pt_isr[0].to_bits());
-        assert_eq!(t0_tr.r_isr[2].to_bits(), t0.r_isr[2].to_bits());
+        assert_eq!(t0_tr, t0);
 
         // Masked runner skips ev 2 cleanly.
         let t0_masked = solve_jets_leps_isr_columns_masked(
@@ -1252,22 +1855,25 @@ mod tests {
             leps,
             &met_pt,
             &met_phi,
-            &[true, true, false],
+            &[true, true, false, true],
         )
         .unwrap();
-        assert_eq!(t0_masked.valid, vec![true, false, false]);
+        assert_eq!(t0_masked.valid, vec![true, false, false, false]);
         assert_eq!(t0_masked.pt_isr[0].to_bits(), t0.pt_isr[0].to_bits());
         assert!(t0_masked.pt_isr[2].is_nan());
 
-        // t=1 Leps_ISR columnar runner.
+        // t=1 Leps_ISR columnar runner: 0-jet ev 1 is also marked invalid.
         let t1 = solve_leps_isr_columns(jets, leps, &met_pt, &met_phi).unwrap();
-        assert_eq!(t1.len(), 3);
-        assert_eq!(t1.valid, vec![true, true, false]);
-        assert_eq!(t1.valid_count(), 2);
-        assert!(t1.pt_isr[2].is_nan());
-        assert!(t1.index_lep_a.event(2).is_empty());
+        assert_eq!(t1.len(), 4);
+        assert_eq!(t1.valid, vec![true, false, false, false]);
+        assert_eq!(t1.valid_count(), 1);
+        for inv_ev in [1usize, 2, 3] {
+            assert!(t1.pt_isr[inv_ev].is_nan());
+            assert!(t1.index_lep_a.event(inv_ev).is_empty());
+        }
 
-        for ev in [0usize, 1] {
+        {
+            let ev = 0usize;
             let input = EventInput::from_pt_eta_phi_m(
                 jets.pt().event(ev),
                 jets.eta().event(ev),
@@ -1303,7 +1909,7 @@ mod tests {
         let leps32 = Particles::massless(&lep_offsets, &lep_pt32, &lep_eta32, &lep_phi32);
         let t0_32 =
             solve_jets_leps_isr_columns(jets32, None, leps32, &met_pt32, &met_phi32).unwrap();
-        assert_eq!(t0_32.valid, vec![true, false, true]);
+        assert_eq!(t0_32.valid, vec![true, false, true, false]);
         assert!(t0_32.pt_isr[0].is_finite());
 
         #[cfg(feature = "rayon")]
@@ -1311,16 +1917,148 @@ mod tests {
             let t0_par =
                 solve_jets_leps_isr_columns_par(jets, Some(btags), leps, &met_pt, &met_phi)
                     .unwrap();
-            assert_eq!(t0_par.valid, t0.valid);
-            assert_eq!(t0_par.pt_isr[0].to_bits(), t0.pt_isr[0].to_bits());
-            assert_eq!(t0_par.r_isr[2].to_bits(), t0.r_isr[2].to_bits());
-            assert_eq!(t0_par.index_jet_isr, t0.index_jet_isr);
+            assert_eq!(t0, t0_par);
 
             let t1_par = solve_leps_isr_columns_par(jets, leps, &met_pt, &met_phi).unwrap();
-            assert_eq!(t1_par.valid, t1.valid);
-            assert_eq!(t1_par.pt_isr[0].to_bits(), t1.pt_isr[0].to_bits());
-            assert_eq!(t1_par.index_lep_a, t1.index_lep_a);
+            assert_eq!(t1, t1_par);
         }
+    }
+
+    #[test]
+    fn bitwise_partial_eq_handles_nan_rows_and_detects_bit_differences() {
+        let mut a = JetsLepsIsrColumns::with_capacity(2);
+        a.push_invalid();
+        a.push_invalid();
+        let mut b = a.clone();
+        assert_eq!(a, b);
+        b.pt_isr[0] = 0.0;
+        assert_ne!(a, b);
+        a.pt_isr[0] = -0.0;
+        assert_ne!(a, b);
+
+        let mut c = LepsIsrColumns::with_capacity(2);
+        c.push_invalid();
+        let mut d = c.clone();
+        assert_eq!(c, d);
+        d.gamma_t0[0] = 1.0;
+        assert_ne!(c, d);
+    }
+
+    #[test]
+    fn deterministic_lowest_index_error_and_lenient_mode() {
+        // Build 32 events so Rayon distributes work across multiple threads.
+        // Failing events:
+        //   ev 5  : NaN jet pT (fails both t0 and t1)
+        //   ev 13 : 21 jets (> MAX_JETS, fails t0)
+        //   ev 21 : +inf MET (fails both t0 and t1)
+        let n_events = 32usize;
+        let mut jet_offsets = Vec::with_capacity(n_events + 1);
+        let mut jet_pt = Vec::new();
+        let mut jet_eta = Vec::new();
+        let mut jet_phi = Vec::new();
+        let mut jet_m = Vec::new();
+        jet_offsets.push(0);
+
+        let mut lep_offsets = Vec::with_capacity(n_events + 1);
+        let mut lep_pt = Vec::new();
+        let mut lep_eta = Vec::new();
+        let mut lep_phi = Vec::new();
+        let mut lep_m = Vec::new();
+        lep_offsets.push(0);
+
+        let mut met_pt = Vec::with_capacity(n_events);
+        let mut met_phi = Vec::with_capacity(n_events);
+
+        for ev in 0..n_events {
+            if ev == 13 {
+                for j in 0..21 {
+                    jet_pt.push(100.0 - j as f64);
+                    jet_eta.push(0.1 * (j as f64 - 10.0));
+                    jet_phi.push(0.2 * j as f64 - 2.0);
+                    jet_m.push(5.0);
+                }
+            } else {
+                let p0 = if ev == 5 { f64::NAN } else { 200.0 + ev as f64 };
+                jet_pt.extend_from_slice(&[p0, 48.0]);
+                jet_eta.extend_from_slice(&[0.3, -0.6]);
+                jet_phi.extend_from_slice(&[0.15, -2.6]);
+                jet_m.extend_from_slice(&[10.0, 5.0]);
+            }
+            jet_offsets.push(jet_pt.len());
+
+            lep_pt.extend_from_slice(&[32.0, 18.0]);
+            lep_eta.extend_from_slice(&[-0.2, 0.5]);
+            lep_phi.extend_from_slice(&[-2.8, -2.1]);
+            lep_m.extend_from_slice(&[0.10566, 0.10566]);
+            lep_offsets.push(lep_pt.len());
+
+            met_pt.push(if ev == 21 { f64::INFINITY } else { 240.0 });
+            met_phi.push(-2.95);
+        }
+
+        let jets = Particles::new(&jet_offsets, &jet_pt, &jet_eta, &jet_phi, Some(&jet_m));
+        let leps = Particles::new(&lep_offsets, &lep_pt, &lep_eta, &lep_phi, Some(&lep_m));
+
+        // Fail-fast sequential always reports lowest failing index (event 5).
+        let err_t0_seq =
+            solve_jets_leps_isr_columns(jets, None, leps, &met_pt, &met_phi).unwrap_err();
+        assert!(
+            matches!(&err_t0_seq, RjrError::InvalidInput { message } if message.starts_with("event 5:")),
+            "expected event 5 error, got {err_t0_seq:?}"
+        );
+        let err_t1_seq = solve_leps_isr_columns(jets, leps, &met_pt, &met_phi).unwrap_err();
+        assert!(
+            matches!(&err_t1_seq, RjrError::InvalidInput { message } if message.starts_with("event 5:")),
+            "expected event 5 error, got {err_t1_seq:?}"
+        );
+
+        // Lenient sequential marks bad rows invalid and solves all remaining events.
+        let t0_len =
+            solve_jets_leps_isr_columns_lenient(jets, None, leps, &met_pt, &met_phi).unwrap();
+        assert_eq!(t0_len.len(), n_events);
+        assert_eq!(t0_len.valid_count(), n_events - 3);
+        for bad in [5usize, 13, 21] {
+            assert!(!t0_len.valid[bad]);
+            assert!(t0_len.pt_isr[bad].is_nan());
+        }
+        assert!(t0_len.valid[0] && t0_len.pt_isr[0].is_finite());
+        assert!(t0_len.valid[14] && t0_len.pt_isr[14].is_finite());
+
+        let t1_len = solve_leps_isr_columns_lenient(jets, leps, &met_pt, &met_phi).unwrap();
+        assert_eq!(t1_len.len(), n_events);
+        // For Leps_ISR, 21 jets is fine (jets are summed into ISR), so only ev 5 and ev 21 fail.
+        assert_eq!(t1_len.valid_count(), n_events - 2);
+        assert!(!t1_len.valid[5]);
+        assert!(t1_len.valid[13]);
+        assert!(!t1_len.valid[21]);
+
+        #[cfg(feature = "rayon")]
+        {
+            for _ in 0..8 {
+                let err_t0_par =
+                    solve_jets_leps_isr_columns_par(jets, None, leps, &met_pt, &met_phi)
+                        .unwrap_err();
+                assert_eq!(err_t0_par, err_t0_seq);
+
+                let err_t1_par =
+                    solve_leps_isr_columns_par(jets, leps, &met_pt, &met_phi).unwrap_err();
+                assert_eq!(err_t1_par, err_t1_seq);
+            }
+
+            let t0_len_par =
+                solve_jets_leps_isr_columns_par_lenient(jets, None, leps, &met_pt, &met_phi)
+                    .unwrap();
+            assert_eq!(t0_len, t0_len_par);
+
+            let t1_len_par =
+                solve_leps_isr_columns_par_lenient(jets, leps, &met_pt, &met_phi).unwrap();
+            assert_eq!(t1_len, t1_len_par);
+        }
+
+        // Lenient mode still rejects batch-level shape mismatches.
+        let err = solve_jets_leps_isr_columns_lenient(jets, None, leps, &met_pt[..1], &met_phi)
+            .unwrap_err();
+        assert!(matches!(err, RjrError::ShapeMismatch { .. }));
     }
 
     #[test]

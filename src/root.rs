@@ -15,178 +15,259 @@
 //! - **Standard CMS NanoAOD `Events` trees** (`run`, `luminosityBlock`,
 //!   `event`, `Jet_pt`/`eta`/`phi`/`mass`, `Electron_pt`/`eta`/`phi`/`mass`,
 //!   `Muon_pt`/`eta`/`phi`/`mass`, `PuppiMET_pt`/`phi` with `MET_pt`/`phi`
-//!   fallback): loaded via [`read_nanoaod_range`] / [`read_nanoaod_file`],
-//!   merging electrons and muons per event in descending $p_T$ order.
+//!   fallback): loaded via [`read_nanoaod_range`] / [`read_nanoaod_file`] (or
+//!   with object-level kinematic/multiplicity cuts via
+//!   [`read_nanoaod_range_with_selection`] /
+//!   [`read_nanoaod_file_with_selection`] and [`NanoAodSelection`]), merging
+//!   electrons and muons per event in descending $p_T$ order.
 
 use std::path::Path;
 
-use hep_columns::vectors::OwnedParticles;
-use hep_columns::Jagged;
+use hep_columns::vectors::{OwnedParticles, Particles};
+use hep_columns::{Jagged, JaggedSlice};
 use hep_root::columns::Kind;
 use hep_root::source::LocalFile;
 use hep_root::{ByteSource, RootFile, Tree, Values};
 
 use crate::columns::{
-    solve_jets_leps_isr_columns, solve_leps_isr_columns, JetsLepsIsrColumns, LepsIsrColumns,
+    solve_jets_leps_isr_columns, solve_jets_leps_isr_columns_lenient, solve_leps_isr_columns,
+    solve_leps_isr_columns_lenient, JetsLepsIsrColumns, LepsIsrColumns,
 };
 #[cfg(feature = "rayon")]
-use crate::columns::{solve_jets_leps_isr_columns_par, solve_leps_isr_columns_par};
+use crate::columns::{
+    solve_jets_leps_isr_columns_par, solve_jets_leps_isr_columns_par_lenient,
+    solve_leps_isr_columns_par, solve_leps_isr_columns_par_lenient,
+};
 use crate::error::RjrError;
+use crate::isr::{MAX_JETS, MAX_LEPTONS};
 
-/// Optional stored RJR reference branches read from an analysis ROOT TTree.
-///
-/// Any branch absent in a particular ntuple layout is decoded as `None` rather
-/// than failing the read.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct NtupleRjrReference {
-    /// Number of tree entries covered by this reference slice.
-    pub entries: usize,
+macro_rules! define_ntuple_rjr_reference {
+    (
+        $(
+            $(#[$meta:meta])*
+            $field:ident : Option<$ty:ty> => $reader:ident($branch:literal),
+        )*
+    ) => {
+        /// Optional stored RJR reference branches read from an analysis ROOT TTree.
+        ///
+        /// Any branch absent in a particular ntuple layout is decoded as `None` rather
+        /// than failing the read.
+        #[derive(Debug, Clone, PartialEq, Default)]
+        pub struct NtupleRjrReference {
+            /// Number of tree entries covered by this reference slice.
+            pub entries: usize,
+            $(
+                $(#[$meta])*
+                pub $field: Option<$ty>,
+            )*
+        }
 
+        impl NtupleRjrReference {
+            /// Number of entries in this reference slice.
+            #[inline]
+            #[must_use]
+            pub fn len(&self) -> usize {
+                self.entries
+            }
+
+            /// Returns `true` if this reference slice contains zero entries.
+            #[inline]
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                self.entries == 0
+            }
+
+            /// Returns `true` if at least one stored RJR branch was found in the tree.
+            #[must_use]
+            pub fn has_any(&self) -> bool {
+                false $(|| self.$field.is_some())*
+            }
+        }
+
+        fn read_reference_from_tree<S: ByteSource>(
+            file: &RootFile<S>,
+            tree: &Tree,
+            first: i64,
+            last: i64,
+            entries: usize,
+        ) -> Result<NtupleRjrReference, RjrError> {
+            Ok(NtupleRjrReference {
+                entries,
+                $(
+                    $field: $reader(file, tree, $branch, first, last)?,
+                )*
+            })
+        }
+    };
+}
+
+define_ntuple_rjr_reference! {
     // ---- t = 0 (JetsLeps_ISR) scalar observables ----
     /// Stored `PTISR` column.
-    pub pt_isr: Option<Vec<f64>>,
+    pt_isr: Option<Vec<f64>> => read_opt_flat_f64("PTISR"),
     /// Stored `RISR` column.
-    pub r_isr: Option<Vec<f64>>,
+    r_isr: Option<Vec<f64>> => read_opt_flat_f64("RISR"),
     /// Stored `Mperp` column.
-    pub m_perp: Option<Vec<f64>>,
+    m_perp: Option<Vec<f64>> => read_opt_flat_f64("Mperp"),
     /// Stored `gammaT` column.
-    pub gamma_t: Option<Vec<f64>>,
+    gamma_t: Option<Vec<f64>> => read_opt_flat_f64("gammaT"),
     /// Stored `PTCM` column.
-    pub pt_cm: Option<Vec<f64>>,
+    pt_cm: Option<Vec<f64>> => read_opt_flat_f64("PTCM"),
     /// Stored `PzCM` column.
-    pub pz_cm: Option<Vec<f64>>,
+    pz_cm: Option<Vec<f64>> => read_opt_flat_f64("PzCM"),
     /// Stored `dphiCMI` column.
-    pub dphi_cm_i: Option<Vec<f64>>,
+    dphi_cm_i: Option<Vec<f64>> => read_opt_flat_f64("dphiCMI"),
     /// Stored `dphiMET_V` column.
-    pub dphi_met_v: Option<Vec<f64>>,
+    dphi_met_v: Option<Vec<f64>> => read_opt_flat_f64("dphiMET_V"),
     /// Stored `lephad_E_ratio` column.
-    pub lephad_e_ratio: Option<Vec<f64>>,
+    lephad_e_ratio: Option<Vec<f64>> => read_opt_flat_f64("lephad_E_ratio"),
     /// Stored `leadSjet_Pt45` flag column.
-    pub lead_sjet_pt45: Option<Vec<bool>>,
+    lead_sjet_pt45: Option<Vec<bool>> => read_opt_flat_bool("leadSjet_Pt45"),
 
     // ---- t = 0 multiplicity counts ----
     /// Stored `Njet_ISR` count column.
-    pub n_jet_isr: Option<Vec<i32>>,
+    n_jet_isr: Option<Vec<i32>> => read_opt_flat_i32("Njet_ISR"),
     /// Stored `Njet_S` count column.
-    pub n_jet_s: Option<Vec<i32>>,
+    n_jet_s: Option<Vec<i32>> => read_opt_flat_i32("Njet_S"),
     /// Stored `Njet_a` count column.
-    pub n_jet_a: Option<Vec<i32>>,
+    n_jet_a: Option<Vec<i32>> => read_opt_flat_i32("Njet_a"),
     /// Stored `Njet_b` count column.
-    pub n_jet_b: Option<Vec<i32>>,
+    n_jet_b: Option<Vec<i32>> => read_opt_flat_i32("Njet_b"),
     /// Stored `Nbjet_ISR` count column.
-    pub n_bjet_isr: Option<Vec<i32>>,
+    n_bjet_isr: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_ISR"),
     /// Stored `Nbjet_S` count column.
-    pub n_bjet_s: Option<Vec<i32>>,
+    n_bjet_s: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_S"),
     /// Stored `Nbjet_a` count column.
-    pub n_bjet_a: Option<Vec<i32>>,
+    n_bjet_a: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_a"),
     /// Stored `Nbjet_b` count column.
-    pub n_bjet_b: Option<Vec<i32>>,
+    n_bjet_b: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_b"),
     /// Stored `Nlep_S` count column.
-    pub n_lep_s: Option<Vec<i32>>,
+    n_lep_s: Option<Vec<i32>> => read_opt_flat_i32("Nlep_S"),
     /// Stored `Nlep_a` count column.
-    pub n_lep_a: Option<Vec<i32>>,
+    n_lep_a: Option<Vec<i32>> => read_opt_flat_i32("Nlep_a"),
     /// Stored `Nlep_b` count column.
-    pub n_lep_b: Option<Vec<i32>>,
+    n_lep_b: Option<Vec<i32>> => read_opt_flat_i32("Nlep_b"),
 
     // ---- t = 0 jagged index lists ----
     /// Stored `index_jet_ISR` jagged column.
-    pub index_jet_isr: Option<Jagged<i32>>,
+    index_jet_isr: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_ISR"),
     /// Stored `index_jet_S` jagged column.
-    pub index_jet_s: Option<Jagged<i32>>,
+    index_jet_s: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_S"),
     /// Stored `index_jet_a` jagged column.
-    pub index_jet_a: Option<Jagged<i32>>,
+    index_jet_a: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_a"),
     /// Stored `index_jet_b` jagged column.
-    pub index_jet_b: Option<Jagged<i32>>,
+    index_jet_b: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_b"),
     /// Stored `index_lep_S` jagged column.
-    pub index_lep_s: Option<Jagged<i32>>,
+    index_lep_s: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_S"),
     /// Stored `index_lep_a` jagged column.
-    pub index_lep_a: Option<Jagged<i32>>,
+    index_lep_a: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_a"),
     /// Stored `index_lep_b` jagged column.
-    pub index_lep_b: Option<Jagged<i32>>,
+    index_lep_b: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_b"),
 
     // ---- t = 1 (Leps_ISR / *_LEP) scalar observables ----
     /// Stored `PTISR_LEP` column.
-    pub pt_isr_lep: Option<Vec<f64>>,
+    pt_isr_lep: Option<Vec<f64>> => read_opt_flat_f64("PTISR_LEP"),
     /// Stored `RISR_LEP` column.
-    pub r_isr_lep: Option<Vec<f64>>,
+    r_isr_lep: Option<Vec<f64>> => read_opt_flat_f64("RISR_LEP"),
     /// Stored `Mperp_LEP` column.
-    pub m_perp_lep: Option<Vec<f64>>,
+    m_perp_lep: Option<Vec<f64>> => read_opt_flat_f64("Mperp_LEP"),
     /// Stored `gammaT_LEP` column.
-    pub gamma_t_lep: Option<Vec<f64>>,
+    gamma_t_lep: Option<Vec<f64>> => read_opt_flat_f64("gammaT_LEP"),
     /// Stored `PTCM_LEP` column.
-    pub pt_cm_lep: Option<Vec<f64>>,
+    pt_cm_lep: Option<Vec<f64>> => read_opt_flat_f64("PTCM_LEP"),
     /// Stored `PzCM_LEP` column.
-    pub pz_cm_lep: Option<Vec<f64>>,
+    pz_cm_lep: Option<Vec<f64>> => read_opt_flat_f64("PzCM_LEP"),
     /// Stored `dphiCMI_LEP` column.
-    pub dphi_cm_i_lep: Option<Vec<f64>>,
+    dphi_cm_i_lep: Option<Vec<f64>> => read_opt_flat_f64("dphiCMI_LEP"),
     /// Stored `dphiMET_V_LEP` column.
-    pub dphi_met_v_lep: Option<Vec<f64>>,
+    dphi_met_v_lep: Option<Vec<f64>> => read_opt_flat_f64("dphiMET_V_LEP"),
     /// Stored `MS_LEP` column.
-    pub m_s_lep: Option<Vec<f64>>,
+    m_s_lep: Option<Vec<f64>> => read_opt_flat_f64("MS_LEP"),
     /// Stored `MPa_LEP` column.
-    pub m_pa_lep: Option<Vec<f64>>,
+    m_pa_lep: Option<Vec<f64>> => read_opt_flat_f64("MPa_LEP"),
     /// Stored `MPb_LEP` column.
-    pub m_pb_lep: Option<Vec<f64>>,
+    m_pb_lep: Option<Vec<f64>> => read_opt_flat_f64("MPb_LEP"),
     /// Stored `MVa_LEP` column.
-    pub m_va_lep: Option<Vec<f64>>,
+    m_va_lep: Option<Vec<f64>> => read_opt_flat_f64("MVa_LEP"),
     /// Stored `MVb_LEP` column.
-    pub m_vb_lep: Option<Vec<f64>>,
+    m_vb_lep: Option<Vec<f64>> => read_opt_flat_f64("MVb_LEP"),
     /// Stored `MaRatio_LEP` column.
-    pub m_a_ratio_lep: Option<Vec<f64>>,
+    m_a_ratio_lep: Option<Vec<f64>> => read_opt_flat_f64("MaRatio_LEP"),
     /// Stored `MbRatio_LEP` column.
-    pub m_b_ratio_lep: Option<Vec<f64>>,
+    m_b_ratio_lep: Option<Vec<f64>> => read_opt_flat_f64("MbRatio_LEP"),
     /// Stored `MQV_LEP` column.
-    pub m_qv_lep: Option<Vec<f64>>,
+    m_qv_lep: Option<Vec<f64>> => read_opt_flat_f64("MQV_LEP"),
     /// Stored `gammaV_LEP` column.
-    pub gamma_v_lep: Option<Vec<f64>>,
+    gamma_v_lep: Option<Vec<f64>> => read_opt_flat_f64("gammaV_LEP"),
     /// Stored `Mperp0_LEP` column.
-    pub m_perp0_lep: Option<Vec<f64>>,
+    m_perp0_lep: Option<Vec<f64>> => read_opt_flat_f64("Mperp0_LEP"),
     /// Stored `gammaT0_LEP` column.
-    pub gamma_t0_lep: Option<Vec<f64>>,
+    gamma_t0_lep: Option<Vec<f64>> => read_opt_flat_f64("gammaT0_LEP"),
 
     // ---- t = 1 counts & jagged index lists ----
     /// Stored `Nlep_a_LEP` count column.
-    pub n_lep_a_lep: Option<Vec<i32>>,
+    n_lep_a_lep: Option<Vec<i32>> => read_opt_flat_i32("Nlep_a_LEP"),
     /// Stored `Nlep_b_LEP` count column.
-    pub n_lep_b_lep: Option<Vec<i32>>,
+    n_lep_b_lep: Option<Vec<i32>> => read_opt_flat_i32("Nlep_b_LEP"),
     /// Stored `index_lep_a_LEP` jagged column.
-    pub index_lep_a_lep: Option<Jagged<i32>>,
+    index_lep_a_lep: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_a_LEP"),
     /// Stored `index_lep_b_LEP` jagged column.
-    pub index_lep_b_lep: Option<Jagged<i32>>,
+    index_lep_b_lep: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_b_LEP"),
 }
 
-impl NtupleRjrReference {
-    /// Number of entries in this reference slice.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries
-    }
+/// Object-level kinematic and multiplicity selection applied when reading
+/// CMS NanoAOD `Events` trees via [`read_nanoaod_range_with_selection`],
+/// [`read_nanoaod_file_with_selection`], or
+/// [`read_nanoaod_file_range_with_selection`].
+///
+/// Unfiltered NanoAOD events can contain more than [`MAX_JETS`] jets (or
+/// soft/forward jets outside detector acceptance), which exceed the exhaustive
+/// combinatoric solver limit. [`Default::default()`] caps jets at
+/// `Some(MAX_JETS)` and leptons at `Some(MAX_LEPTONS)` (keeping the highest-$p_T$
+/// objects per event) with no kinematic $p_T$/$|\eta|$ thresholds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NanoAodSelection {
+    /// Minimum jet transverse momentum in GeV (`pt >= min_jet_pt`). `None` disables the cut.
+    pub min_jet_pt: Option<f64>,
+    /// Maximum jet pseudorapidity magnitude (`eta.abs() <= max_jet_abs_eta`). `None` disables the cut.
+    pub max_jet_abs_eta: Option<f64>,
+    /// Maximum number of jets retained per event (keeping highest-$p_T$ jets first).
+    /// Defaults to `Some(MAX_JETS)`.
+    pub max_jets: Option<usize>,
+    /// Minimum lepton transverse momentum in GeV (`pt >= min_lep_pt`). `None` disables the cut.
+    pub min_lep_pt: Option<f64>,
+    /// Maximum lepton pseudorapidity magnitude (`eta.abs() <= max_lep_abs_eta`). `None` disables the cut.
+    pub max_lep_abs_eta: Option<f64>,
+    /// Maximum number of merged leptons retained per event (keeping highest-$p_T$ leptons first).
+    /// Defaults to `Some(MAX_LEPTONS)`.
+    pub max_leptons: Option<usize>,
+}
 
-    /// Returns `true` if this reference slice contains zero entries.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries == 0
+impl Default for NanoAodSelection {
+    fn default() -> Self {
+        Self {
+            min_jet_pt: None,
+            max_jet_abs_eta: None,
+            max_jets: Some(MAX_JETS),
+            min_lep_pt: None,
+            max_lep_abs_eta: None,
+            max_leptons: Some(MAX_LEPTONS),
+        }
     }
+}
 
-    /// Returns `true` if at least one stored RJR branch was found in the tree.
+impl NanoAodSelection {
+    /// Returns an unfiltered selection with no kinematic cuts and no multiplicity caps.
     #[must_use]
-    pub fn has_any(&self) -> bool {
-        self.pt_isr.is_some()
-            || self.r_isr.is_some()
-            || self.m_perp.is_some()
-            || self.gamma_t.is_some()
-            || self.pt_cm.is_some()
-            || self.pz_cm.is_some()
-            || self.dphi_cm_i.is_some()
-            || self.dphi_met_v.is_some()
-            || self.lephad_e_ratio.is_some()
-            || self.lead_sjet_pt45.is_some()
-            || self.index_jet_isr.is_some()
-            || self.index_lep_a.is_some()
-            || self.pt_isr_lep.is_some()
-            || self.index_lep_a_lep.is_some()
+    pub const fn unfiltered() -> Self {
+        Self {
+            min_jet_pt: None,
+            max_jet_abs_eta: None,
+            max_jets: None,
+            min_lep_pt: None,
+            max_lep_abs_eta: None,
+            max_leptons: None,
+        }
     }
 }
 
@@ -212,6 +293,10 @@ pub struct NtupleEventBatch {
     pub met_phi: Vec<f64>,
     /// Optional stored reference RJR branches present in the same tree.
     pub reference: Option<NtupleRjrReference>,
+    /// Non-fatal decoding error encountered while reading optional reference RJR
+    /// branches, if any. When `Some`, [`Self::reference`] is `None` while all
+    /// required kinematic columns remain intact.
+    pub reference_error: Option<RjrError>,
 }
 
 impl NtupleEventBatch {
@@ -229,15 +314,80 @@ impl NtupleEventBatch {
         self.runnum.is_empty()
     }
 
+    /// Validates and borrows [`Self::jets`] as a zero-copy [`Particles`] view.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if offsets or kinematic columns are inconsistent.
+    pub fn try_jets_view(&self) -> Result<Particles<'_, f64>, RjrError> {
+        Particles::try_new(
+            &self.jets.offsets,
+            &self.jets.pt,
+            &self.jets.eta,
+            &self.jets.phi,
+            self.jets.mass.as_deref(),
+        )
+        .map_err(|err| RjrError::ShapeMismatch {
+            message: format!("invalid `jets` particle layout: {err}"),
+        })
+    }
+
+    /// Validates and borrows [`Self::leptons`] as a zero-copy [`Particles`] view.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if offsets or kinematic columns are inconsistent.
+    pub fn try_leptons_view(&self) -> Result<Particles<'_, f64>, RjrError> {
+        Particles::try_new(
+            &self.leptons.offsets,
+            &self.leptons.pt,
+            &self.leptons.eta,
+            &self.leptons.phi,
+            self.leptons.mass.as_deref(),
+        )
+        .map_err(|err| RjrError::ShapeMismatch {
+            message: format!("invalid `leptons` particle layout: {err}"),
+        })
+    }
+
+    /// Validates and borrows [`Self::jet_is_btag`] as a zero-copy [`JaggedSlice`].
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if offsets or values are inconsistent.
+    pub fn try_jet_is_btag_slice(&self) -> Result<JaggedSlice<'_, bool>, RjrError> {
+        JaggedSlice::try_new(&self.jet_is_btag.offsets, &self.jet_is_btag.values).map_err(|err| {
+            RjrError::ShapeMismatch {
+                message: format!("invalid `jet_is_btag` jagged layout: {err}"),
+            }
+        })
+    }
+
     /// Runs the `JetsLeps_ISR` columnar solver over this batch.
     ///
     /// # Errors
-    /// Returns [`RjrError`] if any event fails validation.
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths/offsets, or [`RjrError::InvalidInput`] (annotated with the lowest
+    /// failing event index) if any event fails validation.
     pub fn solve_jets_leps_isr(&self) -> Result<JetsLepsIsrColumns, RjrError> {
         solve_jets_leps_isr_columns(
-            self.jets.as_view(),
-            Some(self.jet_is_btag.as_slice()),
-            self.leptons.as_view(),
+            self.try_jets_view()?,
+            Some(self.try_jet_is_btag_slice()?),
+            self.try_leptons_view()?,
+            &self.met_pt,
+            &self.met_phi,
+        )
+    }
+
+    /// Runs the `JetsLeps_ISR` columnar solver over this batch in lenient mode,
+    /// marking per-event failures (such as `> MAX_JETS` or non-finite inputs)
+    /// invalid instead of aborting.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths or offsets.
+    pub fn solve_jets_leps_isr_lenient(&self) -> Result<JetsLepsIsrColumns, RjrError> {
+        solve_jets_leps_isr_columns_lenient(
+            self.try_jets_view()?,
+            Some(self.try_jet_is_btag_slice()?),
+            self.try_leptons_view()?,
             &self.met_pt,
             &self.met_phi,
         )
@@ -246,13 +396,32 @@ impl NtupleEventBatch {
     /// Runs the `JetsLeps_ISR` columnar solver in parallel using Rayon.
     ///
     /// # Errors
-    /// Returns [`RjrError`] if any event fails validation.
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths/offsets, or [`RjrError::InvalidInput`] (annotated with the lowest
+    /// failing event index) if any event fails validation.
     #[cfg(feature = "rayon")]
     pub fn solve_jets_leps_isr_par(&self) -> Result<JetsLepsIsrColumns, RjrError> {
         solve_jets_leps_isr_columns_par(
-            self.jets.as_view(),
-            Some(self.jet_is_btag.as_slice()),
-            self.leptons.as_view(),
+            self.try_jets_view()?,
+            Some(self.try_jet_is_btag_slice()?),
+            self.try_leptons_view()?,
+            &self.met_pt,
+            &self.met_phi,
+        )
+    }
+
+    /// Runs the `JetsLeps_ISR` columnar solver in parallel using Rayon in
+    /// lenient mode, marking per-event failures invalid instead of aborting.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths or offsets.
+    #[cfg(feature = "rayon")]
+    pub fn solve_jets_leps_isr_par_lenient(&self) -> Result<JetsLepsIsrColumns, RjrError> {
+        solve_jets_leps_isr_columns_par_lenient(
+            self.try_jets_view()?,
+            Some(self.try_jet_is_btag_slice()?),
+            self.try_leptons_view()?,
             &self.met_pt,
             &self.met_phi,
         )
@@ -261,11 +430,28 @@ impl NtupleEventBatch {
     /// Runs the leptonic `Leps_ISR` columnar solver over this batch.
     ///
     /// # Errors
-    /// Returns [`RjrError`] if any event fails validation.
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths/offsets, or [`RjrError::InvalidInput`] (annotated with the lowest
+    /// failing event index) if any event fails validation.
     pub fn solve_leps_isr(&self) -> Result<LepsIsrColumns, RjrError> {
         solve_leps_isr_columns(
-            self.jets.as_view(),
-            self.leptons.as_view(),
+            self.try_jets_view()?,
+            self.try_leptons_view()?,
+            &self.met_pt,
+            &self.met_phi,
+        )
+    }
+
+    /// Runs the leptonic `Leps_ISR` columnar solver over this batch in lenient
+    /// mode, marking per-event failures invalid instead of aborting.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths or offsets.
+    pub fn solve_leps_isr_lenient(&self) -> Result<LepsIsrColumns, RjrError> {
+        solve_leps_isr_columns_lenient(
+            self.try_jets_view()?,
+            self.try_leptons_view()?,
             &self.met_pt,
             &self.met_phi,
         )
@@ -274,12 +460,30 @@ impl NtupleEventBatch {
     /// Runs the leptonic `Leps_ISR` columnar solver in parallel using Rayon.
     ///
     /// # Errors
-    /// Returns [`RjrError`] if any event fails validation.
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths/offsets, or [`RjrError::InvalidInput`] (annotated with the lowest
+    /// failing event index) if any event fails validation.
     #[cfg(feature = "rayon")]
     pub fn solve_leps_isr_par(&self) -> Result<LepsIsrColumns, RjrError> {
         solve_leps_isr_columns_par(
-            self.jets.as_view(),
-            self.leptons.as_view(),
+            self.try_jets_view()?,
+            self.try_leptons_view()?,
+            &self.met_pt,
+            &self.met_phi,
+        )
+    }
+
+    /// Runs the leptonic `Leps_ISR` columnar solver in parallel using Rayon in
+    /// lenient mode, marking per-event failures invalid instead of aborting.
+    ///
+    /// # Errors
+    /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
+    /// lengths or offsets.
+    #[cfg(feature = "rayon")]
+    pub fn solve_leps_isr_par_lenient(&self) -> Result<LepsIsrColumns, RjrError> {
+        solve_leps_isr_columns_par_lenient(
+            self.try_jets_view()?,
+            self.try_leptons_view()?,
             &self.met_pt,
             &self.met_phi,
         )
@@ -432,8 +636,15 @@ fn decode_i32_values(branch_name: &str, values: &Values) -> Result<Vec<i32>, Rjr
             .chunks_exact(2)
             .map(|c| i32::from(u16::from_le_bytes([c[0], c[1]])))
             .collect()),
+        Kind::I8 => Ok(values
+            .bytes
+            .iter()
+            .map(|&b| i32::from(b as i8))
+            .collect()),
+        Kind::U8 => Ok(values.bytes.iter().map(|&b| i32::from(b)).collect()),
+        Kind::Bool => Ok(values.bytes.iter().map(|&b| i32::from(b != 0)).collect()),
         other => Err(io_err(format!(
-            "branch '{branch_name}': expected integer column (int32), got {}",
+            "branch '{branch_name}': expected integer or boolean column (int32/uint32/int16/uint16/int8/uint8/bool), got {}",
             other.name()
         ))),
     }
@@ -685,9 +896,72 @@ fn read_particles_group<S: ByteSource>(
     particles_from_jagged(&tree.name, names, pt, eta, phi, mass)
 }
 
+#[inline]
+fn passes_kinematic_cuts(pt: f64, eta: f64, min_pt: Option<f64>, max_abs_eta: Option<f64>) -> bool {
+    min_pt.is_none_or(|lo| pt >= lo) && max_abs_eta.is_none_or(|hi| eta.abs() <= hi)
+}
+
+fn filter_particles_with_selection(
+    particles: OwnedParticles<f64>,
+    min_pt: Option<f64>,
+    max_abs_eta: Option<f64>,
+    max_count: Option<usize>,
+) -> OwnedParticles<f64> {
+    if min_pt.is_none() && max_abs_eta.is_none() && max_count.is_none() {
+        return particles;
+    }
+    let n_events = particles.events();
+    let mut offsets = Vec::with_capacity(n_events + 1);
+    let mut pt = Vec::with_capacity(particles.len());
+    let mut eta = Vec::with_capacity(particles.len());
+    let mut phi = Vec::with_capacity(particles.len());
+    let mut mass = Vec::with_capacity(particles.len());
+    let mut scratch: Vec<(f64, f64, f64, f64)> = Vec::new();
+    offsets.push(0);
+
+    let view = particles.as_view();
+    let mv = view.mass();
+    for ev in 0..n_events {
+        scratch.clear();
+        let e_pt = view.pt().event(ev);
+        let e_eta = view.eta().event(ev);
+        let e_phi = view.phi().event(ev);
+        let e_m = mv.map(|m| m.event(ev));
+        for i in 0..e_pt.len() {
+            if passes_kinematic_cuts(e_pt[i], e_eta[i], min_pt, max_abs_eta) {
+                scratch.push((e_pt[i], e_eta[i], e_phi[i], e_m.map_or(0.0, |ms| ms[i])));
+            }
+        }
+        if let Some(cap) = max_count {
+            scratch.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if scratch.len() > cap {
+                scratch.truncate(cap);
+            }
+        }
+        for &(p, e, ph, m) in &scratch {
+            pt.push(p);
+            eta.push(e);
+            phi.push(ph);
+            mass.push(m);
+        }
+        offsets.push(pt.len());
+    }
+
+    OwnedParticles {
+        offsets,
+        pt,
+        eta,
+        phi,
+        mass: Some(mass),
+    }
+}
+
 fn merge_particles_by_pt_desc(
     left: &OwnedParticles<f64>,
     right: &OwnedParticles<f64>,
+    min_pt: Option<f64>,
+    max_abs_eta: Option<f64>,
+    max_count: Option<usize>,
 ) -> Result<OwnedParticles<f64>, RjrError> {
     let n_events = left.events();
     if right.events() != n_events {
@@ -719,16 +993,25 @@ fn merge_particles_by_pt_desc(
         let l_phi = lv.phi().event(ev);
         let l_m = lm.map(|m| m.event(ev));
         for i in 0..l_pt.len() {
-            scratch.push((l_pt[i], l_eta[i], l_phi[i], l_m.map_or(0.0, |ms| ms[i])));
+            if passes_kinematic_cuts(l_pt[i], l_eta[i], min_pt, max_abs_eta) {
+                scratch.push((l_pt[i], l_eta[i], l_phi[i], l_m.map_or(0.0, |ms| ms[i])));
+            }
         }
         let r_pt = rv.pt().event(ev);
         let r_eta = rv.eta().event(ev);
         let r_phi = rv.phi().event(ev);
         let r_m = rm.map(|m| m.event(ev));
         for i in 0..r_pt.len() {
-            scratch.push((r_pt[i], r_eta[i], r_phi[i], r_m.map_or(0.0, |ms| ms[i])));
+            if passes_kinematic_cuts(r_pt[i], r_eta[i], min_pt, max_abs_eta) {
+                scratch.push((r_pt[i], r_eta[i], r_phi[i], r_m.map_or(0.0, |ms| ms[i])));
+            }
         }
         scratch.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if let Some(cap) = max_count {
+            if scratch.len() > cap {
+                scratch.truncate(cap);
+            }
+        }
         for &(p, e, ph, m) in &scratch {
             pt.push(p);
             eta.push(e);
@@ -747,71 +1030,13 @@ fn merge_particles_by_pt_desc(
     })
 }
 
-fn read_reference_from_tree<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    first: i64,
-    last: i64,
-    entries: usize,
-) -> Result<NtupleRjrReference, RjrError> {
-    Ok(NtupleRjrReference {
-        entries,
-        pt_isr: read_opt_flat_f64(file, tree, "PTISR", first, last)?,
-        r_isr: read_opt_flat_f64(file, tree, "RISR", first, last)?,
-        m_perp: read_opt_flat_f64(file, tree, "Mperp", first, last)?,
-        gamma_t: read_opt_flat_f64(file, tree, "gammaT", first, last)?,
-        pt_cm: read_opt_flat_f64(file, tree, "PTCM", first, last)?,
-        pz_cm: read_opt_flat_f64(file, tree, "PzCM", first, last)?,
-        dphi_cm_i: read_opt_flat_f64(file, tree, "dphiCMI", first, last)?,
-        dphi_met_v: read_opt_flat_f64(file, tree, "dphiMET_V", first, last)?,
-        lephad_e_ratio: read_opt_flat_f64(file, tree, "lephad_E_ratio", first, last)?,
-        lead_sjet_pt45: read_opt_flat_bool(file, tree, "leadSjet_Pt45", first, last)?,
-
-        n_jet_isr: read_opt_flat_i32(file, tree, "Njet_ISR", first, last)?,
-        n_jet_s: read_opt_flat_i32(file, tree, "Njet_S", first, last)?,
-        n_jet_a: read_opt_flat_i32(file, tree, "Njet_a", first, last)?,
-        n_jet_b: read_opt_flat_i32(file, tree, "Njet_b", first, last)?,
-        n_bjet_isr: read_opt_flat_i32(file, tree, "Nbjet_ISR", first, last)?,
-        n_bjet_s: read_opt_flat_i32(file, tree, "Nbjet_S", first, last)?,
-        n_bjet_a: read_opt_flat_i32(file, tree, "Nbjet_a", first, last)?,
-        n_bjet_b: read_opt_flat_i32(file, tree, "Nbjet_b", first, last)?,
-        n_lep_s: read_opt_flat_i32(file, tree, "Nlep_S", first, last)?,
-        n_lep_a: read_opt_flat_i32(file, tree, "Nlep_a", first, last)?,
-        n_lep_b: read_opt_flat_i32(file, tree, "Nlep_b", first, last)?,
-
-        index_jet_isr: read_opt_jagged_i32(file, tree, "index_jet_ISR", first, last)?,
-        index_jet_s: read_opt_jagged_i32(file, tree, "index_jet_S", first, last)?,
-        index_jet_a: read_opt_jagged_i32(file, tree, "index_jet_a", first, last)?,
-        index_jet_b: read_opt_jagged_i32(file, tree, "index_jet_b", first, last)?,
-        index_lep_s: read_opt_jagged_i32(file, tree, "index_lep_S", first, last)?,
-        index_lep_a: read_opt_jagged_i32(file, tree, "index_lep_a", first, last)?,
-        index_lep_b: read_opt_jagged_i32(file, tree, "index_lep_b", first, last)?,
-
-        pt_isr_lep: read_opt_flat_f64(file, tree, "PTISR_LEP", first, last)?,
-        r_isr_lep: read_opt_flat_f64(file, tree, "RISR_LEP", first, last)?,
-        m_perp_lep: read_opt_flat_f64(file, tree, "Mperp_LEP", first, last)?,
-        gamma_t_lep: read_opt_flat_f64(file, tree, "gammaT_LEP", first, last)?,
-        pt_cm_lep: read_opt_flat_f64(file, tree, "PTCM_LEP", first, last)?,
-        pz_cm_lep: read_opt_flat_f64(file, tree, "PzCM_LEP", first, last)?,
-        dphi_cm_i_lep: read_opt_flat_f64(file, tree, "dphiCMI_LEP", first, last)?,
-        dphi_met_v_lep: read_opt_flat_f64(file, tree, "dphiMET_V_LEP", first, last)?,
-        m_s_lep: read_opt_flat_f64(file, tree, "MS_LEP", first, last)?,
-        m_pa_lep: read_opt_flat_f64(file, tree, "MPa_LEP", first, last)?,
-        m_pb_lep: read_opt_flat_f64(file, tree, "MPb_LEP", first, last)?,
-        m_va_lep: read_opt_flat_f64(file, tree, "MVa_LEP", first, last)?,
-        m_vb_lep: read_opt_flat_f64(file, tree, "MVb_LEP", first, last)?,
-        m_a_ratio_lep: read_opt_flat_f64(file, tree, "MaRatio_LEP", first, last)?,
-        m_b_ratio_lep: read_opt_flat_f64(file, tree, "MbRatio_LEP", first, last)?,
-        m_qv_lep: read_opt_flat_f64(file, tree, "MQV_LEP", first, last)?,
-        gamma_v_lep: read_opt_flat_f64(file, tree, "gammaV_LEP", first, last)?,
-        m_perp0_lep: read_opt_flat_f64(file, tree, "Mperp0_LEP", first, last)?,
-        gamma_t0_lep: read_opt_flat_f64(file, tree, "gammaT0_LEP", first, last)?,
-
-        n_lep_a_lep: read_opt_flat_i32(file, tree, "Nlep_a_LEP", first, last)?,
-        n_lep_b_lep: read_opt_flat_i32(file, tree, "Nlep_b_LEP", first, last)?,
-        index_lep_a_lep: read_opt_jagged_i32(file, tree, "index_lep_a_LEP", first, last)?,
-        index_lep_b_lep: read_opt_jagged_i32(file, tree, "index_lep_b_LEP", first, last)?,
-    })
+fn decode_optional_reference(
+    result: Result<NtupleRjrReference, RjrError>,
+) -> (Option<NtupleRjrReference>, Option<RjrError>) {
+    match result {
+        Ok(ref_cols) => (ref_cols.has_any().then_some(ref_cols), None),
+        Err(err) => (None, Some(err)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -825,6 +1050,7 @@ fn assemble_nanoaod_batch(
     mu_vals: [&Values; 4],
     met_pt_vals: &Values,
     met_phi_vals: &Values,
+    selection: NanoAodSelection,
 ) -> Result<NtupleEventBatch, RjrError> {
     check_flat("run", run_vals)?;
     check_flat("luminosityBlock", lumi_vals)?;
@@ -839,7 +1065,7 @@ fn assemble_nanoaod_batch(
     let met_phi = decode_f64_values("MET_phi", met_phi_vals)?;
 
     let jet_names = ["Jet_pt", "Jet_eta", "Jet_phi", "Jet_mass"];
-    let jets = particles_from_jagged(
+    let raw_jets = particles_from_jagged(
         tree_name,
         jet_names,
         decode_jagged_f64_values(jet_names[0], jet_vals[0])?,
@@ -847,6 +1073,12 @@ fn assemble_nanoaod_batch(
         decode_jagged_f64_values(jet_names[2], jet_vals[2])?,
         decode_jagged_f64_values(jet_names[3], jet_vals[3])?,
     )?;
+    let jets = filter_particles_with_selection(
+        raw_jets,
+        selection.min_jet_pt,
+        selection.max_jet_abs_eta,
+        selection.max_jets,
+    );
 
     let ele_names = [
         "Electron_pt",
@@ -873,7 +1105,13 @@ fn assemble_nanoaod_batch(
         decode_jagged_f64_values(mu_names[3], mu_vals[3])?,
     )?;
 
-    let leptons = merge_particles_by_pt_desc(&electrons, &muons)?;
+    let leptons = merge_particles_by_pt_desc(
+        &electrons,
+        &muons,
+        selection.min_lep_pt,
+        selection.max_lep_abs_eta,
+        selection.max_leptons,
+    )?;
     let jet_is_btag = Jagged {
         offsets: jets.offsets.clone(),
         values: vec![false; jets.pt.len()],
@@ -889,6 +1127,7 @@ fn assemble_nanoaod_batch(
         met_pt,
         met_phi,
         reference: None,
+        reference_error: None,
     })
 }
 
@@ -961,8 +1200,9 @@ pub fn read_ntuple_range<S: ByteSource>(
     let met_pt = read_req_flat_f64(file, &tree, "MET", first_i64, last_i64)?;
     let met_phi = read_req_flat_f64(file, &tree, "MET_phi", first_i64, last_i64)?;
 
-    let ref_cols = read_reference_from_tree(file, &tree, first_i64, last_i64, entries)?;
-    let reference = ref_cols.has_any().then_some(ref_cols);
+    let (reference, reference_error) = decode_optional_reference(read_reference_from_tree(
+        file, &tree, first_i64, last_i64, entries,
+    ));
 
     Ok(NtupleEventBatch {
         runnum,
@@ -974,6 +1214,7 @@ pub fn read_ntuple_range<S: ByteSource>(
         met_pt,
         met_phi,
         reference,
+        reference_error,
     })
 }
 
@@ -1082,7 +1323,7 @@ pub fn read_ntuple_reference_file(
 // ---------------------------------------------------------------------------
 
 /// Reads entries `first..last` of a standard CMS NanoAOD `Events` TTree from
-/// an open [`RootFile`].
+/// an open [`RootFile`] with no object-level filtering.
 ///
 /// Reads `run`, `luminosityBlock`, `event`, `Jet_{pt,eta,phi,mass}`,
 /// `Electron_{pt,eta,phi,mass}`, `Muon_{pt,eta,phi,mass}`, and
@@ -1090,6 +1331,16 @@ pub fn read_ntuple_reference_file(
 /// present). Electrons and muons are merged per event and sorted in descending
 /// $p_T$ order. `jet_is_btag` is initialized to all `false` (callers may apply
 /// era-specific b-tagger working points separately).
+///
+/// **Multiplicity note:** Unfiltered NanoAOD events can contain more than
+/// [`MAX_JETS`] jets (or exceed the solver's trial cap), causing fail-fast
+/// solvers to return [`RjrError::InvalidInput`]. Either read with
+/// [`read_nanoaod_range_with_selection`] (for example using
+/// [`NanoAodSelection::default()`], which caps jets at `MAX_JETS` keeping the
+/// highest-$p_T$ objects), or solve the batch with
+/// [`NtupleEventBatch::solve_jets_leps_isr_lenient`] /
+/// `solve_jets_leps_isr_par_lenient` to mark oversized rows invalid without
+/// aborting the file.
 ///
 /// # Errors
 /// Returns [`RjrError::Io`] if a required NanoAOD branch is missing, the range
@@ -1100,6 +1351,24 @@ pub fn read_nanoaod_range<S: ByteSource>(
     tree_name: &str,
     first: u64,
     last: u64,
+) -> Result<NtupleEventBatch, RjrError> {
+    read_nanoaod_range_with_selection(file, tree_name, first, last, NanoAodSelection::unfiltered())
+}
+
+/// Reads entries `first..last` of a standard CMS NanoAOD `Events` TTree from
+/// an open [`RootFile`], applying the object-level kinematic cuts and
+/// multiplicity caps configured in `selection`.
+///
+/// # Errors
+/// Returns [`RjrError::Io`] if a required NanoAOD branch is missing, the range
+/// is invalid, or decoding fails, or [`RjrError::ShapeMismatch`] if companion
+/// jagged offsets disagree.
+pub fn read_nanoaod_range_with_selection<S: ByteSource>(
+    file: &RootFile<S>,
+    tree_name: &str,
+    first: u64,
+    last: u64,
+    selection: NanoAodSelection,
 ) -> Result<NtupleEventBatch, RjrError> {
     let tree = file
         .tree(tree_name)
@@ -1155,15 +1424,37 @@ pub fn read_nanoaod_range<S: ByteSource>(
         [&m_pt, &m_eta, &m_phi, &m_m],
         &met_pt_vals,
         &met_phi_vals,
+        selection,
     )
 }
 
-/// Reads all entries of the `"Events"` TTree from a local CMS NanoAOD `.root` file.
+/// Reads all entries of the `"Events"` TTree from a local CMS NanoAOD `.root`
+/// file without object-level filtering.
+///
+/// Unfiltered NanoAOD events with more than [`MAX_JETS`] jets can either be
+/// filtered upfront using [`read_nanoaod_file_with_selection`] (with
+/// [`NanoAodSelection`]) or solved with
+/// [`NtupleEventBatch::solve_jets_leps_isr_lenient`] /
+/// `solve_jets_leps_isr_par_lenient`, which marks oversized rows invalid
+/// without aborting the file.
 ///
 /// # Errors
 /// Returns [`RjrError::Io`] or [`RjrError::ShapeMismatch`] if opening or
 /// decoding the file fails.
 pub fn read_nanoaod_file(path: impl AsRef<Path>) -> Result<NtupleEventBatch, RjrError> {
+    read_nanoaod_file_with_selection(path, NanoAodSelection::unfiltered())
+}
+
+/// Reads all entries of the `"Events"` TTree from a local CMS NanoAOD `.root`
+/// file, applying the object-level cuts and multiplicity caps in `selection`.
+///
+/// # Errors
+/// Returns [`RjrError::Io`] or [`RjrError::ShapeMismatch`] if opening or
+/// decoding the file fails.
+pub fn read_nanoaod_file_with_selection(
+    path: impl AsRef<Path>,
+    selection: NanoAodSelection,
+) -> Result<NtupleEventBatch, RjrError> {
     let source = LocalFile::open(path.as_ref())
         .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
     let file = RootFile::open(source).map_err(|e| {
@@ -1181,10 +1472,14 @@ pub fn read_nanoaod_file(path: impl AsRef<Path>) -> Result<NtupleEventBatch, Rjr
             tree.entries
         ))
     })?;
-    read_nanoaod_range(&file, "Events", 0, entries)
+    read_nanoaod_range_with_selection(&file, "Events", 0, entries, selection)
 }
 
-/// Reads entries `first..last` of the `"Events"` TTree from a local CMS NanoAOD `.root` file.
+/// Reads entries `first..last` of the `"Events"` TTree from a local CMS NanoAOD
+/// `.root` file without object-level filtering.
+///
+/// See [`read_nanoaod_file`] for handling events with `> MAX_JETS` jets via
+/// [`read_nanoaod_file_range_with_selection`] or lenient solvers.
 ///
 /// # Errors
 /// Returns [`RjrError::Io`] or [`RjrError::ShapeMismatch`] if opening or
@@ -1194,6 +1489,22 @@ pub fn read_nanoaod_file_range(
     first: u64,
     last: u64,
 ) -> Result<NtupleEventBatch, RjrError> {
+    read_nanoaod_file_range_with_selection(path, first, last, NanoAodSelection::unfiltered())
+}
+
+/// Reads entries `first..last` of the `"Events"` TTree from a local CMS NanoAOD
+/// `.root` file, applying the object-level cuts and multiplicity caps in
+/// `selection`.
+///
+/// # Errors
+/// Returns [`RjrError::Io`] or [`RjrError::ShapeMismatch`] if opening or
+/// decoding the file fails.
+pub fn read_nanoaod_file_range_with_selection(
+    path: impl AsRef<Path>,
+    first: u64,
+    last: u64,
+    selection: NanoAodSelection,
+) -> Result<NtupleEventBatch, RjrError> {
     let source = LocalFile::open(path.as_ref())
         .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
     let file = RootFile::open(source).map_err(|e| {
@@ -1202,7 +1513,7 @@ pub fn read_nanoaod_file_range(
             e,
         )
     })?;
-    read_nanoaod_range(&file, "Events", first, last)
+    read_nanoaod_range_with_selection(&file, "Events", first, last, selection)
 }
 
 #[cfg(test)]
@@ -1405,6 +1716,7 @@ mod tests {
             [&m_pt, &m_eta, &m_phi, &m_m],
             &met_pt,
             &met_phi,
+            NanoAodSelection::unfiltered(),
         )
         .unwrap();
 
@@ -1413,6 +1725,7 @@ mod tests {
         assert_eq!(batch.luminum, vec![10, 10, 42]);
         assert_eq!(batch.eventnum, vec![100_001, 100_002, 9_000_000_003]);
         assert!(batch.reference.is_none());
+        assert!(batch.reference_error.is_none());
 
         // Event 0 leptons must be merged and sorted descending by pT: [35.0, 18.0, 12.0].
         assert_eq!(batch.leptons.as_view().pt().event(0), &[35.0, 18.0, 12.0]);
@@ -1426,18 +1739,19 @@ mod tests {
         assert!(t0.pt_isr[1].is_nan());
         assert!(t0.pt_isr[2].is_finite() && t0.pt_isr[2] > 0.0);
 
+        // Event 1 has 0 jets, so t=1 marks it invalid alongside ev 2 (1 lepton).
         let t1 = batch.solve_leps_isr().unwrap();
-        assert_eq!(t1.valid, vec![true, true, false]);
+        assert_eq!(t1.valid, vec![true, false, false]);
         assert!(t1.pt_isr[0].is_finite() && t1.pt_isr[0] > 0.0);
-        assert!(t1.pt_isr[1].is_finite());
+        assert!(t1.pt_isr[1].is_nan());
         assert!(t1.pt_isr[2].is_nan());
 
         #[cfg(feature = "rayon")]
         {
             let t0_par = batch.solve_jets_leps_isr_par().unwrap();
-            assert_eq!(t0_par.valid, t0.valid);
-            assert_eq!(t0_par.pt_isr[0].to_bits(), t0.pt_isr[0].to_bits());
-            assert_eq!(t0_par.r_isr[2].to_bits(), t0.r_isr[2].to_bits());
+            assert_eq!(t0_par, t0);
+            let t1_par = batch.solve_leps_isr_par().unwrap();
+            assert_eq!(t1_par, t1);
         }
     }
 
@@ -1483,8 +1797,413 @@ mod tests {
             [&empty, &empty, &empty, &empty],
             &scalar_f32,
             &scalar_f32,
+            NanoAodSelection::unfiltered(),
         )
         .unwrap_err();
         assert!(matches!(err, RjrError::ShapeMismatch { .. }));
+    }
+
+    #[test]
+    fn reference_has_any_checks_every_optional_field() {
+        let empty = NtupleRjrReference::default();
+        assert!(!empty.has_any());
+
+        // Previously unchecked fields across all categories must return true.
+        let with_m_s_lep = NtupleRjrReference {
+            entries: 1,
+            m_s_lep: Some(vec![125.0]),
+            ..NtupleRjrReference::default()
+        };
+        assert!(with_m_s_lep.has_any());
+
+        let with_n_jet_isr = NtupleRjrReference {
+            entries: 1,
+            n_jet_isr: Some(vec![2]),
+            ..NtupleRjrReference::default()
+        };
+        assert!(with_n_jet_isr.has_any());
+
+        let with_gamma_t0_lep = NtupleRjrReference {
+            entries: 1,
+            gamma_t0_lep: Some(vec![0.75]),
+            ..NtupleRjrReference::default()
+        };
+        assert!(with_gamma_t0_lep.has_any());
+
+        let with_index_lep_b_lep = NtupleRjrReference {
+            entries: 1,
+            index_lep_b_lep: Some(Jagged {
+                offsets: vec![0, 1],
+                values: vec![0],
+            }),
+            ..NtupleRjrReference::default()
+        };
+        assert!(with_index_lep_b_lep.has_any());
+
+        // Also verify in-memory ROOT file with ONLY MS_LEP keeps reference = Some(...).
+        let mut dir = Directory::new();
+        dir.add_tree(WriteTree::new(
+            "Events",
+            vec![("MS_LEP".into(), Column::F64(vec![110.5, 220.25]))],
+        ))
+        .unwrap();
+        let bytes = dir.to_bytes("slim_ref.root", &Options::default()).unwrap();
+        let rf = RootFile::open(MemorySource(bytes)).unwrap();
+        let refs = read_ntuple_reference_range(&rf, "Events", 0, 2).unwrap();
+        assert!(refs.has_any());
+        assert_eq!(refs.m_s_lep.as_deref(), Some(&[110.5, 220.25][..]));
+    }
+
+    #[test]
+    fn decode_i32_supports_i8_u8_bool_and_optional_ref_errors_are_non_fatal() {
+        let i8_vals = Values {
+            kind: Kind::I8,
+            bytes: vec![(-5i8) as u8, 0, 42],
+            counts: None,
+        };
+        assert_eq!(
+            decode_i32_values("b_i8", &i8_vals).unwrap(),
+            vec![-5, 0, 42]
+        );
+
+        let u8_vals = Values {
+            kind: Kind::U8,
+            bytes: vec![0, 1, 200],
+            counts: None,
+        };
+        assert_eq!(
+            decode_i32_values("b_u8", &u8_vals).unwrap(),
+            vec![0, 1, 200]
+        );
+
+        let bool_vals = Values {
+            kind: Kind::Bool,
+            bytes: vec![0, 1, 7],
+            counts: None,
+        };
+        assert_eq!(
+            decode_i32_values("b_bool", &bool_vals).unwrap(),
+            vec![0, 1, 1]
+        );
+
+        // Real in-memory ROOT tree with I8/U8/Bool integer reference branches.
+        let mut dir = Directory::new();
+        dir.add_tree(WriteTree::new(
+            "Events",
+            vec![
+                ("Njet_ISR".into(), Column::U8(vec![1, 3])),
+                ("Njet_S".into(), Column::I8(vec![2, 0])),
+                ("Nbjet_ISR".into(), Column::Bool(vec![false, true])),
+            ],
+        ))
+        .unwrap();
+        let bytes = dir
+            .to_bytes("small_ints.root", &Options::default())
+            .unwrap();
+        let rf = RootFile::open(MemorySource(bytes)).unwrap();
+        let refs = read_ntuple_reference_range(&rf, "Events", 0, 2).unwrap();
+        assert!(refs.has_any());
+        assert_eq!(refs.n_jet_isr.as_deref(), Some(&[1, 3][..]));
+        assert_eq!(refs.n_jet_s.as_deref(), Some(&[2, 0][..]));
+        assert_eq!(refs.n_bjet_isr.as_deref(), Some(&[0, 1][..]));
+
+        // Non-fatal reference error wrapper captures decoding failure without aborting.
+        let mut bad_dir = Directory::new();
+        bad_dir
+            .add_tree(WriteTree::new(
+                "Events",
+                vec![("Njet_ISR".into(), Column::F64(vec![1.5, 2.5]))],
+            ))
+            .unwrap();
+        let bad_bytes = bad_dir
+            .to_bytes("bad_ref.root", &Options::default())
+            .unwrap();
+        let bad_rf = RootFile::open(MemorySource(bad_bytes)).unwrap();
+        let (opt_ref, ref_err) =
+            decode_optional_reference(read_ntuple_reference_range(&bad_rf, "Events", 0, 2));
+        assert!(opt_ref.is_none());
+        assert!(matches!(ref_err, Some(RjrError::Io { .. })));
+    }
+
+    #[test]
+    fn batch_solve_returns_shape_mismatch_without_panicking_on_mutated_fields() {
+        let base = NtupleEventBatch {
+            runnum: vec![1, 1],
+            luminum: vec![1, 1],
+            eventnum: vec![10, 11],
+            jets: OwnedParticles {
+                offsets: vec![0, 2, 4],
+                pt: vec![200.0, 50.0, 180.0, 45.0],
+                eta: vec![0.2, -0.5, 0.1, 0.6],
+                phi: vec![0.1, -2.5, 0.2, -2.7],
+                mass: Some(vec![10.0, 5.0, 9.0, 4.0]),
+            },
+            jet_is_btag: Jagged {
+                offsets: vec![0, 2, 4],
+                values: vec![false, true, false, false],
+            },
+            leptons: OwnedParticles {
+                offsets: vec![0, 2, 4],
+                pt: vec![30.0, 18.0, 25.0, 15.0],
+                eta: vec![-0.1, 0.4, 0.2, -0.3],
+                phi: vec![-2.8, -2.1, -2.9, -2.0],
+                mass: Some(vec![0.10566; 4]),
+            },
+            met_pt: vec![230.0, 210.0],
+            met_phi: vec![-2.95, -2.9],
+            reference: None,
+            reference_error: None,
+        };
+
+        // 1. Mutated met_pt length -> Err(ShapeMismatch), no panic.
+        let mut bad_met = base.clone();
+        bad_met.met_pt.pop();
+        assert!(matches!(
+            bad_met.solve_jets_leps_isr(),
+            Err(RjrError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            bad_met.solve_jets_leps_isr_lenient(),
+            Err(RjrError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            bad_met.solve_leps_isr(),
+            Err(RjrError::ShapeMismatch { .. })
+        ));
+
+        // 2. Mutated jets.pt (inconsistent with jets.offsets / jets.eta) -> Err(ShapeMismatch), no panic!
+        let mut bad_jets = base.clone();
+        bad_jets.jets.pt.pop();
+        assert!(matches!(
+            bad_jets.solve_jets_leps_isr(),
+            Err(RjrError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            bad_jets.solve_leps_isr(),
+            Err(RjrError::ShapeMismatch { .. })
+        ));
+
+        // 3. Mutated jet_is_btag values -> Err(ShapeMismatch), no panic!
+        let mut bad_btag = base.clone();
+        bad_btag.jet_is_btag.values.pop();
+        assert!(matches!(
+            bad_btag.solve_jets_leps_isr(),
+            Err(RjrError::ShapeMismatch { .. })
+        ));
+
+        #[cfg(feature = "rayon")]
+        {
+            assert!(matches!(
+                bad_jets.solve_jets_leps_isr_par(),
+                Err(RjrError::ShapeMismatch { .. })
+            ));
+            assert!(matches!(
+                bad_jets.solve_jets_leps_isr_par_lenient(),
+                Err(RjrError::ShapeMismatch { .. })
+            ));
+            assert!(matches!(
+                bad_met.solve_leps_isr_par(),
+                Err(RjrError::ShapeMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn nanoaod_selection_filters_kinematics_and_caps_multiplicity() {
+        // 1 event with 24 jets (unsorted pT including soft and forward jets) and 4 leptons.
+        let n_jets = 24usize;
+        let mut raw_j_pt = Vec::with_capacity(n_jets);
+        let mut raw_j_eta = Vec::with_capacity(n_jets);
+        let mut raw_j_phi = Vec::with_capacity(n_jets);
+        let mut raw_j_m = Vec::with_capacity(n_jets);
+        for i in 0..n_jets {
+            // Put one high-pT forward jet (eta = 3.5) and several soft jets (pT < 30).
+            let pt = if i == 0 {
+                12.0_f32
+            } else if i == 1 {
+                350.0_f32
+            } else {
+                25.0_f32 + (i as f32) * 10.0
+            };
+            let eta = if i == 1 {
+                3.5_f32
+            } else {
+                -1.0_f32 + 0.08 * (i as f32)
+            };
+            raw_j_pt.push(pt);
+            raw_j_eta.push(eta);
+            raw_j_phi.push(-2.5 + 0.2 * (i as f32));
+            raw_j_m.push(6.0);
+        }
+
+        let run = Values {
+            kind: Kind::U32,
+            bytes: le_u32(&[1]),
+            counts: None,
+        };
+        let lumi = Values {
+            kind: Kind::U32,
+            bytes: le_u32(&[1]),
+            counts: None,
+        };
+        let event = Values {
+            kind: Kind::U64,
+            bytes: le_u64(&[42]),
+            counts: None,
+        };
+        let j_counts = Some(vec![n_jets]);
+        let j_pt = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&raw_j_pt),
+            counts: j_counts.clone(),
+        };
+        let j_eta = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&raw_j_eta),
+            counts: j_counts.clone(),
+        };
+        let j_phi = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&raw_j_phi),
+            counts: j_counts.clone(),
+        };
+        let j_m = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&raw_j_m),
+            counts: j_counts,
+        };
+
+        let e_counts = Some(vec![2]);
+        let e_pt = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[8.0, 42.0]),
+            counts: e_counts.clone(),
+        };
+        let e_eta = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[0.2, 2.8]),
+            counts: e_counts.clone(),
+        };
+        let e_phi = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[0.5, -1.5]),
+            counts: e_counts.clone(),
+        };
+        let e_m = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[0.000511, 0.000511]),
+            counts: e_counts,
+        };
+
+        let m_counts = Some(vec![2]);
+        let m_pt = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[55.0, 22.0]),
+            counts: m_counts.clone(),
+        };
+        let m_eta = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[-0.4, 0.9]),
+            counts: m_counts.clone(),
+        };
+        let m_phi = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[-2.8, -2.1]),
+            counts: m_counts.clone(),
+        };
+        let m_m = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[0.10566, 0.10566]),
+            counts: m_counts,
+        };
+
+        let met_pt = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[280.0]),
+            counts: None,
+        };
+        let met_phi = Values {
+            kind: Kind::F32,
+            bytes: le_f32(&[-3.0]),
+            counts: None,
+        };
+
+        // Unfiltered batch has 24 jets -> fail-fast rejects (> MAX_JETS), lenient marks invalid.
+        let unfiltered = assemble_nanoaod_batch(
+            "Events",
+            &run,
+            &lumi,
+            &event,
+            [&j_pt, &j_eta, &j_phi, &j_m],
+            [&e_pt, &e_eta, &e_phi, &e_m],
+            [&m_pt, &m_eta, &m_phi, &m_m],
+            &met_pt,
+            &met_phi,
+            NanoAodSelection::unfiltered(),
+        )
+        .unwrap();
+        assert_eq!(unfiltered.jets.as_view().pt().event(0).len(), 24);
+        assert!(matches!(
+            unfiltered.solve_jets_leps_isr(),
+            Err(RjrError::InvalidInput { .. })
+        ));
+        let len_out = unfiltered.solve_jets_leps_isr_lenient().unwrap();
+        assert_eq!(len_out.valid, vec![false]);
+
+        // Default selection caps jets at MAX_JETS (20) keeping top-pT descending.
+        let default_sel = assemble_nanoaod_batch(
+            "Events",
+            &run,
+            &lumi,
+            &event,
+            [&j_pt, &j_eta, &j_phi, &j_m],
+            [&e_pt, &e_eta, &e_phi, &e_m],
+            [&m_pt, &m_eta, &m_phi, &m_m],
+            &met_pt,
+            &met_phi,
+            NanoAodSelection::default(),
+        )
+        .unwrap();
+        let def_pts = default_sel.jets.as_view().pt().event(0);
+        assert_eq!(def_pts.len(), MAX_JETS);
+        assert_eq!(def_pts[0], 350.0);
+        assert!(def_pts.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(default_sel.jet_is_btag.event(0).len(), MAX_JETS);
+
+        // Kinematic + multiplicity selection keeps only central jets >= 30 GeV capped at 6
+        // and central leptons >= 10 GeV capped at 2.
+        let sel = NanoAodSelection {
+            min_jet_pt: Some(30.0),
+            max_jet_abs_eta: Some(2.4),
+            max_jets: Some(6),
+            min_lep_pt: Some(10.0),
+            max_lep_abs_eta: Some(2.5),
+            max_leptons: Some(2),
+        };
+        let filtered = assemble_nanoaod_batch(
+            "Events",
+            &run,
+            &lumi,
+            &event,
+            [&j_pt, &j_eta, &j_phi, &j_m],
+            [&e_pt, &e_eta, &e_phi, &e_m],
+            [&m_pt, &m_eta, &m_phi, &m_m],
+            &met_pt,
+            &met_phi,
+            sel,
+        )
+        .unwrap();
+        let kept_j_pt = filtered.jets.as_view().pt().event(0);
+        let kept_j_eta = filtered.jets.as_view().eta().event(0);
+        assert_eq!(kept_j_pt.len(), 6);
+        assert!(kept_j_pt.iter().all(|&p| p >= 30.0));
+        assert!(kept_j_eta.iter().all(|&e| e.abs() <= 2.4));
+        // Forward 350 GeV jet was excluded, so leading kept jet is i=23 -> 255 GeV.
+        assert_eq!(kept_j_pt[0], 255.0);
+        assert_eq!(filtered.leptons.as_view().pt().event(0), &[55.0, 22.0]);
+
+        let solved = filtered.solve_jets_leps_isr().unwrap();
+        assert_eq!(solved.valid, vec![true]);
+        assert!(solved.pt_isr[0].is_finite());
     }
 }
