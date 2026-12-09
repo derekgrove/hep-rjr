@@ -315,8 +315,8 @@ mod validator {
         let mut t0_rows = Vec::with_capacity(n_total);
         let mut t0_merged_skipped = 0usize;
         let mut t0_empty_ref_skipped = 0usize;
-        for ev in 0..n_total {
-            if !t0.valid[ev] {
+        for (ev, &is_valid) in t0.valid.iter().enumerate().take(n_total) {
+            if !is_valid {
                 continue;
             }
             if let (Some(ref_isr), Some(ref_s)) =
