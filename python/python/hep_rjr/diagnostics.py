@@ -2612,7 +2612,11 @@ def candidate_sensitivity(
         if _trace_n_recorded_candidates(trace) <= rank:
             continue
         win = trace.observables()
-        alt = trace.select_candidate(rank).observables()
+        try:
+            alt = trace.select_candidate(rank).observables()
+        except ValueError:
+            # Skip non-viable runner-up partitions (e.g. 0-lepton all-ISR partition leaving S empty).
+            continue
         if math.isfinite(win.r_isr) and math.isfinite(alt.r_isr):
             d_risr_list.append(float(alt.r_isr - win.r_isr))
         if (

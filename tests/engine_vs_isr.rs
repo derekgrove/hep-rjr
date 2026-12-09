@@ -705,18 +705,7 @@ fn engine_vs_isr_t0_synthetic_stress_suite() {
     );
 }
 
-fn assert_t1_close(got: f64, want: f64, label: &str) {
-    if got.is_nan() && want.is_nan() {
-        return;
-    }
-    let err = (got - want).abs();
-    assert!(
-        err <= 1e-11_f64.max(1e-12 * want.abs()),
-        "{label}: engine vs isr t=1 diff={err:.3e} got={got:.17e} want={want:.17e}"
-    );
-}
-
-fn extract_engine_t1_and_compare(
+fn extract_engine_t1_and_compare_bit_exact(
     label: &str,
     solved: &SolvedTree,
     h: &LepsIsrHandles,
@@ -742,6 +731,8 @@ fn extract_engine_t1_and_compare(
     }
     assert_eq!(idx_a, cas.index_lep_a, "{label} index_lep_a");
     assert_eq!(idx_b, cas.index_lep_b, "{label} index_lep_b");
+    assert_eq!(idx_a.len(), cas.n_lep_a, "{label} Nlep_a_LEP");
+    assert_eq!(idx_b.len(), cas.n_lep_b, "{label} Nlep_b_LEP");
 
     let cm_lab = solved.four_vector(h.cm).unwrap();
     let vp_s_cm = solved.four_vector_in(h.s, h.cm).unwrap();
@@ -750,16 +741,16 @@ fn extract_engine_t1_and_compare(
         + solved.four_vector_in(h.x1b, h.cm).unwrap())
     .vect();
 
-    assert_t1_close(cm_lab.pt(), cas.pt_cm, &format!("{label} PTCM_LEP"));
-    assert_t1_close(cm_lab.pz, cas.pz_cm, &format!("{label} PzCM_LEP"));
-    assert_t1_close(
+    assert_bits_eq(cm_lab.pt(), cas.pt_cm, &format!("{label} PTCM_LEP"));
+    assert_bits_eq(cm_lab.pz, cas.pz_cm, &format!("{label} PzCM_LEP"));
+    assert_bits_eq(
         solved
             .delta_phi_boost_visible(h.cm, Vec3::Z_AXIS, h.lab)
             .unwrap(),
         cas.dphi_cm_i,
         &format!("{label} dphiCMI_LEP"),
     );
-    assert_t1_close(
+    assert_bits_eq(
         solved
             .visible_four_vector(h.s)
             .unwrap()
@@ -768,13 +759,13 @@ fn extract_engine_t1_and_compare(
         cas.dphi_met_v,
         &format!("{label} dphiMET_V_LEP"),
     );
-    assert_t1_close(v_p_isr.perp(), cas.pt_isr, &format!("{label} PTISR_LEP"));
-    assert_t1_close(
+    assert_bits_eq(v_p_isr.perp(), cas.pt_isr, &format!("{label} PTISR_LEP"));
+    assert_bits_eq(
         v_p_inv.dot(v_p_isr.unit()).abs() / v_p_isr.mag(),
         cas.r_isr,
         &format!("{label} RISR_LEP"),
     );
-    assert_t1_close(
+    assert_bits_eq(
         solved.four_vector(h.s).unwrap().m(),
         cas.m_s,
         &format!("{label} MS_LEP"),
@@ -796,32 +787,30 @@ fn extract_engine_t1_and_compare(
         m_va = (la_lab + lb_lab).m();
         m_pa = (x2a_lab + x2b_lab).m();
     }
-    assert_t1_close(m_pa, cas.m_pa, &format!("{label} MPa_LEP"));
-    assert_t1_close(m_pb, cas.m_pb, &format!("{label} MPb_LEP"));
-    // Single-electron M = sqrt(E^2 - p^2) can flip sign around ~1e-6 GeV from 1-ULP InvEta sum order.
-    assert!(
-        (m_va - cas.m_va).abs() <= 1e-5_f64.max(1e-11 * cas.m_va.abs()),
-        "{label} MVa_LEP: got={m_va:.15e} want={:.15e}",
-        cas.m_va
-    );
-    assert!(
-        (m_vb - cas.m_vb).abs() <= 1e-5_f64.max(1e-11 * cas.m_vb.abs()),
-        "{label} MVb_LEP: got={m_vb:.15e} want={:.15e}",
-        cas.m_vb
-    );
-    assert!(
-        (m_va / m_pa - cas.m_a_ratio).abs() <= 1e-5_f64.max(1e-11 * cas.m_a_ratio.abs()),
-        "{label} MaRatio_LEP"
-    );
-    assert!(
-        (m_vb / m_pb - cas.m_b_ratio).abs() <= 1e-5_f64.max(1e-11 * cas.m_b_ratio.abs()),
-        "{label} MbRatio_LEP"
-    );
+    assert_bits_eq(m_pa, cas.m_pa, &format!("{label} MPa_LEP"));
+    assert_bits_eq(m_pb, cas.m_pb, &format!("{label} MPb_LEP"));
+    assert_bits_eq(m_va, cas.m_va, &format!("{label} MVa_LEP"));
+    assert_bits_eq(m_vb, cas.m_vb, &format!("{label} MVb_LEP"));
+    assert_bits_eq(m_va / m_pa, cas.m_a_ratio, &format!("{label} MaRatio_LEP"));
+    assert_bits_eq(m_vb / m_pb, cas.m_b_ratio, &format!("{label} MbRatio_LEP"));
 
     let la_s = solved.four_vector_in(h.la, h.s).unwrap();
     let lb_s = solved.four_vector_in(h.lb, h.s).unwrap();
     let ia_s = solved.four_vector_in(h.x1a, h.s).unwrap();
     let ib_s = solved.four_vector_in(h.x1b, h.s).unwrap();
+
+    let ia_s0 = FourVector::from_pt_eta_phi_m(ia_s.pt(), ia_s.eta(), ia_s.phi(), 0.0);
+    let ib_s0 = FourVector::from_pt_eta_phi_m(ib_s.pt(), ib_s.eta(), ib_s.phi(), 0.0);
+    let la_s0 = FourVector::from_pt_eta_phi_m(la_s.pt(), la_s.eta(), la_s.phi(), 0.0);
+    let lb_s0 = FourVector::from_pt_eta_phi_m(lb_s.pt(), lb_s.eta(), lb_s.phi(), 0.0);
+    let m_s_s0 = (ia_s0 + ib_s0 + la_s0 + lb_s0).m();
+    let m_la_mass = solved.mass(h.la).unwrap();
+    let m_lb_mass = solved.mass(h.lb).unwrap();
+    let m_qv = ((m_la_mass * m_la_mass + m_lb_mass * m_lb_mass) / 2.0).sqrt();
+    let gamma_v = 2.0 * m_qv / m_s_s0;
+    assert_bits_eq(m_qv, cas.m_qv, &format!("{label} MQV_LEP"));
+    assert_bits_eq(gamma_v, cas.gamma_v, &format!("{label} gammaV_LEP"));
+
     let (mut vp_la, mut vp_lb, mut vp_ia, mut vp_ib) = if b_side_is_a {
         (lb_s, la_s, ib_s, ia_s)
     } else {
@@ -842,8 +831,21 @@ fn extract_engine_t1_and_compare(
     };
     let m_perp = (ma * ma + mb * mb).sqrt() / 2.0_f64.sqrt();
     let gamma_t = 2.0 * m_perp / ((ma * ma + px2 * px2).sqrt() + (mb * mb + px2 * px2).sqrt());
-    assert_t1_close(m_perp, cas.m_perp, &format!("{label} Mperp_LEP"));
-    assert_t1_close(gamma_t, cas.gamma_t, &format!("{label} gammaT_LEP"));
+    assert_bits_eq(m_perp, cas.m_perp, &format!("{label} Mperp_LEP"));
+    assert_bits_eq(gamma_t, cas.gamma_t, &format!("{label} gammaT_LEP"));
+
+    let vp_la0 = FourVector::from_pt_eta_phi_m(vp_la.pt(), vp_la.eta(), vp_la.phi(), 0.0);
+    let vp_lb0 = FourVector::from_pt_eta_phi_m(vp_lb.pt(), vp_lb.eta(), vp_lb.phi(), 0.0);
+    let vp_ia0 = FourVector::from_pt_eta_phi_m(vp_ia.pt(), vp_ia.eta(), vp_ia.phi(), 0.0);
+    let vp_ib0 = FourVector::from_pt_eta_phi_m(vp_ib.pt(), vp_ib.eta(), vp_ib.phi(), 0.0);
+    let px20 = (vp_la0 + vp_ia0).p();
+    let ma0 = (vp_la0 + vp_ia0).m();
+    let mb0 = (vp_lb0 + vp_ib0).m();
+    let m_perp0 = (ma0 * ma0 + mb0 * mb0).sqrt() / 2.0_f64.sqrt();
+    let gamma_t0 =
+        2.0 * m_perp0 / ((ma0 * ma0 + px20 * px20).sqrt() + (mb0 * mb0 + px20 * px20).sqrt());
+    assert_bits_eq(m_perp0, cas.m_perp0, &format!("{label} Mperp0_LEP"));
+    assert_bits_eq(gamma_t0, cas.gamma_t0, &format!("{label} gammaT0_LEP"));
 }
 
 #[test]
@@ -869,12 +871,90 @@ fn engine_vs_isr_t1_lep_all_19_golden() {
 
         let solved = tree.analyze(&ev).unwrap();
         let cas = fast.solve(input).unwrap();
-        extract_engine_t1_and_compare(id, &solved, &h, input.met, input.leptons.len(), &cas);
+        extract_engine_t1_and_compare_bit_exact(
+            id,
+            &solved,
+            &h,
+            input.met,
+            input.leptons.len(),
+            &cas,
+        );
         tested += 1;
     }
 
     assert_eq!(tested, 19);
-    eprintln!("[engine_vs_isr t=1 Leps_ISR] 19/19 golden events: exact indices & <= 1e-11 across all 19 LEP observables");
+    eprintln!("[engine_vs_isr t=1 Leps_ISR] 19/19 golden events: 0 ULP bit-exact across all 19 LEP observables + indices");
+}
+
+#[test]
+fn engine_vs_isr_t1_lep_random_300_bit_exact() {
+    let (tree, h) = LabTree::leps_isr();
+    let mut ws = tree.new_workspace();
+    let mut fast = leps_isr::LepsIsrSolver::new();
+
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut next_f64 = || (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+
+    for ev_idx in 0..300usize {
+        let nj = 1 + (ev_idx % 6);
+        let nl = 2 + ((ev_idx / 6) % 5);
+
+        let mut jets = Vec::with_capacity(nj);
+        for _ in 0..nj {
+            let pt = 25.0 + 380.0 * next_f64();
+            let eta = 4.6 * next_f64() - 2.3;
+            let phi = core::f64::consts::TAU * next_f64() - core::f64::consts::PI;
+            let m = 2.0 + 28.0 * next_f64();
+            jets.push(FourVector::from_pt_eta_phi_m(pt, eta, phi, m));
+        }
+
+        let mut leptons = Vec::with_capacity(nl);
+        for l_idx in 0..nl {
+            let pt = 8.0 + 110.0 * next_f64();
+            let eta = 4.4 * next_f64() - 2.2;
+            let phi = core::f64::consts::TAU * next_f64() - core::f64::consts::PI;
+            let m = match (ev_idx + l_idx) % 3 {
+                0 => 0.105_658_375_5,
+                1 => 0.000_510_998_95,
+                _ => 0.0,
+            };
+            leptons.push(FourVector::from_pt_eta_phi_m(pt, eta, phi, m));
+        }
+
+        let met_pt = 15.0 + 450.0 * next_f64();
+        let met_phi = core::f64::consts::TAU * next_f64() - core::f64::consts::PI;
+        let met = Vec3::from_pt_phi(met_pt, met_phi);
+
+        let mut tlv_isr = FourVector::ZERO;
+        for &j in &jets {
+            tlv_isr += FourVector::from_pt_eta_phi_m(j.pt(), j.eta(), j.phi(), clamp_nonneg(j.m()));
+        }
+
+        let mut ev = EventData::new();
+        ev.set_visible(h.isr, tlv_isr)
+            .set_combinatoric(h.comb_l, &leptons)
+            .set_invisible_met(h.inv, met);
+
+        let solved = tree.analyze_with(&mut ws, &ev).unwrap();
+        let input = EventInput::new(jets, leptons, met);
+        let cas = fast.solve(&input).unwrap();
+        extract_engine_t1_and_compare_bit_exact(
+            &format!("rand_t1[{ev_idx}:nj={nj},nl={nl}]"),
+            &solved,
+            &h,
+            met,
+            nl,
+            &cas,
+        );
+    }
+
+    eprintln!("[engine_vs_isr t=1 Leps_ISR stress] 300/300 random events (1-6 jets, 2-6 leptons): 0 ULP bit-exact across all 19 observables + indices");
 }
 
 #[test]

@@ -1,6 +1,14 @@
 {
   "schema": "hep-rjr.golden.v1",
   "description": "Curated offline deterministic Recursive Jigsaw Reconstruction (RJR) reference events for verifying RestFrames numerical parity across 1-10 jets, 2-5 leptons, hemisphere mass ties, near-tie relabelings, and SelfAssembling subtrees.",
+  "provenance": {
+    "oracle": "RestFrames v1.0.0",
+    "root_version": "6.38.04",
+    "cartesian_events": 12,
+    "cylindrical_events": 19,
+    "total_events": 31,
+    "floating_point_note": "The 12 Cartesian events record 17-digit RestFrames v1.0.0 oracle outputs compared bit-for-bit (0 ULP) on algebraic observables (PTCM, PzCM, PTISR, RISR, Mperp, gammaT, lephad_E_ratio) and within 1e-14 rad on angles (dphiCMI, dphiMET_V). The 19 cylindrical (pt, eta, phi, m) CMS events are compared within 1e-7. Across independent C++ builds, compiler FMA contraction flags (e.g. -ffp-contract=off vs default arm64/x86_64 FMA contraction) can shift ill-conditioned observables (Mperp, gammaT, dphiCMI) by ~1e-9 to 4e-8 relative."
+  },
   "count": 31,
   "events": [
     {

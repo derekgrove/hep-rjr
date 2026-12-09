@@ -2,7 +2,7 @@
 
 [package]
 name = "hep-rjr-py"
-version = "0.2.0"
+version = "0.3.0"
 description = "Python bindings for hep-rjr: fast, deterministic, inspectable Recursive Jigsaw Reconstruction (RJR) for NumPy, Awkward Array, and PyArrow."
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://github.com/derekgrove/hep-rjr"

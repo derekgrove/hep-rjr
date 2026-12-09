@@ -178,10 +178,11 @@ def _make_synthetic_sample(
         parallel=True,
     )
 
+    valid_flags = np.asarray(res.valid, dtype=bool)
     traces = [
         hep_rjr.trace_jets_leps_isr(ev_j, ev_l, ev_m)
-        for ev_j, ev_l, ev_m in event_tuples
-        if len(ev_j) > 0
+        for (ev_j, ev_l, ev_m), is_valid in zip(event_tuples, valid_flags)
+        if is_valid
     ]
     return res, traces, event_tuples
 
@@ -241,7 +242,12 @@ class TestDiagnosticsLazyImport(unittest.TestCase):
             self.assertIsNotNone(tr.runner_up_margin)
             self.assertGreaterEqual(tr.runner_up_margin, 0.0)
 
-        one_jet = hep_rjr.trace_jets_leps_isr([(220.0, 0.3, 0.5, 12.0)], [], (180.0, -2.6))
+        one_jet = hep_rjr.trace_jets_leps_isr(
+            [(220.0, 0.3, 0.5, 12.0)],
+            [(40.0, 0.2, 2.5, 0.1)],
+            (180.0, -2.6),
+        )
+        self.assertEqual(one_jet.n_outer_candidates, 1)
         self.assertEqual(one_jet.n_recorded_candidates, 1)
         self.assertIsNone(one_jet.runner_up_margin)
 

@@ -1891,3 +1891,322 @@ fn workspace_reuse_zero_met_batch_and_restframe_queries() {
     let dphi_inv = s0.delta_phi_invisible(h.s, Vec3::Z_AXIS, h.lab).unwrap();
     assert!((0.0..=core::f64::consts::PI + 1e-12).contains(&dphi_inv));
 }
+
+// ============================================================================
+// 13. CombinedCBInv (n_cb = 2) & N >= 3 MinMassesSqInv coplanar / 4-body stress
+// ============================================================================
+
+#[test]
+fn combined_cb_inv_four_invisible_edge_cases_and_mass_conservation() {
+    // 4-invisible CombinedCBInvJigsaw (n_cb = 2): two independent ContraBoost pairs
+    // coupled under a shared InvisibleGroup. Verify:
+    //   1. Non-zero invisible minimum masses + massive visibles conserve total 4-momentum
+    //      and respect per-child minimum masses.
+    //   2. Massless visibles + zero invisible minimum masses stay finite (continuous M12
+    //      limit, avoiding upstream 0/0 -> NaN).
+    //   3. Tachyonic mode (min_mass = -1.0) produces finite, momentum-conserving splits.
+    let build_ccb = |min_masses: [f64; 4]| {
+        let mut b = TreeBuilder::new("LAB");
+        let lab = b.lab_frame();
+        let root = b.add_decay_frame("ROOT", lab).unwrap();
+        let p0 = b.add_decay_frame("P0", root).unwrap();
+        let p1 = b.add_decay_frame("P1", root).unwrap();
+        let mut ds = Vec::new();
+        let mut vs = Vec::new();
+        let mut is = Vec::new();
+        for (k, &mm) in min_masses.iter().enumerate() {
+            let parent = if k < 2 { p0 } else { p1 };
+            let d = b.add_decay_frame(format!("D{k}"), parent).unwrap();
+            let v = b.add_visible_frame(format!("V{k}"), d).unwrap();
+            let i = b.add_invisible_frame(format!("I{k}"), d).unwrap();
+            b.set_invisible_min_mass(i, mm).unwrap();
+            ds.push(d);
+            vs.push(v);
+            is.push(i);
+        }
+        let inv = b.add_invisible_group("INV4");
+        for &i in &is {
+            b.add_frame_to_group(inv, i).unwrap();
+        }
+        b.add_set_mass_inv_jigsaw("InvM", inv).unwrap();
+        let eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv).unwrap();
+        b.add_inv_visible_frame(eta, root, 0).unwrap();
+        let ccb = b.add_combined_cb_inv_jigsaw("CCB2", inv, 2).unwrap();
+        for k in 0..4 {
+            b.add_inv_visible_frame(ccb, vs[k], k).unwrap();
+            b.add_inv_invisible_frame(ccb, is[k], k).unwrap();
+        }
+        (b.build().unwrap(), inv, ds, vs, is, ccb)
+    };
+
+    // Case 1: Non-zero invisible min masses + massive visibles
+    {
+        let min_m = [10.0, 12.0, 15.0, 8.0];
+        let (tree, inv, ds, vs, is, ccb) = build_ccb(min_m);
+        let met = Vec3::new(-55.0, 38.0, 0.0);
+        let mut ev = EventData::new();
+        ev.set_visible(vs[0], fv(95.0, 0.4, 0.2, 18.0))
+            .set_visible(vs[1], fv(82.0, -0.5, 1.9, 14.0))
+            .set_visible(vs[2], fv(76.0, 0.7, -1.5, 20.0))
+            .set_visible(vs[3], fv(68.0, -0.3, -2.7, 11.0))
+            .set_invisible_met(inv, met);
+
+        let (solved, trace) = tree
+            .analyze_traced(&ev, EngineTraceOptions::default())
+            .unwrap();
+        let tr = trace
+            .invisible_jigsaws
+            .iter()
+            .find(|t| t.jigsaw == ccb)
+            .unwrap();
+        assert_eq!(tr.branch, InvisibleSplitBranch::CombinedContraBoost);
+
+        let mut inv_sum = FourVector::ZERO;
+        for (k, &iv) in is.iter().enumerate() {
+            let p = solved.four_vector(iv).unwrap();
+            assert!(p.is_finite(), "I{k} must be finite");
+            assert!(
+                p.m() >= min_m[k] - 1e-6,
+                "I{k} mass {} < min_mass {}",
+                p.m(),
+                min_m[k]
+            );
+            inv_sum += p;
+        }
+        assert!((inv_sum.px - met.x).abs() < 1e-7);
+        assert!((inv_sum.py - met.y).abs() < 1e-7);
+        assert!((inv_sum.e - tr.parent_p.e).abs() < 1e-7);
+        for &d in &ds {
+            assert!(solved.mass(d).unwrap().is_finite() && solved.mass(d).unwrap() > 0.0);
+        }
+    }
+
+    // Case 2: Massless visibles + zero invisible minimum masses (continuous M12 limit, no NaN!)
+    {
+        let (tree, inv, ds, vs, is, ccb) = build_ccb([0.0; 4]);
+        let met = Vec3::new(42.0, -33.0, 0.0);
+        let mut ev = EventData::new();
+        ev.set_visible(vs[0], fv(75.0, 0.3, 0.1, 0.0))
+            .set_visible(vs[1], fv(64.0, -0.4, 2.2, 0.0))
+            .set_visible(vs[2], fv(58.0, 0.6, -1.3, 0.0))
+            .set_visible(vs[3], fv(49.0, -0.8, -2.8, 0.0))
+            .set_invisible_met(inv, met);
+
+        let (solved, trace) = tree
+            .analyze_traced(&ev, EngineTraceOptions::default())
+            .unwrap();
+        let tr = trace
+            .invisible_jigsaws
+            .iter()
+            .find(|t| t.jigsaw == ccb)
+            .unwrap();
+        assert_eq!(tr.branch, InvisibleSplitBranch::CombinedContraBoost);
+        assert!(tr.parent_p.is_finite());
+
+        let inv_sum = is.iter().fold(FourVector::ZERO, |acc, &iv| {
+            let p = solved.four_vector(iv).unwrap();
+            assert!(p.is_finite());
+            acc + p
+        });
+        assert!((inv_sum.px - met.x).abs() < 1e-7);
+        assert!((inv_sum.py - met.y).abs() < 1e-7);
+        for &d in &ds {
+            assert!(solved.mass(d).unwrap().is_finite() && solved.mass(d).unwrap() > 0.0);
+        }
+    }
+
+    // Case 3: Tachyonic mode (min_mass = -1.0)
+    {
+        let (tree, inv, ds, vs, is, _) = build_ccb([-1.0; 4]);
+        let met = Vec3::new(-30.0, -45.0, 0.0);
+        let mut ev = EventData::new();
+        ev.set_visible(vs[0], fv(85.0, 0.2, 0.4, 15.0))
+            .set_visible(vs[1], fv(72.0, -0.6, 2.4, 12.0))
+            .set_visible(vs[2], fv(66.0, 0.5, -1.2, 16.0))
+            .set_visible(vs[3], fv(54.0, -0.7, -2.5, 10.0))
+            .set_invisible_met(inv, met);
+
+        let solved = tree.analyze(&ev).unwrap();
+        let inv_sum = is.iter().fold(FourVector::ZERO, |acc, &iv| {
+            let p = solved.four_vector(iv).unwrap();
+            assert!(p.is_finite());
+            acc + p
+        });
+        assert!((inv_sum.px - met.x).abs() < 1e-7);
+        assert!((inv_sum.py - met.y).abs() < 1e-7);
+        for &d in &ds {
+            assert!(solved.mass(d).unwrap().is_finite());
+        }
+    }
+}
+
+#[test]
+fn min_masses_sq_inv_n_ge_3_coplanar_and_four_body_stress() {
+    let build_nbody = |n: usize, min_masses: &[f64]| {
+        let mut b = TreeBuilder::new("LAB");
+        let lab = b.lab_frame();
+        let root = b.add_decay_frame("S", lab).unwrap();
+        let mut vs = Vec::with_capacity(n);
+        let mut is = Vec::with_capacity(n);
+        for (k, &mm) in min_masses.iter().enumerate().take(n) {
+            let d = b.add_decay_frame(format!("D{k}"), root).unwrap();
+            let v = b.add_visible_frame(format!("V{k}"), d).unwrap();
+            let i = b.add_invisible_frame(format!("I{k}"), d).unwrap();
+            b.set_invisible_min_mass(i, mm).unwrap();
+            vs.push(v);
+            is.push(i);
+        }
+        let inv = b.add_invisible_group("INV");
+        for &i in &is {
+            b.add_frame_to_group(inv, i).unwrap();
+        }
+        b.add_set_mass_inv_jigsaw("InvM", inv).unwrap();
+        let eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv).unwrap();
+        b.add_inv_visible_frame(eta, root, 0).unwrap();
+        let sp = b.add_min_masses_sq_inv_jigsaw("SplitN", inv, n).unwrap();
+        for k in 0..n {
+            b.add_inv_visible_frame(sp, vs[k], k).unwrap();
+            b.add_inv_invisible_frame(sp, is[k], k).unwrap();
+        }
+        (b.build().unwrap(), inv, vs, is, sp)
+    };
+
+    // 1. N = 3 coplanar stress across xy, xz, yz, and oblique tilted planes (exercises 2D/SVD path).
+    let min3 = [8.0, 12.0, 16.0];
+    let (tree3, inv3, vs3, is3, sp3) = build_nbody(3, &min3);
+    let coplanar_cases: [(&str, [FourVector; 3], Vec3); 4] = [
+        (
+            "xy-plane",
+            [
+                FourVector::from_vect_m(Vec3::new(80.0, 15.0, 0.0), 6.0),
+                FourVector::from_vect_m(Vec3::new(-45.0, 62.0, 0.0), 5.0),
+                FourVector::from_vect_m(Vec3::new(-30.0, -70.0, 0.0), 7.0),
+            ],
+            Vec3::new(25.0, -35.0, 0.0),
+        ),
+        (
+            "xz-plane",
+            [
+                FourVector::from_vect_m(Vec3::new(75.0, 0.0, 30.0), 5.0),
+                FourVector::from_vect_m(Vec3::new(-50.0, 0.0, 55.0), 6.0),
+                FourVector::from_vect_m(Vec3::new(-20.0, 0.0, -68.0), 4.0),
+            ],
+            Vec3::new(35.0, 0.0, 0.0),
+        ),
+        (
+            "yz-plane",
+            [
+                FourVector::from_vect_m(Vec3::new(0.0, 72.0, 22.0), 4.0),
+                FourVector::from_vect_m(Vec3::new(0.0, -48.0, 58.0), 5.0),
+                FourVector::from_vect_m(Vec3::new(0.0, -25.0, -64.0), 6.0),
+            ],
+            Vec3::new(0.0, -40.0, 0.0),
+        ),
+        (
+            // Tilted plane z = x + 2y
+            "tilted-plane",
+            [
+                FourVector::from_vect_m(Vec3::new(30.0, 10.0, 50.0), 5.0),
+                FourVector::from_vect_m(Vec3::new(-40.0, 25.0, 10.0), 7.0),
+                FourVector::from_vect_m(Vec3::new(15.0, -35.0, -55.0), 6.0),
+            ],
+            Vec3::new(-22.0, 18.0, 0.0),
+        ),
+    ];
+
+    for (label, vis, met) in coplanar_cases {
+        let mut ev = EventData::new();
+        for k in 0..3 {
+            ev.set_visible(vs3[k], vis[k]);
+        }
+        ev.set_invisible_met(inv3, met);
+        let (solved, trace) = tree3
+            .analyze_traced(&ev, EngineTraceOptions::default())
+            .unwrap();
+        let tr = trace
+            .invisible_jigsaws
+            .iter()
+            .find(|t| t.jigsaw == sp3)
+            .unwrap();
+        assert_eq!(tr.branch, InvisibleSplitBranch::MinMassesSqMultiBody);
+
+        let mut inv_sum = FourVector::ZERO;
+        for (k, &iv) in is3.iter().enumerate() {
+            let p = solved.four_vector(iv).unwrap();
+            assert!(p.is_finite(), "{label}: I{k} non-finite");
+            assert!(
+                (p.m() - min3[k]).abs() < 1e-6,
+                "{label}: I{k} mass {} != {}",
+                p.m(),
+                min3[k]
+            );
+            inv_sum += p;
+        }
+        assert!(
+            (inv_sum.px - met.x).abs() < 1e-7 && (inv_sum.py - met.y).abs() < 1e-7,
+            "{label}: MET conservation failed"
+        );
+        assert!(
+            (inv_sum.m() - tr.parent_p.m()).abs() < 1e-6,
+            "{label}: parent mass conservation failed"
+        );
+    }
+
+    // 2. N = 4 non-coplanar 3D Kabsch SVD + Newton-Raphson GetPScale stress test (20 seeded events).
+    let min4 = [5.0, 10.0, 15.0, 20.0];
+    let (tree4, inv4, vs4, is4, sp4) = build_nbody(4, &min4);
+    let mut ws4 = tree4.new_workspace();
+    let mut seed = 0x517C_C1B7_2722_0A95_u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / ((1u64 << 53) as f64)
+    };
+    for idx in 0..20usize {
+        let mut ev = EventData::new();
+        for &v in &vs4 {
+            ev.set_visible(
+                v,
+                fv(
+                    35.0 + 140.0 * rnd(),
+                    3.2 * rnd() - 1.6,
+                    core::f64::consts::TAU * rnd() - core::f64::consts::PI,
+                    3.0 + 15.0 * rnd(),
+                ),
+            );
+        }
+        let met = Vec3::new(160.0 * rnd() - 80.0, 160.0 * rnd() - 80.0, 0.0);
+        ev.set_invisible_met(inv4, met);
+        let (solved, trace) = tree4
+            .analyze_traced(&ev, EngineTraceOptions::default())
+            .unwrap();
+        let solved_ws = tree4.analyze_with(&mut ws4, &ev).unwrap();
+        let tr = trace
+            .invisible_jigsaws
+            .iter()
+            .find(|t| t.jigsaw == sp4)
+            .unwrap();
+        assert_eq!(tr.branch, InvisibleSplitBranch::MinMassesSqMultiBody);
+
+        let mut inv_sum = FourVector::ZERO;
+        for (k, &iv) in is4.iter().enumerate() {
+            let p = solved.four_vector(iv).unwrap();
+            let p_ws = solved_ws.four_vector(iv).unwrap();
+            assert_eq!(
+                p.to_array().map(f64::to_bits),
+                p_ws.to_array().map(f64::to_bits)
+            );
+            assert!(p.is_finite(), "4-body ev {idx} I{k} non-finite");
+            assert!(
+                (p.m() - min4[k]).abs() < 1e-6,
+                "4-body ev {idx} I{k} mass {} != {}",
+                p.m(),
+                min4[k]
+            );
+            inv_sum += p;
+        }
+        assert!((inv_sum.px - met.x).abs() < 1e-7 && (inv_sum.py - met.y).abs() < 1e-7);
+        assert!((inv_sum.m() - tr.parent_p.m()).abs() < 1e-6);
+    }
+}

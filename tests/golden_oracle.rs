@@ -262,6 +262,13 @@ fn parse_golden_input(ev: &ExactJson) -> (EventInput, bool) {
 fn golden_t0_all_31_events_exact() {
     let doc = ExactJson::parse(GOLDEN_JSON);
     assert_eq!(doc.field("schema").as_str(), "hep-rjr.golden.v1");
+    let prov = doc.field("provenance");
+    assert_eq!(prov.field("oracle").as_str(), "RestFrames v1.0.0");
+    assert_eq!(prov.field("root_version").as_str(), "6.38.04");
+    assert_eq!(prov.field("cartesian_events").as_usize(), 12);
+    assert_eq!(prov.field("cylindrical_events").as_usize(), 19);
+    assert_eq!(prov.field("total_events").as_usize(), 31);
+    assert!(!prov.field("floating_point_note").as_str().is_empty());
     let events = doc.field("events").as_arr();
     assert_eq!(events.len(), 31);
 
