@@ -142,6 +142,18 @@ pub struct JetsLepsIsrColumns {
     pub dphi_met_v: Vec<f64>,
     /// Lab leptonic energy fraction $E_{\text{lep}} / (E_{\text{lep}} + E_{\text{jet},S})$ (`lephad_E_ratio`).
     pub lephad_e_ratio: Vec<f64>,
+    /// Lab total lepton energy $\sum_\ell E_\ell^{\text{lab}}$ (`E_lep_lab`).
+    pub e_lep_lab: Vec<f64>,
+    /// Lab total `S`-system jet energy $\sum_{j \in S} E_j^{\text{lab}}$ (`E_had_lab`).
+    pub e_had_lab: Vec<f64>,
+    /// Total lepton energy in the `S` rest frame `(La + Lb)_S.E` (`EL`).
+    pub e_l: Vec<f64>,
+    /// Total `S`-jet energy in the `S` rest frame `(Ja + Jb)_S.E` (`EJ`).
+    pub e_j: Vec<f64>,
+    /// Total lepton energy in the parallel-boost-removed `S` frame (`EL_BoostT`).
+    pub e_l_boost_t: Vec<f64>,
+    /// Total `S`-jet energy in the parallel-boost-removed `S` frame (`EJ_BoostT`).
+    pub e_j_boost_t: Vec<f64>,
 
     // ---- Extended t = 0 kinematics ----
     /// Invariant mass of `S` (`MS`).
@@ -241,6 +253,12 @@ impl JetsLepsIsrColumns {
             dphi_cm_i: Vec::with_capacity(capacity),
             dphi_met_v: Vec::with_capacity(capacity),
             lephad_e_ratio: Vec::with_capacity(capacity),
+            e_lep_lab: Vec::with_capacity(capacity),
+            e_had_lab: Vec::with_capacity(capacity),
+            e_l: Vec::with_capacity(capacity),
+            e_j: Vec::with_capacity(capacity),
+            e_l_boost_t: Vec::with_capacity(capacity),
+            e_j_boost_t: Vec::with_capacity(capacity),
             m_s: Vec::with_capacity(capacity),
             m_x2a: Vec::with_capacity(capacity),
             m_x2b: Vec::with_capacity(capacity),
@@ -331,6 +349,12 @@ impl JetsLepsIsrColumns {
         self.dphi_cm_i.push(out.dphi_cm_i);
         self.dphi_met_v.push(out.dphi_met_v);
         self.lephad_e_ratio.push(out.lephad_e_ratio);
+        self.e_lep_lab.push(out.e_lep_lab);
+        self.e_had_lab.push(out.e_had_lab);
+        self.e_l.push(out.e_l);
+        self.e_j.push(out.e_j);
+        self.e_l_boost_t.push(out.e_l_boost_t);
+        self.e_j_boost_t.push(out.e_j_boost_t);
 
         self.m_s.push(out.m_s);
         self.m_x2a.push(out.m_x2a);
@@ -385,6 +409,12 @@ impl JetsLepsIsrColumns {
         self.dphi_cm_i.push(f64::NAN);
         self.dphi_met_v.push(f64::NAN);
         self.lephad_e_ratio.push(f64::NAN);
+        self.e_lep_lab.push(f64::NAN);
+        self.e_had_lab.push(f64::NAN);
+        self.e_l.push(f64::NAN);
+        self.e_j.push(f64::NAN);
+        self.e_l_boost_t.push(f64::NAN);
+        self.e_j_boost_t.push(f64::NAN);
 
         self.m_s.push(f64::NAN);
         self.m_x2a.push(f64::NAN);
@@ -447,6 +477,12 @@ impl PartialEq for JetsLepsIsrColumns {
             dphi_cm_i,
             dphi_met_v,
             lephad_e_ratio,
+            e_lep_lab,
+            e_had_lab,
+            e_l,
+            e_j,
+            e_l_boost_t,
+            e_j_boost_t,
             m_s,
             m_x2a,
             m_x2b,
@@ -496,6 +532,12 @@ impl PartialEq for JetsLepsIsrColumns {
             && bits_eq(dphi_cm_i, &other.dphi_cm_i)
             && bits_eq(dphi_met_v, &other.dphi_met_v)
             && bits_eq(lephad_e_ratio, &other.lephad_e_ratio)
+            && bits_eq(e_lep_lab, &other.e_lep_lab)
+            && bits_eq(e_had_lab, &other.e_had_lab)
+            && bits_eq(e_l, &other.e_l)
+            && bits_eq(e_j, &other.e_j)
+            && bits_eq(e_l_boost_t, &other.e_l_boost_t)
+            && bits_eq(e_j_boost_t, &other.e_j_boost_t)
             && bits_eq(m_s, &other.m_s)
             && bits_eq(m_x2a, &other.m_x2a)
             && bits_eq(m_x2b, &other.m_x2b)

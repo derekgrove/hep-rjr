@@ -243,6 +243,12 @@ _T0_FLAT_FIELDS = (
     "cos_decay_angle_s",
     "cos_decay_angle_pa",
     "cos_decay_angle_pb",
+    "e_lep_lab",
+    "e_had_lab",
+    "e_l",
+    "e_j",
+    "e_l_boost_t",
+    "e_j_boost_t",
 )
 
 _T0_JAGGED_FIELDS = (
@@ -373,6 +379,12 @@ class JetsLepsIsrResult(NamedTuple):
     cos_decay_angle_s: Any
     cos_decay_angle_pa: Any
     cos_decay_angle_pb: Any
+    e_lep_lab: Any
+    e_had_lab: Any
+    e_l: Any
+    e_j: Any
+    e_l_boost_t: Any
+    e_j_boost_t: Any
 
 
 class LepsIsrResult(NamedTuple):
@@ -1340,6 +1352,7 @@ def jets_leps_isr_batch(
     parallel: bool = True,
     *,
     mask=None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: Literal["raise", "invalid"] = "raise",
     max_trials: int | None = None,
@@ -1369,6 +1382,7 @@ def jets_leps_isr_batch(
         None if jet_is_btag is None else _as_numpy_checked(jet_is_btag, "jet_is_btag"),
         parallel,
         mask=None if mask is None else _as_numpy_checked(mask, "mask"),
+        cartesian=cartesian,
         cartesian_met=cartesian_met,
         on_error=on_error,
         max_trials=max_trials,
@@ -1392,6 +1406,7 @@ def leps_isr_batch(
     parallel: bool = True,
     *,
     mask=None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: Literal["raise", "invalid"] = "raise",
     max_trials: int | None = None,
@@ -1416,6 +1431,7 @@ def leps_isr_batch(
         _as_numpy_checked(met_phi, "met_phi"),
         parallel,
         mask=None if mask is None else _as_numpy_checked(mask, "mask"),
+        cartesian=cartesian,
         cartesian_met=cartesian_met,
         on_error=on_error,
         max_trials=max_trials,
@@ -1433,6 +1449,7 @@ def jets_leps_isr(
     parallel: bool = True,
     output_format: Literal["auto", "numpy", "awkward", "arrow"] = "auto",
     mask=None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: Literal["raise", "invalid"] = "raise",
     max_trials: int | None = None,
@@ -1441,7 +1458,7 @@ def jets_leps_isr(
 
     ``jets`` and ``leptons`` may each be:
       - an Awkward ``Array`` (including Coffea NanoEvents / vector subclasses) with
-        ``pt``/``eta``/``phi``/(``mass`` or ``m``) fields,
+        ``pt``/``eta``/``phi``/(``mass`` or ``m``) fields (or ``px``/``py``/``pz``/``E`` when ``cartesian=True``),
       - a PyArrow ``ListArray``/``LargeListArray`` of structs with ``pt``/``eta``/``phi``/``mass``,
       - a 5-tuple ``(offsets, pt, eta, phi, m)`` of NumPy arrays,
       - a 4-tuple ``(pt, eta, phi, m)`` of jagged Awkward/PyArrow/``(offsets, values)`` arrays, or
@@ -1453,8 +1470,12 @@ def jets_leps_isr(
     """
     m_pt, m_phi, m_kind = _extract_met_columns(met_pt, met_phi, cartesian=cartesian_met)
     n_events = len(m_pt)
-    j_off, j_pt, j_eta, j_phi, j_m, j_kind = _extract_collection(jets, "jets", n_events)
-    l_off, l_pt, l_eta, l_phi, l_m, l_kind = _extract_collection(leptons, "leptons", n_events)
+    j_off, j_pt, j_eta, j_phi, j_m, j_kind = _extract_collection(
+        jets, "jets", n_events, cartesian=cartesian
+    )
+    l_off, l_pt, l_eta, l_phi, l_m, l_kind = _extract_collection(
+        leptons, "leptons", n_events, cartesian=cartesian
+    )
 
     btag_vals = None
     if jet_is_btag is not None:
@@ -1493,6 +1514,7 @@ def jets_leps_isr(
         btag_vals,
         parallel,
         mask=mask_vals,
+        cartesian=cartesian,
         cartesian_met=cartesian_met,
         on_error=on_error,
         max_trials=max_trials,
@@ -1510,6 +1532,7 @@ def leps_isr(
     parallel: bool = True,
     output_format: Literal["auto", "numpy", "awkward", "arrow"] = "auto",
     mask=None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: Literal["raise", "invalid"] = "raise",
     max_trials: int | None = None,
@@ -1521,8 +1544,12 @@ def leps_isr(
     """
     m_pt, m_phi, m_kind = _extract_met_columns(met_pt, met_phi, cartesian=cartesian_met)
     n_events = len(m_pt)
-    j_off, j_pt, j_eta, j_phi, j_m, j_kind = _extract_collection(jets, "jets", n_events)
-    l_off, l_pt, l_eta, l_phi, l_m, l_kind = _extract_collection(leptons, "leptons", n_events)
+    j_off, j_pt, j_eta, j_phi, j_m, j_kind = _extract_collection(
+        jets, "jets", n_events, cartesian=cartesian
+    )
+    l_off, l_pt, l_eta, l_phi, l_m, l_kind = _extract_collection(
+        leptons, "leptons", n_events, cartesian=cartesian
+    )
     mask_vals = None if mask is None else _as_flat(mask, "mask")[0]
 
     raw = _ext.leps_isr_batch(
@@ -1540,6 +1567,7 @@ def leps_isr(
         m_phi,
         parallel,
         mask=mask_vals,
+        cartesian=cartesian,
         cartesian_met=cartesian_met,
         on_error=on_error,
         max_trials=max_trials,

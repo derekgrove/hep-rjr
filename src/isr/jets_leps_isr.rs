@@ -559,6 +559,24 @@ pub struct JetsLepsIsrOutput {
     /// `X2b->GetCosDecayAngle()` after `BSideIsA` swap (`CosDecayAngle_Pb`).
     #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
     pub cos_decay_angle_pb: f64,
+    /// Lab total lepton energy $\sum_\ell E_\ell^{\text{lab}}$ (`E_lep_lab`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    pub e_lep_lab: f64,
+    /// Lab total `S`-system jet energy $\sum_{j \in S} E_j^{\text{lab}}$ (`E_had_lab`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    pub e_had_lab: f64,
+    /// Total lepton energy in the `S` rest frame `(La + Lb)_S.E` (`EL`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    pub e_l: f64,
+    /// Total `S`-jet energy in the `S` rest frame `(Ja + Jb)_S.E` (`EJ`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    pub e_j: f64,
+    /// Total lepton energy in the parallel-boost-removed `S` frame (`EL_BoostT`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    pub e_l_boost_t: f64,
+    /// Total `S`-jet energy in the parallel-boost-removed `S` frame (`EJ_BoostT`).
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    pub e_j_boost_t: f64,
 }
 
 impl JetsLepsIsrOutput {
@@ -660,6 +678,12 @@ impl JetsLepsIsrOutput {
             cos_decay_angle_s,
             cos_decay_angle_pa,
             cos_decay_angle_pb,
+            e_lep_lab,
+            e_had_lab,
+            e_l,
+            e_j,
+            e_l_boost_t,
+            e_j_boost_t,
         } = *self;
 
         [
@@ -721,6 +745,12 @@ impl JetsLepsIsrOutput {
             cos_decay_angle_s,
             cos_decay_angle_pa,
             cos_decay_angle_pb,
+            e_lep_lab,
+            e_had_lab,
+            e_l,
+            e_j,
+            e_l_boost_t,
+            e_j_boost_t,
         ]
         .into_iter()
         .all(f64::is_finite)
@@ -2273,6 +2303,9 @@ pub(crate) fn compute_t0_observables_into(
     let mut vp_ia_s = tree.four_vector_in(frame_idx::X1A, frame_idx::S);
     let mut vp_ib_s = tree.four_vector_in(frame_idx::X1B, frame_idx::S);
 
+    let e_j = (vp_ja_s + vp_jb_s).e;
+    let e_l = (vp_la_s + vp_lb_s).e;
+
     let p_x2 = (vp_ja_s + vp_la_s + vp_ia_s).p();
 
     let da_boost = vp_s_cm.vect().unit();
@@ -2297,6 +2330,9 @@ pub(crate) fn compute_t0_observables_into(
     vp_lb_s = remove_boost(vp_lb_s, boost_vis);
     vp_ia_s = remove_boost(vp_ia_s, boost_inv);
     vp_ib_s = remove_boost(vp_ib_s, boost_inv);
+
+    let e_j_boost_t = (vp_ja_s + vp_jb_s).e;
+    let e_l_boost_t = (vp_la_s + vp_lb_s).e;
 
     let raw_x2a_perp = vp_ja_s + vp_la_s + vp_ia_s;
     let raw_x2b_perp = vp_jb_s + vp_lb_s + vp_ib_s;
@@ -2474,6 +2510,12 @@ pub(crate) fn compute_t0_observables_into(
     out.cos_decay_angle_s = cos_decay_angle_s;
     out.cos_decay_angle_pa = cos_decay_angle_pa;
     out.cos_decay_angle_pb = cos_decay_angle_pb;
+    out.e_lep_lab = e_lep;
+    out.e_had_lab = e_had;
+    out.e_l = e_l;
+    out.e_j = e_j;
+    out.e_l_boost_t = e_l_boost_t;
+    out.e_j_boost_t = e_j_boost_t;
 
     T0ObservableDiagnostics {
         axis_d: da_boost,

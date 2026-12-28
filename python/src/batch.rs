@@ -146,6 +146,12 @@ struct T0Columns {
     cos_decay_angle_s: Vec<f64>,
     cos_decay_angle_pa: Vec<f64>,
     cos_decay_angle_pb: Vec<f64>,
+    e_lep_lab: Vec<f64>,
+    e_had_lab: Vec<f64>,
+    e_l: Vec<f64>,
+    e_j: Vec<f64>,
+    e_l_boost_t: Vec<f64>,
+    e_j_boost_t: Vec<f64>,
 }
 
 impl T0Columns {
@@ -230,6 +236,12 @@ impl T0Columns {
             cos_decay_angle_s: Vec::with_capacity(n),
             cos_decay_angle_pa: Vec::with_capacity(n),
             cos_decay_angle_pb: Vec::with_capacity(n),
+            e_lep_lab: Vec::with_capacity(n),
+            e_had_lab: Vec::with_capacity(n),
+            e_l: Vec::with_capacity(n),
+            e_j: Vec::with_capacity(n),
+            e_l_boost_t: Vec::with_capacity(n),
+            e_j_boost_t: Vec::with_capacity(n),
         }
     }
 
@@ -316,6 +328,12 @@ impl T0Columns {
         self.cos_decay_angle_s.push(o.cos_decay_angle_s);
         self.cos_decay_angle_pa.push(o.cos_decay_angle_pa);
         self.cos_decay_angle_pb.push(o.cos_decay_angle_pb);
+        self.e_lep_lab.push(o.e_lep_lab);
+        self.e_had_lab.push(o.e_had_lab);
+        self.e_l.push(o.e_l);
+        self.e_j.push(o.e_j);
+        self.e_l_boost_t.push(o.e_l_boost_t);
+        self.e_j_boost_t.push(o.e_j_boost_t);
     }
 
     fn push_invalid(&mut self) {
@@ -401,6 +419,12 @@ impl T0Columns {
         self.cos_decay_angle_s.push(f64::NAN);
         self.cos_decay_angle_pa.push(f64::NAN);
         self.cos_decay_angle_pb.push(f64::NAN);
+        self.e_lep_lab.push(f64::NAN);
+        self.e_had_lab.push(f64::NAN);
+        self.e_l.push(f64::NAN);
+        self.e_j.push(f64::NAN);
+        self.e_l_boost_t.push(f64::NAN);
+        self.e_j_boost_t.push(f64::NAN);
     }
 
     fn into_py_dict<'py>(self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -493,6 +517,12 @@ impl T0Columns {
             "cos_decay_angle_pb",
             self.cos_decay_angle_pb.into_pyarray(py),
         )?;
+        d.set_item("e_lep_lab", self.e_lep_lab.into_pyarray(py))?;
+        d.set_item("e_had_lab", self.e_had_lab.into_pyarray(py))?;
+        d.set_item("e_l", self.e_l.into_pyarray(py))?;
+        d.set_item("e_j", self.e_j.into_pyarray(py))?;
+        d.set_item("e_l_boost_t", self.e_l_boost_t.into_pyarray(py))?;
+        d.set_item("e_j_boost_t", self.e_j_boost_t.into_pyarray(py))?;
         Ok(d)
     }
 }
@@ -661,6 +691,7 @@ fn solve_one_t0_event_into(
     met_a: FloatSlice<'_>,
     met_b: FloatSlice<'_>,
     mask: Option<&[bool]>,
+    cartesian: bool,
     cartesian_met: bool,
     solver: &mut JetsLepsIsrSolver,
     jets_buf: &mut Vec<FourVector>,
@@ -683,23 +714,23 @@ fn solve_one_t0_event_into(
     jets_buf.clear();
     jets_buf.reserve(j_end - j_start);
     for k in j_start..j_end {
-        jets_buf.push(FourVector::from_pt_eta_phi_m(
-            j_pt.get(k),
-            j_eta.get(k),
-            j_phi.get(k),
-            j_m.get(k),
-        ));
+        let v = if cartesian {
+            FourVector::new(j_pt.get(k), j_eta.get(k), j_phi.get(k), j_m.get(k))
+        } else {
+            FourVector::from_pt_eta_phi_m(j_pt.get(k), j_eta.get(k), j_phi.get(k), j_m.get(k))
+        };
+        jets_buf.push(v);
     }
 
     leps_buf.clear();
     leps_buf.reserve(l_end - l_start);
     for k in l_start..l_end {
-        leps_buf.push(FourVector::from_pt_eta_phi_m(
-            l_pt.get(k),
-            l_eta.get(k),
-            l_phi.get(k),
-            l_m.get(k),
-        ));
+        let v = if cartesian {
+            FourVector::new(l_pt.get(k), l_eta.get(k), l_phi.get(k), l_m.get(k))
+        } else {
+            FourVector::from_pt_eta_phi_m(l_pt.get(k), l_eta.get(k), l_phi.get(k), l_m.get(k))
+        };
+        leps_buf.push(v);
     }
 
     let btag_slice = j_btag.map_or(&[][..], |b| &b[j_start..j_end]);
@@ -729,6 +760,7 @@ fn solve_one_t1_event_into(
     met_a: FloatSlice<'_>,
     met_b: FloatSlice<'_>,
     mask: Option<&[bool]>,
+    cartesian: bool,
     cartesian_met: bool,
     solver: &mut LepsIsrSolver,
     jets_buf: &mut Vec<FourVector>,
@@ -751,23 +783,23 @@ fn solve_one_t1_event_into(
     jets_buf.clear();
     jets_buf.reserve(j_end - j_start);
     for k in j_start..j_end {
-        jets_buf.push(FourVector::from_pt_eta_phi_m(
-            j_pt.get(k),
-            j_eta.get(k),
-            j_phi.get(k),
-            j_m.get(k),
-        ));
+        let v = if cartesian {
+            FourVector::new(j_pt.get(k), j_eta.get(k), j_phi.get(k), j_m.get(k))
+        } else {
+            FourVector::from_pt_eta_phi_m(j_pt.get(k), j_eta.get(k), j_phi.get(k), j_m.get(k))
+        };
+        jets_buf.push(v);
     }
 
     leps_buf.clear();
     leps_buf.reserve(l_end - l_start);
     for k in l_start..l_end {
-        leps_buf.push(FourVector::from_pt_eta_phi_m(
-            l_pt.get(k),
-            l_eta.get(k),
-            l_phi.get(k),
-            l_m.get(k),
-        ));
+        let v = if cartesian {
+            FourVector::new(l_pt.get(k), l_eta.get(k), l_phi.get(k), l_m.get(k))
+        } else {
+            FourVector::from_pt_eta_phi_m(l_pt.get(k), l_eta.get(k), l_phi.get(k), l_m.get(k))
+        };
+        leps_buf.push(v);
     }
 
     let met = if cartesian_met {
@@ -799,6 +831,7 @@ fn solve_one_t1_event_into(
     parallel = true,
     *,
     mask = None,
+    cartesian = false,
     cartesian_met = false,
     on_error = "raise",
     max_trials = None
@@ -820,6 +853,7 @@ pub fn jets_leps_isr_batch<'py>(
     jet_is_btag: Option<&Bound<'py, PyAny>>,
     parallel: bool,
     mask: Option<&Bound<'py, PyAny>>,
+    cartesian: bool,
     cartesian_met: bool,
     on_error: &str,
     max_trials: Option<u128>,
@@ -919,6 +953,7 @@ pub fn jets_leps_isr_batch<'py>(
                                 m_pt_s,
                                 m_phi_s,
                                 mask_s,
+                                cartesian,
                                 cartesian_met,
                                 solver,
                                 jbuf,
@@ -967,6 +1002,7 @@ pub fn jets_leps_isr_batch<'py>(
                         m_pt_s,
                         m_phi_s,
                         mask_s,
+                        cartesian,
                         cartesian_met,
                         &mut solver,
                         &mut jbuf,
@@ -1010,6 +1046,7 @@ pub fn jets_leps_isr_batch<'py>(
     parallel = true,
     *,
     mask = None,
+    cartesian = false,
     cartesian_met = false,
     on_error = "raise",
     max_trials = None
@@ -1030,6 +1067,7 @@ pub fn leps_isr_batch<'py>(
     met_phi: &Bound<'py, PyAny>,
     parallel: bool,
     mask: Option<&Bound<'py, PyAny>>,
+    cartesian: bool,
     cartesian_met: bool,
     on_error: &str,
     max_trials: Option<u128>,
@@ -1119,6 +1157,7 @@ pub fn leps_isr_batch<'py>(
                                 m_pt_s,
                                 m_phi_s,
                                 mask_s,
+                                cartesian,
                                 cartesian_met,
                                 solver,
                                 jbuf,
@@ -1166,6 +1205,7 @@ pub fn leps_isr_batch<'py>(
                         m_pt_s,
                         m_phi_s,
                         mask_s,
+                        cartesian,
                         cartesian_met,
                         &mut solver,
                         &mut jbuf,

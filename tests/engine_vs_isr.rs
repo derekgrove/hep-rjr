@@ -82,6 +82,10 @@ struct EngineT0Observables {
     gamma_t: f64,
     cos_decay_angle_pa: f64,
     cos_decay_angle_pb: f64,
+    e_l: f64,
+    e_j: f64,
+    e_l_boost_t: f64,
+    e_j_boost_t: f64,
 }
 
 fn extract_engine_t0(
@@ -188,6 +192,9 @@ fn extract_engine_t0(
     let mut vp_ia_s = solved.four_vector_in(h.x1a, h.s).unwrap();
     let mut vp_ib_s = solved.four_vector_in(h.x1b, h.s).unwrap();
 
+    let e_j = (vp_ja_s + vp_jb_s).e;
+    let e_l = (vp_la_s + vp_lb_s).e;
+
     let p_x2 = (vp_ja_s + vp_la_s + vp_ia_s).p();
     let da_boost = vp_s_cm.vect().unit();
     let boost_vis = da_boost.scale(
@@ -203,6 +210,9 @@ fn extract_engine_t0(
     vp_lb_s = remove_parallel_boost(vp_lb_s, boost_vis);
     vp_ia_s = remove_parallel_boost(vp_ia_s, boost_inv);
     vp_ib_s = remove_parallel_boost(vp_ib_s, boost_inv);
+
+    let e_j_boost_t = (vp_ja_s + vp_jb_s).e;
+    let e_l_boost_t = (vp_la_s + vp_lb_s).e;
 
     let raw_a = vp_ja_s + vp_la_s + vp_ia_s;
     let raw_b = vp_jb_s + vp_lb_s + vp_ib_s;
@@ -301,6 +311,10 @@ fn extract_engine_t0(
         gamma_t,
         cos_decay_angle_pa,
         cos_decay_angle_pb,
+        e_l,
+        e_j,
+        e_l_boost_t,
+        e_j_boost_t,
     }
 }
 
@@ -379,6 +393,18 @@ fn assert_t0_bit_exact(
         eng.cos_decay_angle_pb,
         cas.cos_decay_angle_pb,
         &format!("{label} CosDecayAngle_Pb"),
+    );
+    assert_bits_eq(eng.e_l, cas.e_l, &format!("{label} EL"));
+    assert_bits_eq(eng.e_j, cas.e_j, &format!("{label} EJ"));
+    assert_bits_eq(
+        eng.e_l_boost_t,
+        cas.e_l_boost_t,
+        &format!("{label} EL_BoostT"),
+    );
+    assert_bits_eq(
+        eng.e_j_boost_t,
+        cas.e_j_boost_t,
+        &format!("{label} EJ_BoostT"),
     );
 }
 

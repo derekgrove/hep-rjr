@@ -235,6 +235,12 @@ class JetsLepsIsrResult(NamedTuple):
     cos_decay_angle_s: Any
     cos_decay_angle_pa: Any
     cos_decay_angle_pb: Any
+    e_lep_lab: Any
+    e_had_lab: Any
+    e_l: Any
+    e_j: Any
+    e_l_boost_t: Any
+    e_j_boost_t: Any
 
 class LepsIsrResult(NamedTuple):
     valid: Any
@@ -420,6 +426,18 @@ class JetsLepsIsrEvent:
     def cos_decay_angle_pa(self) -> float: ...
     @property
     def cos_decay_angle_pb(self) -> float: ...
+    @property
+    def e_lep_lab(self) -> float: ...
+    @property
+    def e_had_lab(self) -> float: ...
+    @property
+    def e_l(self) -> float: ...
+    @property
+    def e_j(self) -> float: ...
+    @property
+    def e_l_boost_t(self) -> float: ...
+    @property
+    def e_j_boost_t(self) -> float: ...
     def all_finite(self) -> bool: ...
     def to_json(self, pretty: bool = False) -> str: ...
     def to_dict(self) -> dict[str, Any]: ...
@@ -1563,6 +1581,7 @@ def jets_leps_isr_batch(
     parallel: bool = True,
     *,
     mask: ArrayLike | None = None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: OnErrorMode = "raise",
     max_trials: int | None = None,
@@ -1584,6 +1603,7 @@ def leps_isr_batch(
     parallel: bool = True,
     *,
     mask: ArrayLike | None = None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: OnErrorMode = "raise",
     max_trials: int | None = None,
@@ -1599,6 +1619,7 @@ def jets_leps_isr(
     parallel: bool = True,
     output_format: OutputFormat = "auto",
     mask: FlatLike | None = None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: OnErrorMode = "raise",
     max_trials: int | None = None,
@@ -1613,6 +1634,7 @@ def leps_isr(
     parallel: bool = True,
     output_format: OutputFormat = "auto",
     mask: FlatLike | None = None,
+    cartesian: bool = False,
     cartesian_met: bool = False,
     on_error: OnErrorMode = "raise",
     max_trials: int | None = None,

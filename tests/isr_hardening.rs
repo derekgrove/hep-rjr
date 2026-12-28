@@ -898,6 +898,12 @@ mod serde_roundtrip_tests {
                 a.cos_decay_angle_pb,
                 b.cos_decay_angle_pb,
             ),
+            ("e_lep_lab", a.e_lep_lab, b.e_lep_lab),
+            ("e_had_lab", a.e_had_lab, b.e_had_lab),
+            ("e_l", a.e_l, b.e_l),
+            ("e_j", a.e_j, b.e_j),
+            ("e_l_boost_t", a.e_l_boost_t, b.e_l_boost_t),
+            ("e_j_boost_t", a.e_j_boost_t, b.e_j_boost_t),
         ];
         for (name, av, bv) in pairs {
             assert_f64_exact(av, bv, &format!("{pfx}.{name}"));

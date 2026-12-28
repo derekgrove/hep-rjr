@@ -347,6 +347,30 @@ impl PyJetsLepsIsrEvent {
     fn cos_decay_angle_pb(&self) -> f64 {
         self.inner.cos_decay_angle_pb
     }
+    #[getter]
+    fn e_lep_lab(&self) -> f64 {
+        self.inner.e_lep_lab
+    }
+    #[getter]
+    fn e_had_lab(&self) -> f64 {
+        self.inner.e_had_lab
+    }
+    #[getter]
+    fn e_l(&self) -> f64 {
+        self.inner.e_l
+    }
+    #[getter]
+    fn e_j(&self) -> f64 {
+        self.inner.e_j
+    }
+    #[getter]
+    fn e_l_boost_t(&self) -> f64 {
+        self.inner.e_l_boost_t
+    }
+    #[getter]
+    fn e_j_boost_t(&self) -> f64 {
+        self.inner.e_j_boost_t
+    }
 
     fn all_finite(&self) -> bool {
         self.inner.all_finite()
