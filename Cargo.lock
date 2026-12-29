@@ -98,9 +98,9 @@ dependencies = [
 
 [[package]]
 name = "hep-columns"
-version = "3.0.0"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a0c3d0c833753d322dbf2ff9174e581a5b6f5fd39e38cf3a9dac577111ae5d3"
+checksum = "d004f335539aa483726ad75c1f81c7628dd996432f832d9389625fe4e4fbac3b"
 
 [[package]]
 name = "hep-rjr"
@@ -116,9 +116,9 @@ dependencies = [
 
 [[package]]
 name = "hep-root"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2916c1b5dc9d51b911a90e2cea4f633f1584ba8b9bb6148b224ad93d33666c77"
+checksum = "449b48425a3e268870fda931a80801c0e760f790e1ce27d1c25efa168a4f5e4e"
 dependencies = [
  "flate2",
  "lz4_flex",
