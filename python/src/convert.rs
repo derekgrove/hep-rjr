@@ -857,6 +857,10 @@ impl<'py> FloatInput<'py> {
 /// Extracts a 1D boolean NumPy array (borrowing `bool` zero-copy, converting integer masks).
 pub fn extract_bool_1d<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Slice1<'py, bool>> {
     let array = array_1d(obj, name, "boolean", "1D array")?;
+    if array.len() == 0 {
+        // An empty Python list arrives as a float64 array.
+        return Ok(Slice1::Owned(Vec::new()));
+    }
     if has_dtype::<bool>(array) {
         Slice1::borrow(obj)
     } else if has_dtype::<u8>(array) {
@@ -1387,7 +1391,6 @@ pub fn extract_btag_flags(
     };
     reject_masked_numpy(btags, "jet_is_btag")?;
     let flags: Vec<bool> = match btags.cast::<PyUntypedArray>() {
-        Ok(array) if array.ndim() == 1 && array.len() == 0 => Vec::new(),
         Ok(_) => extract_bool_1d(btags, "jet_is_btag")?.as_slice().to_vec(),
         Err(_) => btags
             .try_iter()

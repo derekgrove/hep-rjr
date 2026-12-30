@@ -185,6 +185,23 @@ class TestEventContent(AdversarialTestCase):
                         else:
                             self.assertEqual(column.shape, (0,))
                     self.assert_same_results(solve(tuple(empty), None, [], []), result)
+                    masked = solve_batch(*empty, *empty, [], [], mask=[], parallel=parallel)
+                    self.assert_same_results(masked, result)
+        result = hep_rjr.jets_leps_isr_batch(*empty, *empty, [], [])
+        self.assert_same_results(
+            hep_rjr.jets_leps_isr_batch(*empty, *empty, [], [], jet_is_btag=[]), result
+        )
+        if ak is not None:
+            nothing = ak.Array([])
+            for jets in (nothing, (nothing,) * 4):
+                for btags in (None, nothing):
+                    actual = hep_rjr.jets_leps_isr(
+                        jets, nothing, nothing, nothing, jet_is_btag=btags, output_format="numpy"
+                    )
+                    self.assert_same_results(actual, result)
+            self.assertEqual(hep_rjr.leps_isr(nothing, nothing, [], []).valid.to_list(), [])
+            with self.assertRaisesRegex(ValueError, r"jet_offsets length \(0\) does not match"):
+                hep_rjr.jets_leps_isr(nothing, None, [100.0], [0.0])
 
     def test_object_limits_name_the_event_and_spare_the_others(self):
         limit = hep_rjr.MAX_JETS

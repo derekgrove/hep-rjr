@@ -374,6 +374,8 @@ def _awkward_jagged_buffers(layout: Any, default_empty_dtype: Any):
     if the layout has to be packed first or is not 1-level jagged."""
     import awkward as ak
 
+    if isinstance(layout, ak.contents.EmptyArray):
+        return _regular_offsets(0, 0), _np.empty(0, dtype=default_empty_dtype)
     if isinstance(layout, ak.contents.NumpyArray) and layout.data.ndim == 2:
         return _flatten_table(_np.asarray(layout.data))
     if isinstance(layout, ak.contents.ListOffsetArray):
@@ -696,8 +698,10 @@ def _extract_awkward_collection(array: Any, name: str, *, cartesian: bool):
         components = [array[f] for f in fields]
         return _align_components(components, [f"{name}.{f}" for f in fields])[0]
 
-    # Without fields: only empty lists (e.g. ak.Array([[], []])), or lists of (c0, c1, c2, c3).
+    # Without fields: no events, only empty lists (e.g. ak.Array([[], []])), or lists of (c0, c1, c2, c3).
     layout = ak.to_packed(array).layout
+    if isinstance(layout, ak.contents.EmptyArray):
+        return _empty_collection(_regular_offsets(0, 0))
     content = getattr(layout, "content", None)
     has_no_content = isinstance(content, ak.contents.EmptyArray)
     if isinstance(layout, ak.contents.ListOffsetArray):
