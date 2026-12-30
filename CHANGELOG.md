@@ -2,6 +2,30 @@
 
 All notable changes to `hep-rjr` (both the Rust crate and the Python package) are documented in this file.
 
+## [Unreleased]
+
+Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagnostics`. The public API is unchanged, and results on valid input are bit-identical to 0.3.0.
+
+### Changed
+- **Faster ISR solvers:** `jets_leps_isr` scans each hemisphere assignment and its mirror image once instead of twice (1.2x to 2.5x faster, growing with multiplicity). The parallel columnar runners solve runs of rows per task (about 1.9x faster), as do the parallel Python batches (about 1.3x faster for 100k events).
+- **Stricter `LabTree` JSON:** `LabTree::from_json_str` and unpickling rebuild the tree with `TreeBuilder` and reject JSON whose stored states, dependencies or schedule do not follow from its frames, groups and jigsaws. Damaged files could previously load and give wrong masses.
+- `NanoAodSelection` ranks an object with NaN `pt` first regardless of the sign of the NaN, so its event is reported as invalid instead of depending on the platform.
+- `GenTreeBuilder::build` rejects a `sqrt_s` whose square overflows (above about 1.3e154). The limits on `pz` and Feynman-x were lost for such values.
+
+### Fixed
+- **Engine:**
+  - Invisible jigsaws that depend on each other's frames made `TreeBuilder::build` overflow the stack; they are now an `InvalidConfiguration` error.
+  - Beam search panicked when a partial assignment scored NaN, which happens for objects near the overflow threshold.
+  - Minimum element counts whose sum exceeds `usize::MAX` panicked in debug builds and wrapped around in release builds.
+- **ISR traces:** `Phase3FrameTree::four_vector_in` panicked or did not return for a deserialized trace with a broken or cyclic parent chain; it now returns `UnknownFrame`.
+- **Kinematics:** `phi_mpi_pi` did not return for very large angles.
+- **Generator:** `set_pp_invariant_mass` panicked if the daughter masses add up to `sqrt_s` within rounding.
+- **`hep_rjr.diagnostics`:**
+  - Missing `valid` flags (masked NumPy, NaN, Arrow integer nulls) counted as valid, and the `valid` flags of per-event results were ignored.
+  - `combinatoric_margin` raised `OverflowError` or lost its ties for extreme axis ranges, and `jigsaw_comparison` returned a figure that could not be rendered if its automatic range overflowed.
+  - `overview` leaked a `RuntimeWarning` for empty angular histograms, and raised `TypeError` instead of `ValueError` for unknown `bins` keys of mixed types.
+  - `tree_diagram` drew overlapping or cut-off boxes for trees with about 20 or more frames per level.
+
 ## [0.3.0] - 2026-12-09
 
 ### Breaking Changes (Pre-1.0 API Hardening)
