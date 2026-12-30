@@ -7,7 +7,9 @@ use hep_rjr::engine::{
     EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext, JetsLepsIsrHandles, JigsawId,
     JigsawOverride, LabTree, LepsIsrHandles, SolvedTree, TreeBuilder,
 };
-use hep_rjr::gen::{GenTree, GenTreeBuilder, MomentumSpec, SeededRng};
+use hep_rjr::gen::{
+    EventMapping, GenFrameId, GenTree, GenTreeBuilder, GeneratedEvent, MomentumSpec, SeededRng,
+};
 use hep_rjr::{FourVector, RjrError, Vec3};
 
 /// A lab frame decaying to `A` and `B`, which share one combinatoric group.
@@ -1248,6 +1250,220 @@ fn invariant_mass_at_threshold_within_rounding_of_sqrt_s() {
                 assert!(p < 1e-7 * sqrt_s, "no momentum at threshold, got {p}");
             }
         }
+    }
+}
+
+#[track_caller]
+fn invalid_config<T: std::fmt::Debug>(result: Result<T, RjrError>) -> String {
+    match result.unwrap_err() {
+        RjrError::InvalidConfiguration { message } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn impossible_masses_are_rejected_before_any_event() {
+    let unconfigured = |_: &mut GenTreeBuilder| Ok(());
+    let message = invalid_config(pp_tree(1000.0, [100.0, 80.0, 20.5], unconfigured));
+    assert!(
+        message.contains("'X' mass (100) < minimum sum"),
+        "{message}"
+    );
+    let message = invalid_config(pp_tree(99.0, [100.0, 10.0, 0.0], unconfigured));
+    assert!(message.contains("sqrt_s (99) is smaller"), "{message}");
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        for index in 0..3 {
+            let mut masses = [100.0, 10.0, 5.0];
+            masses[index] = bad;
+            let message = invalid_config(pp_tree(1000.0, masses, unconfigured));
+            assert!(
+                message.contains("mass must be finite and >= 0"),
+                "{message}"
+            );
+        }
+    }
+
+    // The configured hard-scatter mass must reach [m_v + m_i, sqrt_s].
+    for (min, max) in [(5.0, 14.5), (1000.5, 2000.0)] {
+        for spec in [MomentumSpec::Fixed(max), MomentumSpec::Uniform { min, max }] {
+            let message = invalid_config(pp_tree(1000.0, [100.0, 10.0, 5.0], |b| {
+                b.set_pp_invariant_mass(spec).map(drop)
+            }));
+            assert!(message.contains("feasible range [15, 1000]"), "{message}");
+        }
+    }
+
+    // A resonance whose mass window ends below its decay products.
+    let mut b = GenTreeBuilder::new("LAB");
+    let w = b
+        .add_resonance_frame("W", b.lab_frame(), 80.4, 2.1)
+        .unwrap();
+    b.add_visible_frame("L", w, 50.0).unwrap();
+    b.add_visible_frame("N", w, 40.0).unwrap();
+    b.set_resonance_mass_range(w, 0.0, 85.0).unwrap();
+    let message = invalid_config(b.build());
+    assert!(
+        message.contains("mass_max (85) < minimum required mass (90)"),
+        "{message}"
+    );
+}
+
+/// What only sampling can find out is an input error of that event.
+#[test]
+fn unreachable_samples_are_errors_of_the_event() {
+    let too_hard = pp_tree(500.0, [100.0, 10.0, 5.0], |b| {
+        b.set_lab_pt(MomentumSpec::Fixed(499.0)).map(drop)
+    });
+    let too_heavy = pp_tree(500.0, [100.0, 10.0, 5.0], |b| {
+        let above = MomentumSpec::Gaussian {
+            mean: 900.0,
+            sigma: 0.0,
+        };
+        b.set_pp_invariant_mass(above).map(drop)
+    });
+    for (tree, reason) in [
+        (too_hard, "failed to sample pT"),
+        (too_heavy, "pp_invariant_mass"),
+    ] {
+        let tree = tree.unwrap();
+        let message = invalid_input(tree.generate(&mut SeededRng::new(1)));
+        assert!(message.contains(reason), "{message}");
+        let message = invalid_input(tree.generate_batch(3, 1));
+        assert!(
+            message.starts_with("event 0: ") && message.contains(reason),
+            "{message}"
+        );
+        #[cfg(feature = "rayon")]
+        assert_eq!(invalid_input(tree.generate_batch_par(3, 1)), message);
+    }
+}
+
+/// `X -> n` daughters of the given masses, `X` at rest with mass `m_x`.
+fn decay_at_rest(m_x: f64, masses: &[f64]) -> (GenTree, GenFrameId, Vec<GenFrameId>) {
+    let mut b = GenTreeBuilder::new("LAB");
+    let x = b.add_decay_frame("X", b.lab_frame(), m_x).unwrap();
+    let daughters = masses
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| b.add_visible_frame(format!("D{i}"), x, m).unwrap())
+        .collect();
+    (b.build().unwrap(), x, daughters)
+}
+
+#[test]
+fn decays_without_phase_space_leave_the_daughters_at_rest() {
+    for masses in [
+        &[3.0, 4.0][..],
+        &[1.0, 2.0, 4.0],
+        &[0.5, 0.0, 2.0, 1.0, 3.5],
+    ] {
+        let (tree, x, daughters) = decay_at_rest(7.0, masses);
+        for event in tree.generate_batch(20, 5).unwrap() {
+            assert_eq!(
+                event.four_vector(x).unwrap(),
+                FourVector::new(0.0, 0.0, 0.0, 7.0)
+            );
+            for (&daughter, &m) in daughters.iter().zip(masses) {
+                let at_rest = FourVector::new(0.0, 0.0, 0.0, m);
+                assert_eq!(event.four_vector(daughter).unwrap(), at_rest);
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_decays_conserve_momentum_and_masses() {
+    for masses in [
+        &[0.0, 0.0][..],
+        &[0.0, 0.0, 0.0],
+        &[99.0, 0.0, 0.5],
+        &[1e-9, 30.0, 0.0, 60.0],
+        &[10.0; 9],
+    ] {
+        let (tree, x, daughters) = decay_at_rest(100.0, masses);
+        for event in tree.generate_batch(50, 17).unwrap() {
+            let mut sum = FourVector::ZERO;
+            for (&daughter, &m) in daughters.iter().zip(masses) {
+                let p = event.four_vector(daughter).unwrap();
+                assert!((p.m2() - m * m).abs() < 1e-8, "{p:?} for mass {m}");
+                assert_eq!(event.mass(daughter).unwrap(), m);
+                sum += p;
+            }
+            assert_close(sum, event.four_vector(x).unwrap(), 1e-9);
+        }
+    }
+}
+
+#[test]
+fn events_depend_on_the_seed_and_their_index_only() {
+    let tree = pp_tree(13_600.0, [500.0, 10.0, 80.0], |b| {
+        b.set_lab_pt(MomentumSpec::Exponential { mean: 60.0 })
+            .map(drop)
+    })
+    .unwrap();
+    let print = |events: &[GeneratedEvent]| -> Vec<String> {
+        events.iter().map(|event| format!("{event:?}")).collect()
+    };
+    let events = print(&tree.generate_batch(64, 9).unwrap());
+    assert_eq!(print(&tree.generate_batch(64, 9).unwrap()), events);
+    assert_eq!(print(&tree.generate_batch(10, 9).unwrap()), events[..10]);
+    let alone = tree.generate(&mut SeededRng::for_event(9, 63)).unwrap();
+    assert_eq!(print(&[alone]), events[63..]);
+    #[cfg(feature = "rayon")]
+    assert_eq!(print(&tree.generate_batch_par(64, 9).unwrap()), events);
+
+    let mut distinct = events.clone();
+    distinct.extend(print(&tree.generate_batch(64, 10).unwrap()));
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 128);
+    assert!(tree.generate_batch(0, 9).unwrap().is_empty());
+}
+
+#[test]
+fn collider_kinematics_stay_within_the_beam_energy() {
+    let far = MomentumSpec::Uniform {
+        min: -1e6,
+        max: 1e6,
+    };
+    let ecm = 1000.0;
+    for longitudinal in [
+        GenTreeBuilder::set_lab_pz,
+        GenTreeBuilder::set_pp_rapidity,
+        GenTreeBuilder::set_pp_feynman_x,
+    ] {
+        let tree = pp_tree(ecm, [300.0, 10.0, 80.0], |b| longitudinal(b, far).map(drop));
+        let tree = tree.unwrap();
+        let x = tree.frame_by_name("X").unwrap();
+        for event in tree.generate_batch(100, 3).unwrap() {
+            let p = event.four_vector(x).unwrap();
+            // The limit is where the recoil is a massless beam remnant.
+            assert!(p.e + p.pz.abs() <= ecm * (1.0 + 1e-12), "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn queries_of_unknown_generator_frames_are_errors() {
+    let tree = pp_tree(1000.0, [100.0, 10.0, 0.0], |_| Ok(())).unwrap();
+    let event = tree.generate(&mut SeededRng::new(2)).unwrap();
+    let x = event.frame_by_name("X").unwrap();
+    for id in [event.n_frames(), usize::MAX] {
+        let bad = GenFrameId(id);
+        let expected = RjrError::UnknownFrame { id };
+        assert_eq!(tree.frame(bad).unwrap_err(), expected);
+        assert_eq!(event.frame_name(bad).unwrap_err(), expected);
+        assert_eq!(event.four_vector(bad).unwrap_err(), expected);
+        assert_eq!(event.four_vector_in(bad, x).unwrap_err(), expected);
+        assert_eq!(event.four_vector_in(x, bad).unwrap_err(), expected);
+        assert_eq!(event.mass(bad).unwrap_err(), expected);
+        assert_eq!(event.charge(bad).unwrap_err(), expected);
+        assert_eq!(event.tags(bad).unwrap_err(), expected);
+        assert_eq!(event.cos_decay_angle(bad).unwrap_err(), expected);
+
+        let mut mapping = EventMapping::new();
+        mapping.map_combinatoric(GroupId(0), &[(x, FrameId(1)), (bad, FrameId(2))], true);
+        assert_eq!(event.to_event_data(&mapping).unwrap_err(), expected);
     }
 }
 
