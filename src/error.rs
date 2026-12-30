@@ -54,33 +54,32 @@ pub enum RjrError {
 }
 
 impl RjrError {
+    pub(crate) fn invalid_input(message: impl Into<String>) -> Self {
+        Self::InvalidInput {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn shape_mismatch(message: impl Into<String>) -> Self {
+        Self::ShapeMismatch {
+            message: message.into(),
+        }
+    }
+
     /// Annotates this error with a zero-based batch event index, prefixing its
     /// message with `"event {event}: ..."` while preserving the error variant.
     #[must_use]
-    pub fn in_event(self, event: usize) -> Self {
-        match self {
-            Self::InvalidTopology { message } => Self::InvalidTopology {
-                message: format!("event {event}: {message}"),
-            },
-            Self::InvalidConfiguration { message } => Self::InvalidConfiguration {
-                message: format!("event {event}: {message}"),
-            },
-            Self::InvalidInput { message } => Self::InvalidInput {
-                message: format!("event {event}: {message}"),
-            },
-            Self::InvalidOverride { message } => Self::InvalidOverride {
-                message: format!("event {event}: {message}"),
-            },
-            Self::ShapeMismatch { message } => Self::ShapeMismatch {
-                message: format!("event {event}: {message}"),
-            },
-            Self::Io { message } => Self::Io {
-                message: format!("event {event}: {message}"),
-            },
-            other @ (Self::UnknownFrame { .. }
-            | Self::UnknownGroup { .. }
-            | Self::UnknownJigsaw { .. }) => other,
+    pub fn in_event(mut self, event: usize) -> Self {
+        match &mut self {
+            Self::InvalidTopology { message }
+            | Self::InvalidConfiguration { message }
+            | Self::InvalidInput { message }
+            | Self::InvalidOverride { message }
+            | Self::ShapeMismatch { message }
+            | Self::Io { message } => *message = format!("event {event}: {message}"),
+            Self::UnknownFrame { .. } | Self::UnknownGroup { .. } | Self::UnknownJigsaw { .. } => {}
         }
+        self
     }
 }
 

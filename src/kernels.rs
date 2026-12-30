@@ -47,13 +47,6 @@ pub(crate) fn minimum_mass_2body(va: FourVector, vb: FourVector, minv_a: f64, mi
     clamp_nonneg(ecm)
 }
 
-/// Specialized massless-child two-body minimum invisible mass (used by Layer 2 ISR solvers).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn minimum_mass_2body_massless(va: FourVector, vb: FourVector) -> f64 {
-    minimum_mass_2body(va, vb, 0.0, 0.0)
-}
-
 /// General `N`-body minimum invisible mass (`MinMassesSqInvJigsaw::GetMinimumMass`,
 /// `MinMassDiffInvJigsaw::GetMinimumMass`, `MaxProbBreitWignerInvJigsaw::GetMinimumMass`):
 /// evaluates `sum_i sqrt(|p_i(V)|^2 + m_inv_i^2)` in the rest frame of `sum_i p_vis[i]`,
@@ -122,13 +115,6 @@ pub(crate) fn set_rapidity_inv_axis(
     p.state_clamped()
 }
 
-/// `SetRapidityInvJigsaw::AnalyzeEvent` along the default beam (`+z`) axis.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn set_rapidity_inv(inv_p: FourVector, vis_p: FourVector) -> FourVector {
-    set_rapidity_inv_axis(inv_p, vis_p, Vec3::Z_AXIS)
-}
-
 /// Execution branch classification for [`split_invisible_2body`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MinMassesSq2BodyBranch {
@@ -147,15 +133,10 @@ pub(crate) struct SplitInvisible2BodyResult {
     pub inv_a: FourVector,
     pub inv_b: FourVector,
     pub branch: MinMassesSq2BodyBranch,
-    #[allow(dead_code)]
     pub beta_cm: Vec3,
-    #[allow(dead_code)]
     pub beta_inv: Vec3,
-    #[allow(dead_code)]
     pub beta_vis: Vec3,
-    #[allow(dead_code)]
     pub split_axis_u: Vec3,
-    #[allow(dead_code)]
     pub p_inv_star: f64,
 }
 
@@ -294,24 +275,6 @@ pub(crate) fn cb_pair_minimum_mass(
 
     let num = (minv1 * minv1 - mvis2 * mvis2).max(minv2 * minv2 - mvis1 * mvis1);
     m12 * (1.0 + clamp_nonneg(num).sqrt() / mvismin)
-}
-
-/// Transverse `MinMassesSqCombJigsaw::EvaluateMetric` (`MinMassesSqCombJigsaw.cc:51-65`)
-/// for the collapsed 3-state `CombSplit_ISR` objective:
-/// `M_T^2({ISR}) + M_T^2({jets_S, leps_total, I})`.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn outer_transverse_metric(
-    isr: FourVector,
-    jets_s: FourVector,
-    leps_total: FourVector,
-    inv: FourVector,
-) -> f64 {
-    let m2_isr = isr.transverse_projected(Vec3::Z_AXIS).m2();
-    let s_cm = jets_s.transverse_projected(Vec3::Z_AXIS)
-        + leps_total.transverse_projected(Vec3::Z_AXIS)
-        + inv.transverse_projected(Vec3::Z_AXIS);
-    m2_isr + s_cm.m2()
 }
 
 /// Newton-Raphson momentum scale solver (`MinMassesSqInvJigsaw::GetPScale`,

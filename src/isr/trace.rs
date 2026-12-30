@@ -17,15 +17,17 @@ use std::collections::BinaryHeap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RjrError;
+use crate::kernels::{split_invisible_2body, SplitInvisible2BodyResult};
 use crate::lorentz::{gamma_from_beta, FourVector, Vec3};
 
 use super::jets_leps_isr::{
-    compute_t0_observables_into, evaluate_outer_candidate, fill_subset_sums, frame_idx,
-    minimum_mass, outer_transverse_metric, prepare_t0_search, reconstruct_t0_tree_in_place,
-    search_t0, set_mass_inv, set_rapidity_inv, split_invisible, validate_t0_input, EventInput,
-    EventInputRef, InvisibleSplitDetail, JetsLepsIsrOutput, JetsLepsIsrWorkspace, NoTrace,
-    ObjectSide, OuterEval, SearchVisitor, SolvedT0Tree, SplitBranch, DEFAULT_MAX_TRIALS,
-    MIN_FRAME_ENERGY, T0_NAMES, T0_PARENT,
+    search_trials, validate_input, BoostDiagnostics, EventInput, EventInputRef, JetsLepsIsrOutput,
+    JetsLepsIsrWorkspace, ObjectSide, SplitBranch, DEFAULT_MAX_TRIALS,
+};
+use super::search::{next_subset, Candidate, Partition, SearchTables};
+use super::tree::{
+    boost_between, frame_idx, parent_of, AssembledFrame, FrameState, SolvedTree, JETS_A, JETS_B,
+    LEPS_A, LEPS_B, MIN_FRAME_ENERGY,
 };
 
 /// Schema identifier embedded in every serialized [`EventTrace`].
@@ -157,28 +159,22 @@ pub struct InputObject {
     /// Medium-WP b-tag flag (always `false` for leptons or when b-tag flags are omitted).
     pub is_btag: bool,
     /// Original lab-frame four-vector supplied by the caller.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub raw: FourVector,
     /// Normalized four-vector after `AddLabFrameFourVector` + `State::SetFourVector` clamping.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub normalized: FourVector,
     /// Lab transverse momentum of `raw`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub pt: f64,
     /// Lab pseudorapidity of `raw`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub eta: f64,
     /// Lab azimuth of `raw`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub phi: f64,
     /// Lab invariant mass of `raw`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m: f64,
 }
 
@@ -191,13 +187,13 @@ pub struct Phase0Inputs {
     /// Input leptons in their original descending-$p_T$ insertion order.
     pub leptons: Vec<InputObject>,
     /// Missing transverse momentum three-vector `(MET_x, MET_y, MET_z)`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub met: Vec3,
     /// Magnitude of transverse MET (`met.perp()`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub met_pt: f64,
     /// Azimuth of MET (`met.phi()`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub met_phi: f64,
 }
 
@@ -210,18 +206,18 @@ pub struct InnerTrial {
     /// `S`-jet hemisphere bitmask (`0` = raw `Ja`, `1` = raw `Jb`).
     pub sjet_mask: u64,
     /// Inner objective $M^2(J_a + L_a) + M^2(J_b + L_b)$.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub metric: f64,
     /// Excess over the best inner metric within this `isr_mask` (`metric - best_inner_metric`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub delta_from_best: f64,
     /// `true` if this trial won the inner minimization for this `isr_mask`.
     pub is_inner_winner: bool,
     /// Visible invariant mass of raw hemisphere `a` (`(Ja + La).m()`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_va: f64,
     /// Visible invariant mass of raw hemisphere `b` (`(Jb + Lb).m()`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_vb: f64,
 }
 
@@ -230,112 +226,70 @@ pub struct InnerTrial {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct CandidateSystems {
     /// Total `CM` four-vector (`isr + s`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub cm: FourVector,
     /// `ISR` jet system four-vector.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub isr: FourVector,
     /// Sparticle pair system `S` four-vector (`va + vb + i`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub s: FourVector,
     /// Combined invisible system `I` four-vector after `InvM` and `InvEta`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub i: FourVector,
     /// Raw hemisphere `a` visible system (`ja + la`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub va: FourVector,
     /// Raw hemisphere `b` visible system (`jb + lb`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub vb: FourVector,
     /// Raw hemisphere `a` jet sum (`Ja`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub ja: FourVector,
     /// Raw hemisphere `b` jet sum (`Jb`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub jb: FourVector,
     /// Raw hemisphere `a` lepton sum (`La`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub la: FourVector,
     /// Raw hemisphere `b` lepton sum (`Lb`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub lb: FourVector,
     /// Raw hemisphere `a` invisible child (`X1a`) from `InvSplit`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x1a: FourVector,
     /// Raw hemisphere `b` invisible child (`X1b`) from `InvSplit`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x1b: FourVector,
     /// Raw hemisphere `a` parent (`X2a = va + x1a`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x2a: FourVector,
     /// Raw hemisphere `b` parent (`X2b = vb + x1b`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x2b: FourVector,
     /// Invariant mass of `cm`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_cm: f64,
     /// Invariant mass of `isr`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_isr: f64,
     /// Invariant mass of `s`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_s: f64,
     /// Invariant mass of `i` (`m_i`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_i: f64,
     /// Invariant mass of `va`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_va: f64,
     /// Invariant mass of `vb`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_vb: f64,
     /// Invariant mass of `x2a`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_x2a: f64,
     /// Invariant mass of `x2b`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_x2b: f64,
     /// Which `MinMassesSqInvJigsaw` branch fired for this candidate.
     pub split_branch: SplitBranch,
@@ -354,16 +308,16 @@ pub struct OuterCandidate {
     /// forced inner partition when this candidate was selected via [`CandidateOverride`]).
     pub best_sjet_mask: u64,
     /// Outer transverse objective $M_T^2(\mathrm{ISR}) + M_T^2(S)$ evaluated on the collapsed 3-state `S`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub outer_metric: f64,
     /// Inner objective $M^2(V_a) + M^2(V_b)$ for the recorded `(best_lep_mask, best_sjet_mask)`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub inner_metric: f64,
     /// Excess over the global winning `outer_metric` (`outer_metric - winner_outer_metric`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub delta_outer_from_winner: f64,
     /// Minimum invisible system mass `M_I` produced by `InvM` for this candidate.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_i: f64,
     /// Zero-based global rank when all outer candidates are sorted by `(outer_metric, isr_mask)`
     /// ascending (`0` = natural winner).
@@ -399,7 +353,7 @@ pub struct Phase1SearchSpace {
     /// Winning inner `sjet_mask` selected by RJR.
     pub winner_sjet_mask: u64,
     /// Minimum outer transverse objective achieved by the RJR winner.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub winner_outer_metric: f64,
     /// Outer `isr_mask` actually used for Phases 2–4 (differs from winner when overridden).
     pub selected_isr_mask: u64,
@@ -434,45 +388,36 @@ pub struct Phase2InvisibleSplit {
     /// Which kinematic branch (`BranchA`, `BranchB`, or `BranchC`) fired in `MinMassesSqInvJigsaw`.
     pub split_branch: SplitBranch,
     /// Minimum invisible system mass $M_I = |p_{V_a}(V)| + |p_{V_b}(V)|$ set by `InvM`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub m_i: f64,
     /// Longitudinal rapidity $y_V$ of the visible `S` system (`jets_S + leps_total`) matched by `InvEta`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub y_v: f64,
     /// Velocity vector $\vec{\beta}_{S}$ of the sparticle system $S = V + I$ in the lab frame.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub beta_cm: Vec3,
     /// Velocity vector $\vec{\beta}_{I|S}$ of the invisible system inside $S$ (zero on `BranchA`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub beta_inv: Vec3,
     /// Velocity vector $\vec{\beta}_{V|S}$ of the visible system inside $S$ (zero on `BranchA`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub beta_vis: Vec3,
     /// Unit split direction $\hat{u} = \mathrm{unit}(\vec{p}_{V_a}(I) - \vec{p}_{V_b}(I))$ inside $I$
     /// (zero on degenerate branches `BranchA`/`BranchB`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub split_axis_u: Vec3,
     /// Back-to-back invisible child momentum magnitude $p_I^* = \mathrm{get\_p}(M_I, 0, 0)$
     /// (zero on degenerate branches `BranchA`/`BranchB`).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub p_inv_star: f64,
     /// Total invisible four-vector $I$ in the lab frame after `InvM` and `InvEta`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub i_lab: FourVector,
     /// Raw hemisphere `a` invisible four-vector `X1a` in the lab frame.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x1a_lab: FourVector,
     /// Raw hemisphere `b` invisible four-vector `X1b` in the lab frame.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x1b_lab: FourVector,
 }
 
@@ -527,10 +472,10 @@ pub struct SideRelabeling {
     /// Output hemisphere label assigned to raw side `b` (`"b"` or `"a"`).
     pub raw_b_to: String,
     /// Lab visible mass of raw side `a`: `(La + Ja).m()`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub raw_a_visible_mass: f64,
     /// Lab visible mass of raw side `b`: `(Lb + Jb).m()`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub raw_b_visible_mass: f64,
 }
 
@@ -551,23 +496,17 @@ pub struct FrameNode {
     /// Production frame ID in which `p_in_production_frame` is stored (`None` for `LAB`).
     pub production_frame: Option<usize>,
     /// Stored four-vector in this node's production frame (exact `RestFrame::m_P`).
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub p_in_production_frame: FourVector,
     /// Four-vector transported to `LAB` along the exact ancestry boost chain.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub p_in_lab: FourVector,
     /// Lorentz boost vector $\vec{\beta}$ from `parent` into this frame's rest frame
     /// (`Vec3::ZERO` for `LAB` and terminal leaves).
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub boost_from_parent: Vec3,
     /// Lorentz factor $\gamma = (1 - |\vec{\beta}|^2)^{-1/2}$ of `boost_from_parent`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::f64_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub gamma_from_parent: f64,
     /// Original jet/lepton reference for dynamic [`FrameNodeKind::AssembledLeaf`] nodes.
     pub source_object: Option<SourceObjectRef>,
@@ -590,16 +529,24 @@ pub struct Phase3FrameTree {
 }
 
 impl Phase3FrameTree {
+    fn node(&self, id: usize) -> Result<&FrameNode, RjrError> {
+        self.nodes.get(id).ok_or(RjrError::UnknownFrame { id })
+    }
+
     /// Returns the chain of node IDs from `LAB` (excluded) down to `target` (included).
-    fn path_from_lab(&self, target: usize) -> Vec<usize> {
-        let mut chain = Vec::with_capacity(8);
-        let mut cur = target;
-        while let Some(p) = self.nodes[cur].parent {
-            chain.push(cur);
-            cur = p;
+    fn path_from_lab(&self, target: usize) -> Result<Vec<usize>, RjrError> {
+        let mut path = Vec::with_capacity(8);
+        let mut id = target;
+        while let Some(parent) = self.node(id)?.parent {
+            if path.len() == self.nodes.len() {
+                // A deserialized tree can contain a parent cycle.
+                return Err(RjrError::UnknownFrame { id: target });
+            }
+            path.push(id);
+            id = parent;
         }
-        chain.reverse();
-        chain
+        path.reverse();
+        Ok(path)
     }
 
     /// Evaluates the four-vector of `node_id` as observed in the rest frame of `ref_node_id`,
@@ -607,47 +554,28 @@ impl Phase3FrameTree {
     /// (LCA) boost chain.
     ///
     /// # Errors
-    /// Returns [`RjrError::UnknownFrame`] if either `node_id` or `ref_node_id` is out of bounds.
+    /// Returns [`RjrError::UnknownFrame`] if either `node_id` or `ref_node_id` is out of bounds,
+    /// or if their ancestry in a deserialized tree is broken or cyclic.
     pub fn four_vector_in(
         &self,
         node_id: usize,
         ref_node_id: usize,
     ) -> Result<FourVector, RjrError> {
-        if node_id >= self.nodes.len() {
-            return Err(RjrError::UnknownFrame { id: node_id });
-        }
-        if ref_node_id >= self.nodes.len() {
-            return Err(RjrError::UnknownFrame { id: ref_node_id });
-        }
-        let node = &self.nodes[node_id];
-        let mut v = node.p_in_production_frame;
+        let node = self.node(node_id)?;
+        self.node(ref_node_id)?;
+        let v = node.p_in_production_frame;
         if v.e <= MIN_FRAME_ENERGY {
             return Ok(FourVector::ZERO);
         }
-        let prod = node.production_frame.unwrap_or(frame_idx::LAB);
-        if ref_node_id == prod {
+        let production_frame = node.production_frame.unwrap_or(frame_idx::LAB);
+        if ref_node_id == production_frame {
             return Ok(v);
         }
-        let src_path = self.path_from_lab(prod);
-        let dst_path = self.path_from_lab(ref_node_id);
-        let mut common = 0usize;
-        let lim = src_path.len().min(dst_path.len());
-        while common < lim && src_path[common] == dst_path[common] {
-            common += 1;
-        }
-        for &step in src_path[common..].iter().rev() {
-            let b = self.nodes[step].boost_from_parent;
-            if b.mag() < 1.0 {
-                v = v.boost(b);
-            }
-        }
-        for &step in &dst_path[common..] {
-            let b = self.nodes[step].boost_from_parent;
-            if b.mag() < 1.0 {
-                v = v.boost(-b);
-            }
-        }
-        Ok(v)
+        let from = self.path_from_lab(production_frame)?;
+        let to = self.path_from_lab(ref_node_id)?;
+        Ok(boost_between(v, &from, &to, |id| {
+            self.nodes[id].boost_from_parent
+        }))
     }
 
     /// Looks up a frame node by its exact name (e.g. `"CM"`, `"X2a"`, `"sJa_j0"`).
@@ -664,31 +592,25 @@ pub struct Phase4Observables {
     /// Complete bit-exact `JetsLeps_ISR` observable bundle.
     pub output: JetsLepsIsrOutput,
     /// Unit recoil axis $\hat{d} = \mathrm{unit}(\vec{p}_S(\mathrm{CM}))$ used for parallel boost removal.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub axis_d: Vec3,
     /// Parallel boost component removed from visible children in `S`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub boost_vis: Vec3,
     /// Parallel boost component removed from invisible children in `S`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub boost_inv: Vec3,
     /// Relabeled parallel-boost-removed parent four-vector $X_{2a,\perp}$ in `S`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x2a_perp: FourVector,
     /// Relabeled parallel-boost-removed parent four-vector $X_{2b,\perp}$ in `S`.
-    #[cfg_attr(
-        feature = "serde",
-        serde(with = "super::serde_float::four_vector_exact")
-    )]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub x2b_perp: FourVector,
     /// 3-momentum $\vec{p}_S(\mathrm{CM})$ used for `PISR` and `RISR`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub v_p_isr_cm: Vec3,
     /// Combined invisible 3-momentum $\vec{p}_{X1a}(\mathrm{CM}) + \vec{p}_{X1b}(\mathrm{CM})$ used for `RISR`.
-    #[cfg_attr(feature = "serde", serde(with = "super::serde_float::vec3_exact"))]
+    #[cfg_attr(feature = "serde", serde(with = "super::serde_exact"))]
     pub v_p_inv_cm: Vec3,
 }
 
@@ -740,830 +662,502 @@ pub fn solve_with_override_ref(
 }
 
 fn validate_override(candidate: CandidateOverride, nj: usize, nl: usize) -> Result<(), RjrError> {
+    let CandidateOverride {
+        isr_mask,
+        lep_mask,
+        sjet_mask,
+    } = candidate;
     let full_jet_mask = (1u64 << nj) - 1;
-    if candidate.isr_mask >= full_jet_mask {
-        return Err(RjrError::InvalidOverride {
-            message: format!(
-                "isr_mask {} is invalid for Njet={nj} (must be < {full_jet_mask} so at least 1 jet stays in ISR)",
-                candidate.isr_mask
-            ),
-        });
-    }
     let lep_limit = 1u64 << nl;
-    if candidate.lep_mask >= lep_limit {
-        return Err(RjrError::InvalidOverride {
-            message: format!(
-                "lep_mask {} is out of range for Nlep={nl} (must be < {lep_limit})",
-                candidate.lep_mask
-            ),
-        });
-    }
-    let n_s = candidate.isr_mask.count_ones() as usize;
-    let sjet_limit = 1u64 << n_s;
-    if candidate.sjet_mask >= sjet_limit {
-        return Err(RjrError::InvalidOverride {
-            message: format!(
-                "sjet_mask {} is out of range for Njet_S={n_s} (must be < {sjet_limit})",
-                candidate.sjet_mask
-            ),
-        });
-    }
-    Ok(())
-}
+    let n_s = isr_mask.count_ones();
 
-fn build_sides(
-    nj: usize,
-    nl: usize,
-    isr_mask: u64,
-    lep_mask: u64,
-    sjet_mask: u64,
-) -> (Vec<ObjectSide>, Vec<ObjectSide>) {
-    let mut jet_side = Vec::with_capacity(nj);
-    let mut s_pos = 0usize;
-    for i in 0..nj {
-        if ((isr_mask >> i) & 1) == 0 {
-            jet_side.push(ObjectSide::Isr);
-        } else {
-            let side = if ((sjet_mask >> s_pos) & 1) == 0 {
-                ObjectSide::SideA
-            } else {
-                ObjectSide::SideB
-            };
-            jet_side.push(side);
-            s_pos += 1;
-        }
-    }
-    let mut lep_side = Vec::with_capacity(nl);
-    for i in 0..nl {
-        let side = if ((lep_mask >> i) & 1) == 0 {
-            ObjectSide::SideA
-        } else {
-            ObjectSide::SideB
-        };
-        lep_side.push(side);
-    }
-    (jet_side, lep_side)
-}
-
-fn build_phase3_tree(tree: &SolvedT0Tree) -> Phase3FrameTree {
-    let mut nodes: Vec<FrameNode> = Vec::with_capacity(frame_idx::COUNT + 16);
-
-    // Static frames 0..16 in canonical frame_idx order.
-    let static_children: [&[usize]; frame_idx::COUNT] = [
-        &[frame_idx::CM],                                  // LAB
-        &[frame_idx::S, frame_idx::ISR],                   // CM
-        &[frame_idx::X2A, frame_idx::X2B],                 // S
-        &[],                                               // ISR
-        &[frame_idx::SJA, frame_idx::SLA, frame_idx::X1A], // X2a
-        &[frame_idx::SJB, frame_idx::SLB, frame_idx::X1B], // X2b
-        &[frame_idx::JA],                                  // sJa
-        &[frame_idx::LA],                                  // sLa
-        &[],                                               // X1a
-        &[frame_idx::JB],                                  // sJb
-        &[frame_idx::LB],                                  // sLb
-        &[],                                               // X1b
-        &[],                                               // Ja
-        &[],                                               // La
-        &[],                                               // Jb
-        &[],                                               // Lb
-    ];
-
-    for f in 0..frame_idx::COUNT {
-        let kind = match f {
-            frame_idx::LAB => FrameNodeKind::Lab,
-            frame_idx::CM | frame_idx::S | frame_idx::X2A | frame_idx::X2B => FrameNodeKind::Decay,
-            frame_idx::SJA | frame_idx::SLA | frame_idx::SJB | frame_idx::SLB => {
-                FrameNodeKind::SelfAssembling
-            }
-            frame_idx::ISR | frame_idx::JA | frame_idx::LA | frame_idx::JB | frame_idx::LB => {
-                FrameNodeKind::VisibleLeaf
-            }
-            frame_idx::X1A | frame_idx::X1B => FrameNodeKind::InvisibleLeaf,
-            _ => unreachable!(),
-        };
-        let parent = if f == frame_idx::LAB {
-            None
-        } else {
-            Some(T0_PARENT[f])
-        };
-        let b = tree.beta_in_parent[f];
-        let is_analysis_leaf = matches!(f, frame_idx::ISR | frame_idx::X1A | frame_idx::X1B);
-        nodes.push(FrameNode {
-            id: f,
-            name: T0_NAMES[f].to_string(),
-            kind,
-            parent,
-            children: static_children[f].to_vec(),
-            production_frame: parent,
-            p_in_production_frame: tree.stored[f],
-            p_in_lab: tree.lab[f],
-            boost_from_parent: b,
-            gamma_from_parent: gamma_from_beta(b),
-            source_object: None,
-            is_analysis_leaf,
-        });
-    }
-
-    // Attach dynamically assembled SelfAssemblingRecoFrame nodes under [sJa, sLa, sJb, sLb].
-    let group_meta = [
-        (frame_idx::SJA, "sJa", ObjectKind::Jet, 'j'),
-        (frame_idx::SLA, "sLa", ObjectKind::Lepton, 'l'),
-        (frame_idx::SJB, "sJb", ObjectKind::Jet, 'j'),
-        (frame_idx::SLB, "sLb", ObjectKind::Lepton, 'l'),
-    ];
-
-    for (g, &(static_parent, prefix, obj_kind, tag_char)) in group_meta.iter().enumerate() {
-        let records = &tree.assembly_records[g];
-        let orig_indices = &tree.assembly_orig_indices[g];
-        let mut local_to_node = Vec::with_capacity(records.len());
-        let mut decay_counter = 0usize;
-
-        for rec in records {
-            let parent_id = match rec.local_parent {
-                None => static_parent,
-                Some(lp) => local_to_node[lp],
-            };
-            let node_id = nodes.len();
-            local_to_node.push(node_id);
-            nodes[parent_id].children.push(node_id);
-
-            let (name, kind, source_object) = if rec.is_leaf {
-                let local_idx = rec.local_element_index.unwrap_or(0);
-                let orig = orig_indices[local_idx];
-                (
-                    format!("{prefix}_{tag_char}{orig}"),
-                    FrameNodeKind::AssembledLeaf,
-                    Some(SourceObjectRef {
-                        kind: obj_kind,
-                        index: orig,
-                    }),
-                )
-            } else {
-                let name = format!("{prefix}_d{decay_counter}");
-                decay_counter += 1;
-                (name, FrameNodeKind::AssembledDecay, None)
-            };
-
-            nodes.push(FrameNode {
-                id: node_id,
-                name,
-                kind,
-                parent: Some(parent_id),
-                children: Vec::new(),
-                production_frame: Some(parent_id),
-                p_in_production_frame: rec.stored,
-                p_in_lab: rec.p_in_lab,
-                boost_from_parent: rec.boost_in_parent,
-                gamma_from_parent: gamma_from_beta(rec.boost_in_parent),
-                source_object,
-                is_analysis_leaf: rec.is_leaf,
-            });
-        }
-    }
-
-    // Build DFS pre-order display list starting from LAB.
-    let mut display_order = Vec::with_capacity(nodes.len());
-    fn dfs_order(nodes: &[FrameNode], cur: usize, out: &mut Vec<usize>) {
-        out.push(cur);
-        for &ch in &nodes[cur].children {
-            dfs_order(nodes, ch, out);
-        }
-    }
-    dfs_order(&nodes, frame_idx::LAB, &mut display_order);
-
-    let raw_a_visible_mass = (tree.lab[frame_idx::LA] + tree.lab[frame_idx::JA]).m();
-    let raw_b_visible_mass = (tree.lab[frame_idx::LB] + tree.lab[frame_idx::JB]).m();
-    let b_side_is_a = raw_b_visible_mass > raw_a_visible_mass;
-
-    let raw_to_relabeled = SideRelabeling {
-        b_side_is_a,
-        raw_a_to: if b_side_is_a { "b" } else { "a" }.to_string(),
-        raw_b_to: if b_side_is_a { "a" } else { "b" }.to_string(),
-        raw_a_visible_mass,
-        raw_b_visible_mass,
+    let message = if isr_mask >= full_jet_mask {
+        format!("isr_mask {isr_mask} is invalid for Njet={nj} (must be < {full_jet_mask} so at least 1 jet stays in ISR)")
+    } else if lep_mask >= lep_limit {
+        format!("lep_mask {lep_mask} is out of range for Nlep={nl} (must be < {lep_limit})")
+    } else if sjet_mask >= 1u64 << n_s {
+        let sjet_limit = 1u64 << n_s;
+        format!("sjet_mask {sjet_mask} is out of range for Njet_S={n_s} (must be < {sjet_limit})")
+    } else {
+        return Ok(());
     };
+    Err(RjrError::InvalidOverride { message })
+}
 
-    Phase3FrameTree {
-        nodes,
-        display_order,
-        b_side_is_a,
-        raw_to_relabeled,
+fn build_input_objects(
+    raw: &[FourVector],
+    normalized: &[FourVector],
+    btags: &[bool],
+) -> Vec<InputObject> {
+    raw.iter()
+        .zip(normalized)
+        .enumerate()
+        .map(|(index, (&raw, &normalized))| InputObject {
+            index,
+            is_btag: btags.get(index) == Some(&true),
+            raw,
+            normalized,
+            pt: raw.pt(),
+            eta: raw.eta(),
+            phi: raw.phi(),
+            m: raw.m(),
+        })
+        .collect()
+}
+
+/// Outer candidate ordered by rank: `(outer_metric, isr_mask)`, best first.
+struct Ranked(Candidate);
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .outer_metric
+            .total_cmp(&other.0.outer_metric)
+            .then_with(|| self.0.partition.s_jets.cmp(&other.0.partition.s_jets))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_candidate_systems(
-    isr_sum: FourVector,
-    inv_eta: FourVector,
-    ja: FourVector,
-    jb: FourVector,
-    la: FourVector,
-    lb: FourVector,
-    va: FourVector,
-    vb: FourVector,
-    split: InvisibleSplitDetail,
-) -> CandidateSystems {
-    let s_vec = va + vb + inv_eta;
-    let cm_vec = isr_sum + s_vec;
-    let x2a_vec = va + split.x1a;
-    let x2b_vec = vb + split.x1b;
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Ranked {}
+
+/// Outcome of the Phase 1 search: the winner and the candidates to report with their ranks.
+struct RankedSearch {
+    winner: Candidate,
+    reported: Vec<(usize, Candidate)>,
+}
+
+/// Runs the full search, keeping the best `max_candidates` in a bounded heap. The candidate
+/// with jet split `required_split` (or the winner, if nothing else is kept) is always reported.
+fn search_ranked(
+    tables: &SearchTables,
+    met: Vec3,
+    max_candidates: Option<usize>,
+    required_split: Option<usize>,
+) -> RankedSearch {
+    let capacity = max_candidates.unwrap_or(usize::MAX);
+    let required = required_split.map(|s_jets| Ranked(tables.evaluate_split(s_jets, met)));
+    let mut better_than_required = 0;
+    let mut kept = BinaryHeap::new();
+    let winner = tables.search(met, |&candidate| {
+        let candidate = Ranked(candidate);
+        if required.as_ref().is_some_and(|r| candidate < *r) {
+            better_than_required += 1;
+        }
+        kept.push(candidate);
+        if kept.len() > capacity {
+            kept.pop(); // the worst candidate
+        }
+    });
+
+    let mut reported: Vec<(usize, Candidate)> = kept
+        .into_sorted_vec()
+        .into_iter()
+        .map(|ranked| ranked.0)
+        .enumerate()
+        .collect();
+    match required {
+        Some(required) if better_than_required >= reported.len() => {
+            reported.push((better_than_required, required.0));
+        }
+        None if reported.is_empty() => reported.push((0, winner)),
+        _ => {}
+    }
+    RankedSearch { winner, reported }
+}
+
+fn build_candidate_systems(tables: &SearchTables, candidate: &Candidate) -> CandidateSystems {
+    let Candidate { va, vb, inv, .. } = *candidate;
+    let split = split_invisible_2body(inv, va, vb, 0.0, 0.0);
+    let [ja, la, jb, lb] = tables.hemisphere_sums(candidate.partition);
+    let isr = tables.isr_sum(candidate.partition);
+    let s = va + vb + inv;
+    let cm = isr + s;
+    let x2a = va + split.inv_a;
+    let x2b = vb + split.inv_b;
     CandidateSystems {
-        cm: cm_vec,
-        isr: isr_sum,
-        s: s_vec,
-        i: inv_eta,
+        cm,
+        isr,
+        s,
+        i: inv,
         va,
         vb,
         ja,
         jb,
         la,
         lb,
-        x1a: split.x1a,
-        x1b: split.x1b,
-        x2a: x2a_vec,
-        x2b: x2b_vec,
-        m_cm: cm_vec.m(),
-        m_isr: isr_sum.m(),
-        m_s: s_vec.m(),
-        m_i: inv_eta.m(),
+        x1a: split.inv_a,
+        x1b: split.inv_b,
+        x2a,
+        x2b,
+        m_cm: cm.m(),
+        m_isr: isr.m(),
+        m_s: s.m(),
+        m_i: inv.m(),
         m_va: va.m(),
         m_vb: vb.m(),
-        m_x2a: x2a_vec.m(),
-        m_x2b: x2b_vec.m(),
-        split_branch: split.branch,
+        m_x2a: x2a.m(),
+        m_x2b: x2b.m(),
+        split_branch: split.branch.into(),
     }
 }
 
-#[inline]
-fn cmp_outer_key(a_metric: f64, a_mask: u64, b_metric: f64, b_mask: u64) -> Ordering {
-    a_metric
-        .total_cmp(&b_metric)
-        .then_with(|| a_mask.cmp(&b_mask))
-}
-
-/// Max-heap wrapper ordered by `(outer_metric, isr_mask)` so the worst kept candidate
-/// sits at the top of a bounded top-`k` [`BinaryHeap`].
-struct HeapEntry(OuterCandidate);
-
-impl PartialEq for HeapEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for HeapEntry {}
-
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        cmp_outer_key(
-            self.0.outer_metric,
-            self.0.isr_mask,
-            other.0.outer_metric,
-            other.0.isr_mask,
-        )
-    }
-}
-
-enum CandidateStorage {
-    Unbounded(Vec<OuterCandidate>),
-    Bounded {
-        cap: usize,
-        heap: BinaryHeap<HeapEntry>,
-        fallback_winner: Option<Box<OuterCandidate>>,
-        override_evicted: Option<Box<OuterCandidate>>,
-    },
-}
-
-struct TraceSearchVisitor {
-    nj: usize,
-    nl: usize,
-    include_inner_trials: bool,
-    override_target: Option<(f64, u64)>,
-    override_better_count: usize,
-    total_inner_trials: usize,
-    scratch_trials: Vec<InnerTrial>,
-    recycled_trials: Option<Vec<InnerTrial>>,
-    storage: CandidateStorage,
-}
-
-impl TraceSearchVisitor {
-    fn new(
-        nj: usize,
-        nl: usize,
-        full_jet_mask: usize,
-        options: TraceOptions,
-        override_target: Option<(f64, u64)>,
-    ) -> Self {
-        let storage = match options.max_outer_candidates {
-            None => CandidateStorage::Unbounded(Vec::with_capacity(full_jet_mask)),
-            Some(cap) => {
-                let reserve = cap.min(full_jet_mask);
-                CandidateStorage::Bounded {
-                    cap,
-                    heap: BinaryHeap::with_capacity(reserve.saturating_add(1)),
-                    fallback_winner: None,
-                    override_evicted: None,
-                }
-            }
-        };
-        Self {
-            nj,
-            nl,
-            include_inner_trials: options.include_inner_trials,
-            override_target,
-            override_better_count: 0,
-            total_inner_trials: 0,
-            scratch_trials: Vec::new(),
-            recycled_trials: None,
-            storage,
-        }
-    }
-
-    fn build_candidate(&mut self, eval: &OuterEval) -> OuterCandidate {
-        let split = split_invisible(eval.inv_eta, eval.va, eval.vb);
-        let (jet_side, lep_side) = build_sides(
-            self.nj,
-            self.nl,
-            eval.isr_mask,
-            eval.best_lep_mask,
-            eval.best_sjet_mask,
-        );
-        let systems = build_candidate_systems(
-            eval.isr_sum,
-            eval.inv_eta,
-            eval.ja,
-            eval.jb,
-            eval.la,
-            eval.lb,
-            eval.va,
-            eval.vb,
-            split,
-        );
-        let inner_trials = if self.include_inner_trials {
-            let mut tvec = core::mem::take(&mut self.scratch_trials);
-            if let Some(recycled) = self.recycled_trials.take() {
-                self.scratch_trials = recycled;
-            }
-            for t in &mut tvec {
-                t.delta_from_best = t.metric - eval.inner_metric;
-                t.is_inner_winner =
-                    t.lep_mask == eval.best_lep_mask && t.sjet_mask == eval.best_sjet_mask;
-            }
-            Some(tvec)
-        } else {
-            None
-        };
-        OuterCandidate {
-            isr_mask: eval.isr_mask,
-            best_lep_mask: eval.best_lep_mask,
-            best_sjet_mask: eval.best_sjet_mask,
-            outer_metric: eval.outer_metric,
-            inner_metric: eval.inner_metric,
-            delta_outer_from_winner: 0.0,
-            m_i: eval.m_i,
-            rank: 0,
-            is_winner: false,
-            tied_with_winner: false,
-            jet_side,
-            lep_side,
-            systems,
-            inner_trials,
-        }
-    }
-
-    fn into_ranked_candidates(
-        self,
-        winner_isr_mask: u64,
-        best_outer: f64,
-    ) -> (Vec<OuterCandidate>, usize) {
-        let total_inner_trials = self.total_inner_trials;
-        let override_rank = self.override_better_count;
-
-        let mut candidates = match self.storage {
-            CandidateStorage::Unbounded(mut v) => {
-                v.sort_by(|a, b| {
-                    cmp_outer_key(a.outer_metric, a.isr_mask, b.outer_metric, b.isr_mask)
-                });
-                for (rank, c) in v.iter_mut().enumerate() {
-                    c.rank = rank;
-                    c.delta_outer_from_winner = c.outer_metric - best_outer;
-                    c.is_winner = c.isr_mask == winner_isr_mask;
-                    c.tied_with_winner = !c.is_winner && c.outer_metric == best_outer;
-                }
-                v
-            }
-            CandidateStorage::Bounded {
-                cap,
-                heap,
-                fallback_winner,
-                override_evicted,
-            } => {
-                let mut kept: Vec<OuterCandidate> = heap.into_iter().map(|e| e.0).collect();
-                kept.sort_by(|a, b| {
-                    cmp_outer_key(a.outer_metric, a.isr_mask, b.outer_metric, b.isr_mask)
-                });
-                for (rank, c) in kept.iter_mut().enumerate() {
-                    c.rank = rank;
-                    c.delta_outer_from_winner = c.outer_metric - best_outer;
-                    c.is_winner = c.isr_mask == winner_isr_mask;
-                    c.tied_with_winner = !c.is_winner && c.outer_metric == best_outer;
-                }
-                if let Some(mut ov) = override_evicted.map(|b| *b) {
-                    ov.rank = override_rank;
-                    ov.delta_outer_from_winner = ov.outer_metric - best_outer;
-                    ov.is_winner = ov.isr_mask == winner_isr_mask;
-                    ov.tied_with_winner = !ov.is_winner && ov.outer_metric == best_outer;
-                    kept.push(ov);
-                } else if cap == 0 {
-                    if let Some(mut win) = fallback_winner.map(|b| *b) {
-                        win.rank = 0;
-                        win.delta_outer_from_winner = 0.0;
-                        win.is_winner = true;
-                        win.tied_with_winner = false;
-                        kept.push(win);
-                    }
-                }
-                kept
-            }
-        };
-
-        // Ensure strict post-condition: the winner itself never sets tied_with_winner.
-        for c in &mut candidates {
-            if c.is_winner {
-                c.tied_with_winner = false;
-            }
-        }
-        (candidates, total_inner_trials)
-    }
-}
-
-impl SearchVisitor for TraceSearchVisitor {
-    #[inline]
-    fn begin_outer(&mut self, _isr_code: usize, n_inner_trials: usize) {
-        self.total_inner_trials += n_inner_trials;
-        if self.include_inner_trials {
-            self.scratch_trials.clear();
-            if self.scratch_trials.capacity() < n_inner_trials {
-                self.scratch_trials
-                    .reserve(n_inner_trials - self.scratch_trials.len());
-            }
-        }
-    }
-
-    #[inline]
-    fn on_inner_trial(
-        &mut self,
-        lep_mask: u64,
-        sjet_mask: u64,
-        va: FourVector,
-        vb: FourVector,
-        metric: f64,
-    ) {
-        if self.include_inner_trials {
-            self.scratch_trials.push(InnerTrial {
-                lep_mask,
-                sjet_mask,
+/// Every `(lep_mask, sjet_mask)` trial of the ISR/S jet split won by `best`.
+fn build_inner_trials(tables: &SearchTables, best: &Candidate) -> Vec<InnerTrial> {
+    let s_jets = best.partition.s_jets;
+    let n_lep_masks = tables.lep_sums.len();
+    let n_sjet_masks = 1 << s_jets.count_ones();
+    let mut trials = Vec::with_capacity(n_lep_masks * n_sjet_masks);
+    for b_leps in 0..n_lep_masks {
+        let mut b_jets = 0;
+        for sjet_mask in 0..n_sjet_masks {
+            let partition = Partition {
+                s_jets,
+                b_jets,
+                b_leps,
+            };
+            let [ja, la, jb, lb] = tables.hemisphere_sums(partition);
+            let va = ja + la;
+            let vb = jb + lb;
+            let metric = va.m2() + vb.m2();
+            trials.push(InnerTrial {
+                lep_mask: b_leps as u64,
+                sjet_mask: sjet_mask as u64,
                 metric,
-                delta_from_best: 0.0,
-                is_inner_winner: false,
+                delta_from_best: metric - best.inner_metric,
+                is_inner_winner: partition == best.partition,
                 m_va: va.m(),
                 m_vb: vb.m(),
             });
+            b_jets = next_subset(b_jets, s_jets);
         }
     }
+    trials
+}
 
-    fn on_outer_candidate(&mut self, eval: &OuterEval, is_new_best: bool) {
-        if let Some((ov_metric, ov_mask)) = self.override_target {
-            if cmp_outer_key(eval.outer_metric, eval.isr_mask, ov_metric, ov_mask) == Ordering::Less
-            {
-                self.override_better_count += 1;
-            }
+fn build_phase1(
+    tables: &SearchTables,
+    search: &RankedSearch,
+    selected: &Candidate,
+    is_overridden: bool,
+    include_inner_trials: bool,
+) -> Phase1SearchSpace {
+    let n_jets = tables.jets.len();
+    let n_leps = tables.leptons.len();
+    let winner = &search.winner;
+
+    let build_candidate = |&(rank, best): &(usize, Candidate)| {
+        // The selected split reports the hemispheres actually used, which an override may have
+        // forced; its rank and inner trials still refer to its natural best assignment.
+        let is_selected = best.partition.s_jets == selected.partition.s_jets;
+        let shown = if is_selected { selected } else { &best };
+        let partition = shown.partition;
+        let is_winner = partition.s_jets == winner.partition.s_jets;
+        OuterCandidate {
+            isr_mask: partition.s_jets as u64,
+            best_lep_mask: partition.b_leps as u64,
+            best_sjet_mask: partition.sjet_mask(),
+            outer_metric: shown.outer_metric,
+            inner_metric: shown.inner_metric,
+            delta_outer_from_winner: shown.outer_metric - winner.outer_metric,
+            m_i: shown.m_i,
+            rank,
+            is_winner,
+            tied_with_winner: !is_winner && shown.outer_metric == winner.outer_metric,
+            jet_side: (0..n_jets).map(|i| partition.jet_side(i)).collect(),
+            lep_side: (0..n_leps).map(|i| partition.lepton_side(i)).collect(),
+            systems: build_candidate_systems(tables, shown),
+            inner_trials: include_inner_trials.then(|| build_inner_trials(tables, &best)),
         }
-        let is_override_target = self
-            .override_target
-            .is_some_and(|(_, ov_mask)| ov_mask == eval.isr_mask);
+    };
 
-        match &mut self.storage {
-            CandidateStorage::Unbounded(_) => {
-                let cand = self.build_candidate(eval);
-                if let CandidateStorage::Unbounded(ref mut v) = self.storage {
-                    v.push(cand);
-                }
-            }
-            CandidateStorage::Bounded { cap, heap, .. } => {
-                let cap = *cap;
-                if cap == 0 {
-                    if is_override_target {
-                        let cand = self.build_candidate(eval);
-                        if let CandidateStorage::Bounded {
-                            ref mut override_evicted,
-                            ..
-                        } = self.storage
-                        {
-                            *override_evicted = Some(Box::new(cand));
-                        }
-                    } else if self.override_target.is_none() && is_new_best {
-                        let cand = self.build_candidate(eval);
-                        if let CandidateStorage::Bounded {
-                            ref mut fallback_winner,
-                            ..
-                        } = self.storage
-                        {
-                            if let Some(prev) = fallback_winner.replace(Box::new(cand)) {
-                                if let Some(v) = prev.inner_trials {
-                                    self.recycled_trials = Some(v);
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
+    Phase1SearchSpace {
+        total_isr_candidates: tables.jet_sums.len() - 1,
+        total_inner_trials: search_trials(n_jets, n_leps) as usize,
+        winner_isr_mask: winner.partition.s_jets as u64,
+        winner_lep_mask: winner.partition.b_leps as u64,
+        winner_sjet_mask: winner.partition.sjet_mask(),
+        winner_outer_metric: winner.outer_metric,
+        selected_isr_mask: selected.partition.s_jets as u64,
+        selected_lep_mask: selected.partition.b_leps as u64,
+        selected_sjet_mask: selected.partition.sjet_mask(),
+        is_overridden,
+        candidates: search.reported.iter().map(build_candidate).collect(),
+    }
+}
 
-                let enters_heap = heap.len() < cap
-                    || heap.peek().is_some_and(|worst| {
-                        cmp_outer_key(
-                            eval.outer_metric,
-                            eval.isr_mask,
-                            worst.0.outer_metric,
-                            worst.0.isr_mask,
-                        ) == Ordering::Less
-                    });
+fn build_phase2(
+    tables: &SearchTables,
+    selected: &Candidate,
+    split: &SplitInvisible2BodyResult,
+) -> Phase2InvisibleSplit {
+    let visible = tables.jet_sums[selected.partition.s_jets] + tables.all_leptons();
+    Phase2InvisibleSplit {
+        split_branch: split.branch.into(),
+        m_i: selected.m_i,
+        y_v: visible.rapidity(),
+        beta_cm: split.beta_cm,
+        beta_inv: split.beta_inv,
+        beta_vis: split.beta_vis,
+        split_axis_u: split.split_axis_u,
+        p_inv_star: split.p_inv_star,
+        i_lab: selected.inv,
+        x1a_lab: split.inv_a,
+        x1b_lab: split.inv_b,
+    }
+}
 
-                if !enters_heap && !is_override_target {
-                    return;
-                }
+/// Name and kind of every static frame, indexed by [`frame_idx`].
+const STATIC_FRAMES: [(&str, FrameNodeKind); frame_idx::COUNT] = [
+    ("LAB", FrameNodeKind::Lab),
+    ("CM", FrameNodeKind::Decay),
+    ("S", FrameNodeKind::Decay),
+    ("ISR", FrameNodeKind::VisibleLeaf),
+    ("X2a", FrameNodeKind::Decay),
+    ("X2b", FrameNodeKind::Decay),
+    ("sJa", FrameNodeKind::SelfAssembling),
+    ("sLa", FrameNodeKind::SelfAssembling),
+    ("X1a", FrameNodeKind::InvisibleLeaf),
+    ("sJb", FrameNodeKind::SelfAssembling),
+    ("sLb", FrameNodeKind::SelfAssembling),
+    ("X1b", FrameNodeKind::InvisibleLeaf),
+    ("Ja", FrameNodeKind::VisibleLeaf),
+    ("La", FrameNodeKind::VisibleLeaf),
+    ("Jb", FrameNodeKind::VisibleLeaf),
+    ("Lb", FrameNodeKind::VisibleLeaf),
+];
 
-                let cand = self.build_candidate(eval);
-                let ov_mask_opt = self.override_target.map(|(_, m)| m);
+/// Appends a node, registers it with its parent, and returns its ID.
+fn push_node(
+    nodes: &mut Vec<FrameNode>,
+    name: String,
+    kind: FrameNodeKind,
+    parent: Option<usize>,
+    state: &FrameState,
+    source_object: Option<SourceObjectRef>,
+) -> usize {
+    let id = nodes.len();
+    if let Some(parent) = parent {
+        nodes[parent].children.push(id);
+    }
+    nodes.push(FrameNode {
+        id,
+        name,
+        kind,
+        parent,
+        children: Vec::new(),
+        production_frame: parent,
+        p_in_production_frame: state.in_parent,
+        p_in_lab: state.in_lab,
+        boost_from_parent: state.boost,
+        gamma_from_parent: gamma_from_beta(state.boost),
+        source_object,
+        is_analysis_leaf: matches!(
+            kind,
+            FrameNodeKind::InvisibleLeaf | FrameNodeKind::AssembledLeaf
+        ) || id == frame_idx::ISR,
+    });
+    id
+}
 
-                if let CandidateStorage::Bounded {
-                    ref mut heap,
-                    ref mut override_evicted,
-                    ..
-                } = self.storage
-                {
-                    if enters_heap {
-                        if heap.len() == cap {
-                            if let Some(evicted) = heap.pop() {
-                                if ov_mask_opt == Some(evicted.0.isr_mask) {
-                                    *override_evicted = Some(Box::new(evicted.0));
-                                } else if let Some(v) = evicted.0.inner_trials {
-                                    self.recycled_trials = Some(v);
-                                }
-                            }
-                        }
-                        heap.push(HeapEntry(cand));
-                    } else if is_override_target {
-                        *override_evicted = Some(Box::new(cand));
-                    }
-                }
-            }
-        }
+/// Appends the frames assembled inside the self-assembling frame `root`. `inputs` maps each
+/// element of its group to an input jet or lepton index.
+fn push_assembled_nodes(
+    nodes: &mut Vec<FrameNode>,
+    root: usize,
+    frames: &[AssembledFrame],
+    object_kind: ObjectKind,
+    inputs: &[usize],
+) {
+    let (prefix, _) = STATIC_FRAMES[root];
+    let tag = match object_kind {
+        ObjectKind::Jet => 'j',
+        ObjectKind::Lepton => 'l',
+    };
+    let first_id = nodes.len();
+    let mut n_decays = 0;
+    for frame in frames {
+        let parent = frame.parent.map_or(root, |position| first_id + position);
+        let (name, kind, source) = if let Some(element) = frame.element {
+            let index = inputs[element];
+            let source = SourceObjectRef {
+                kind: object_kind,
+                index,
+            };
+            let name = format!("{prefix}_{tag}{index}");
+            (name, FrameNodeKind::AssembledLeaf, Some(source))
+        } else {
+            let name = format!("{prefix}_d{n_decays}");
+            n_decays += 1;
+            (name, FrameNodeKind::AssembledDecay, None)
+        };
+        push_node(nodes, name, kind, Some(parent), &frame.state, source);
+    }
+}
+
+fn push_depth_first(nodes: &[FrameNode], id: usize, order: &mut Vec<usize>) {
+    order.push(id);
+    for &child in &nodes[id].children {
+        push_depth_first(nodes, child, order);
+    }
+}
+
+fn build_phase3(tables: &SearchTables, partition: Partition, tree: &SolvedTree) -> Phase3FrameTree {
+    let mut nodes = Vec::with_capacity(frame_idx::COUNT + 16);
+    for (frame, (name, kind)) in STATIC_FRAMES.into_iter().enumerate() {
+        let state = &tree.frames[frame];
+        push_node(
+            &mut nodes,
+            name.to_string(),
+            kind,
+            parent_of(frame),
+            state,
+            None,
+        );
+    }
+
+    let jets_on = |side: ObjectSide| -> Vec<usize> {
+        (0..tables.jets.len())
+            .filter(|&jet| partition.jet_side(jet) == side)
+            .collect()
+    };
+    let leptons_on = |side: ObjectSide| -> Vec<usize> {
+        (0..tables.leptons.len())
+            .filter(|&lepton| partition.lepton_side(lepton) == side)
+            .collect()
+    };
+    let (jet, lepton) = (ObjectKind::Jet, ObjectKind::Lepton);
+    let (side_a, side_b) = (ObjectSide::SideA, ObjectSide::SideB);
+    for (root, group, object_kind, inputs) in [
+        (frame_idx::SJA, JETS_A, jet, jets_on(side_a)),
+        (frame_idx::SLA, LEPS_A, lepton, leptons_on(side_a)),
+        (frame_idx::SJB, JETS_B, jet, jets_on(side_b)),
+        (frame_idx::SLB, LEPS_B, lepton, leptons_on(side_b)),
+    ] {
+        push_assembled_nodes(
+            &mut nodes,
+            root,
+            &tree.assembled[group],
+            object_kind,
+            &inputs,
+        );
+    }
+
+    let mut display_order = Vec::with_capacity(nodes.len());
+    push_depth_first(&nodes, frame_idx::LAB, &mut display_order);
+
+    let lab = |frame: usize| tree.frames[frame].in_lab;
+    let raw_a_visible_mass = (lab(frame_idx::LA) + lab(frame_idx::JA)).m();
+    let raw_b_visible_mass = (lab(frame_idx::LB) + lab(frame_idx::JB)).m();
+    let b_side_is_a = raw_b_visible_mass > raw_a_visible_mass;
+    let (raw_a_to, raw_b_to) = if b_side_is_a { ("b", "a") } else { ("a", "b") };
+
+    Phase3FrameTree {
+        nodes,
+        display_order,
+        b_side_is_a,
+        raw_to_relabeled: SideRelabeling {
+            b_side_is_a,
+            raw_a_to: raw_a_to.to_string(),
+            raw_b_to: raw_b_to.to_string(),
+            raw_a_visible_mass,
+            raw_b_visible_mass,
+        },
     }
 }
 
 fn solve_traced_impl(
     input: EventInputRef<'_>,
-    override_cand: Option<CandidateOverride>,
+    forced: Option<CandidateOverride>,
     options: TraceOptions,
 ) -> Result<EventTrace, RjrError> {
-    let max_trials = options.max_trials.unwrap_or(DEFAULT_MAX_TRIALS);
-    validate_t0_input(input, max_trials)?;
-    let nj = input.jets.len();
-    let nl = input.leptons.len();
-
-    if let Some(cand) = override_cand {
-        validate_override(cand, nj, nl)?;
+    let n_jets = input.jets.len();
+    let n_leps = input.leptons.len();
+    validate_input(input, options.max_trials.unwrap_or(DEFAULT_MAX_TRIALS))?;
+    if let Some(forced) = forced {
+        validate_override(forced, n_jets, n_leps)?;
     }
 
-    // ---- Phase 0: Inputs ----
-    let mut ws = JetsLepsIsrWorkspace::new();
-    prepare_t0_search(input, &mut ws);
-
-    let has_btag = !input.jet_is_btag.is_empty();
-    let mut phase0_jets = Vec::with_capacity(nj);
-    for (i, (&raw, &normalized)) in input.jets.iter().zip(ws.norm_jets.iter()).enumerate() {
-        phase0_jets.push(InputObject {
-            index: i,
-            is_btag: has_btag && input.jet_is_btag[i],
-            raw,
-            normalized,
-            pt: raw.pt(),
-            eta: raw.eta(),
-            phi: raw.phi(),
-            m: raw.m(),
-        });
-    }
-
-    let mut phase0_leps = Vec::with_capacity(nl);
-    for (i, (&raw, &normalized)) in input.leptons.iter().zip(ws.norm_leps.iter()).enumerate() {
-        phase0_leps.push(InputObject {
-            index: i,
-            is_btag: false,
-            raw,
-            normalized,
-            pt: raw.pt(),
-            eta: raw.eta(),
-            phi: raw.phi(),
-            m: raw.m(),
-        });
-    }
+    let mut workspace = JetsLepsIsrWorkspace::new();
+    workspace.reserve(n_jets, n_leps);
+    workspace.tables.load(input.jets, input.leptons);
+    let tables = &workspace.tables;
 
     let phase0_inputs = Phase0Inputs {
-        jets: phase0_jets,
-        leptons: phase0_leps,
+        jets: build_input_objects(input.jets, &tables.jets, input.jet_is_btag),
+        leptons: build_input_objects(input.leptons, &tables.leptons, &[]),
         met: input.met,
         met_pt: input.met.perp(),
         met_phi: input.met.phi(),
     };
 
-    // ---- Phase 1: Unified Combinatoric Search Space (with bounded Top-K heap) ----
-    let full_jet_mask = (1usize << nj) - 1;
-    let full_lep_mask = (1usize << nl) - 1;
-    let leps_total = ws.lep_subsets[full_lep_mask];
-
-    // When both a cap and an override are active, pre-evaluate the overridden `isr_mask`
-    // once so we can count its exact global rank in O(1) memory during the search.
-    let override_target = if let Some(ov) = override_cand {
-        if options.max_outer_candidates.is_some() {
-            let natural =
-                evaluate_outer_candidate(&mut ws, input.met, ov.isr_mask as usize, &mut NoTrace);
-            Some((natural.outer_metric, ov.isr_mask))
-        } else {
-            None
+    let forced_split = forced.map(|c| c.isr_mask as usize);
+    let search = search_ranked(
+        tables,
+        input.met,
+        options.max_outer_candidates,
+        forced_split,
+    );
+    let selected = match forced {
+        Some(c) => {
+            let partition = Partition::from_masks(c.isr_mask, c.lep_mask, c.sjet_mask);
+            tables.evaluate(partition, input.met)
         }
-    } else {
-        None
+        None => search.winner,
     };
-
-    let mut visitor = TraceSearchVisitor::new(nj, nl, full_jet_mask, options, override_target);
-    let winner = search_t0(&mut ws, input.met, &mut visitor);
-    let (mut candidates, total_inner_trials) =
-        visitor.into_ranked_candidates(winner.isr_mask, winner.outer_metric);
-
-    let (selected_isr_mask, selected_lep_mask, selected_sjet_mask, is_overridden) =
-        match override_cand {
-            Some(c) => (c.isr_mask, c.lep_mask, c.sjet_mask, true),
-            None => (winner.isr_mask, winner.lep_mask, winner.sjet_mask, false),
-        };
-
     // Reject empty S (all jets in ISR and zero leptons) consistently with `jets_leps_isr::solve`.
-    if selected_isr_mask == 0 && input.leptons.is_empty() {
-        return Err(RjrError::InvalidInput {
-            message: "JetsLeps_ISR selected partition assigns no visible object to S (Njet_S == 0 and Nlep == 0)".to_string(),
-        });
+    if selected.partition.s_jets == 0 && input.leptons.is_empty() {
+        return Err(RjrError::invalid_input(
+            "JetsLeps_ISR selected partition assigns no visible object to S (Njet_S == 0 and Nlep == 0)",
+        ));
     }
-
-    // ---- Phase 2: Invisible Mass, Rapidity, and Split for the Selected Partition ----
-    let sel_isr_usize = selected_isr_mask as usize;
-    let sel_lep_usize = selected_lep_mask as usize;
-    let sel_sjet_usize = selected_sjet_mask as usize;
-    let sel_isr_sum = ws.jet_subsets[full_jet_mask ^ sel_isr_usize];
-    let sel_jets_s = ws.jet_subsets[sel_isr_usize];
-
-    ws.sjet_buf.clear();
-    for (i, &j) in ws.norm_jets.iter().enumerate() {
-        if ((selected_isr_mask >> i) & 1) != 0 {
-            ws.sjet_buf.push(j);
-        }
-    }
-    let sel_n_s = ws.sjet_buf.len();
-    fill_subset_sums(&ws.sjet_buf, &mut ws.sjet_subsets);
-    let sel_full_s = (1usize << sel_n_s) - 1;
-
-    let sel_ja = ws.sjet_subsets[sel_full_s ^ sel_sjet_usize];
-    let sel_jb = ws.sjet_subsets[sel_sjet_usize];
-    let sel_la = ws.lep_subsets[full_lep_mask ^ sel_lep_usize];
-    let sel_lb = ws.lep_subsets[sel_lep_usize];
-    let sel_va = sel_ja + sel_la;
-    let sel_vb = sel_jb + sel_lb;
-
-    let sel_vis_s = sel_jets_s + leps_total;
-    let sel_inner_metric = sel_va.m2() + sel_vb.m2();
-    let sel_m_i = minimum_mass(sel_va, sel_vb);
-    let sel_inv_m = set_mass_inv(input.met, sel_m_i);
-    let sel_inv_eta = set_rapidity_inv(sel_inv_m, sel_vis_s);
-    let sel_outer_metric =
-        outer_transverse_metric(sel_isr_sum, sel_jets_s, leps_total, sel_inv_eta);
-    let sel_split = split_invisible(sel_inv_eta, sel_va, sel_vb);
-
-    // When an override forces a different inner (lep_mask, sjet_mask) partition on the selected
-    // candidate, record the actual evaluated inner partition, metrics, object sides, and 14 system
-    // four-vectors on that candidate's Phase 1 entry.
-    if is_overridden {
-        if let Some(entry) = candidates
-            .iter_mut()
-            .find(|c| c.isr_mask == selected_isr_mask)
-        {
-            if entry.best_lep_mask != selected_lep_mask
-                || entry.best_sjet_mask != selected_sjet_mask
-            {
-                let (jet_side, lep_side) = build_sides(
-                    nj,
-                    nl,
-                    selected_isr_mask,
-                    selected_lep_mask,
-                    selected_sjet_mask,
-                );
-                entry.best_lep_mask = selected_lep_mask;
-                entry.best_sjet_mask = selected_sjet_mask;
-                entry.inner_metric = sel_inner_metric;
-                entry.m_i = sel_m_i;
-                entry.outer_metric = sel_outer_metric;
-                entry.delta_outer_from_winner = sel_outer_metric - winner.outer_metric;
-                entry.tied_with_winner =
-                    !entry.is_winner && sel_outer_metric == winner.outer_metric;
-                entry.jet_side = jet_side;
-                entry.lep_side = lep_side;
-                entry.systems = build_candidate_systems(
-                    sel_isr_sum,
-                    sel_inv_eta,
-                    sel_ja,
-                    sel_jb,
-                    sel_la,
-                    sel_lb,
-                    sel_va,
-                    sel_vb,
-                    sel_split,
-                );
-            }
-        }
-    }
-
-    let phase1_search = Phase1SearchSpace {
-        total_isr_candidates: full_jet_mask,
-        total_inner_trials,
-        winner_isr_mask: winner.isr_mask,
-        winner_lep_mask: winner.lep_mask,
-        winner_sjet_mask: winner.sjet_mask,
-        winner_outer_metric: winner.outer_metric,
-        selected_isr_mask,
-        selected_lep_mask,
-        selected_sjet_mask,
-        is_overridden,
-        candidates,
-    };
-
-    let phase2_invisible_split = Phase2InvisibleSplit {
-        split_branch: sel_split.branch,
-        m_i: sel_m_i,
-        y_v: sel_vis_s.rapidity(),
-        beta_cm: sel_split.beta_cm,
-        beta_inv: sel_split.beta_inv,
-        beta_vis: sel_split.beta_vis,
-        split_axis_u: sel_split.split_axis_u,
-        p_inv_star: sel_split.p_inv_star,
-        i_lab: sel_inv_eta,
-        x1a_lab: sel_split.x1a,
-        x1b_lab: sel_split.x1b,
-    };
-
-    // ---- Phase 3: Frame Tree Reconstruction ----
-    reconstruct_t0_tree_in_place(
-        selected_isr_mask,
-        selected_lep_mask,
-        selected_sjet_mask,
-        sel_split.x1a,
-        sel_split.x1b,
-        &mut ws,
-        true,
+    let phase1_search = build_phase1(
+        tables,
+        &search,
+        &selected,
+        forced.is_some(),
+        options.include_inner_trials,
     );
-    let phase3_frame_tree = build_phase3_tree(&ws.tree);
 
-    // ---- Phase 4: Observables & Diagnostics ----
-    let mut output = JetsLepsIsrOutput::with_capacity(nj, nl);
-    let diag = compute_t0_observables_into(
-        input,
-        selected_isr_mask,
-        selected_lep_mask,
-        selected_sjet_mask,
-        &ws.tree,
-        &mut output,
-    );
-    let phase4_observables = Phase4Observables {
-        output,
-        axis_d: diag.axis_d,
-        boost_vis: diag.boost_vis,
-        boost_inv: diag.boost_inv,
-        x2a_perp: diag.x2a_perp,
-        x2b_perp: diag.x2b_perp,
-        v_p_isr_cm: diag.v_p_isr_cm,
-        v_p_inv_cm: diag.v_p_inv_cm,
-    };
+    let mut output = JetsLepsIsrOutput::with_capacity(n_jets, n_leps);
+    let (split, boosts) = workspace.reconstruct(input, &selected, true, &mut output);
+    let JetsLepsIsrWorkspace { tables, tree } = &workspace;
 
+    let BoostDiagnostics {
+        axis_d,
+        boost_vis,
+        boost_inv,
+        x2a_perp,
+        x2b_perp,
+        v_p_isr_cm,
+        v_p_inv_cm,
+    } = boosts;
     Ok(EventTrace {
         schema: TRACE_SCHEMA_VERSION.to_string(),
         phase0_inputs,
         phase1_search,
-        phase2_invisible_split,
-        phase3_frame_tree,
-        phase4_observables,
+        phase2_invisible_split: build_phase2(tables, &selected, &split),
+        phase3_frame_tree: build_phase3(tables, selected.partition, tree),
+        phase4_observables: Phase4Observables {
+            output,
+            axis_d,
+            boost_vis,
+            boost_inv,
+            x2a_perp,
+            x2b_perp,
+            v_p_isr_cm,
+            v_p_inv_cm,
+        },
     })
 }
 
