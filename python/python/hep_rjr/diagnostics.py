@@ -1797,6 +1797,7 @@ def jigsaw_comparison(
                     lo = min(eff_x_range[0], min(ref_vals) - 0.05 * max(eff_x_range[1] - eff_x_range[0], 1.0))
                     hi = max(eff_x_range[1], max(ref_vals) + 0.05 * max(eff_x_range[1] - eff_x_range[0], 1.0))
                     eff_x_range = (lo, hi)
+        eff_x_range = _validate_range("x_range", eff_x_range)
         edges = np.linspace(eff_x_range[0], eff_x_range[1], n_bins + 1)
 
     show_ratio = bool(ratio) and len(resolved) >= 2

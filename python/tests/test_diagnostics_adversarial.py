@@ -1,0 +1,143 @@
+"""Adversarial tests for :mod:`hep_rjr.diagnostics`: degenerate, hostile and randomised input.
+
+Everything that does not draw runs with NumPy alone.  The remaining tests are skipped without
+``hep-fig``, Awkward, PyArrow or the native extension.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib.util
+import math
+from pathlib import Path
+import sys
+import types
+import unittest
+import warnings
+
+import numpy as np
+
+try:
+    import hep_rjr  # type: ignore[import-not-found]
+    from hep_rjr import diagnostics as diag
+except ImportError:
+    hep_rjr = None
+    _PATH = Path(__file__).resolve().parents[1] / "python" / "hep_rjr" / "diagnostics.py"
+    _spec = importlib.util.spec_from_file_location("hep_rjr_diagnostics_adversarial", _PATH)
+    assert _spec is not None and _spec.loader is not None
+    diag = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = diag
+    _spec.loader.exec_module(diag)
+
+try:
+    import hep_fig  # type: ignore[import-not-found]
+except ImportError:
+    hep_fig = None
+
+try:
+    import awkward as ak  # type: ignore[import-not-found]
+except ImportError:
+    ak = None
+
+try:
+    import pyarrow as pa  # type: ignore[import-not-found]
+except ImportError:
+    pa = None
+
+NAN, INF = math.nan, math.inf
+
+
+@dataclass
+class _Vector:
+    mag: float
+
+
+@dataclass
+class _Observables:
+    pt_isr: float = 300.0
+    r_isr: float = 0.8
+    m_perp: float = 50.0
+    gamma_t: float = 0.6
+    n_jet_isr: int = 1
+    n_jet_s: int = 1
+
+
+@dataclass
+class _Trace:
+    """Stand-in for ``EventTrace`` with freely chosen values."""
+
+    runner_up_margin: float | None = 0.1
+    m_i: float = 50.0
+    n_recorded_candidates: int = 2
+    beta: float = 0.6
+    gamma: float = 1.25
+    winner: _Observables | None = None
+    runner_up: _Observables | None = None
+
+    def observables(self) -> _Observables:
+        return self.winner or _Observables()
+
+    def select_candidate(self, rank: int) -> _Trace:
+        if self.runner_up is None:
+            raise ValueError(f"candidate {rank} leaves S empty")
+        return _Trace(winner=self.runner_up)
+
+    def edge_boost(self, frame: str) -> tuple[_Vector, float]:
+        if frame == "MISSING":
+            raise ValueError(f"unknown frame {frame!r}")
+        return _Vector(self.beta), self.gamma
+
+
+def _layers(figure, kind, panel=0, label=None):
+    """All layers of one *kind* in a panel, optionally only those whose label contains *label*."""
+    layers = figure.to_dict()["panels"][panel]["layers"]
+    return [
+        layer for layer in layers if layer["kind"] == kind and (label is None or label in layer.get("label", ""))
+    ]
+
+
+def _texts(figure, panel=0):
+    return "\n".join(layer["text"] for layer in _layers(figure, "annotation", panel))
+
+
+def _numbers(value):
+    """Yield all numbers of a nested figure specification."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _numbers(item)
+    elif isinstance(value, float):
+        yield value
+
+
+class _FigureTestCase(unittest.TestCase):
+    def assert_draws(self, build, *args, **kwargs):
+        """Build and render a figure; no warning may leak and no NaN or infinity may reach the specification."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            figure = build(*args, **kwargs)
+            svg = figure.to_svg()
+        self.assertIn("<svg", svg)
+        if build is not diag.correlation_matrix:
+            self.assertTrue(all(math.isfinite(number) for number in _numbers(figure.to_dict())))
+        return figure
+
+    def assert_same_figure(self, first, second):
+        self.assertEqual(first.to_dict(), second.to_dict())
+        self.assertEqual(first.to_svg(), second.to_svg())
+
+
+@unittest.skipIf(hep_fig is None, "hep-fig is not installed")
+class RegressionTests(_FigureTestCase):
+    """Defects found while reviewing the module."""
+
+    def test_automatic_range_that_overflows_is_an_error(self) -> None:
+        """Values near the largest float used to return a figure with an infinite axis that could not be rendered."""
+        with self.assertRaisesRegex(ValueError, "finite"):
+            diag.jigsaw_comparison({"a": [-1.7e308, 1.7e308]})
+        self.assert_draws(diag.jigsaw_comparison, {"a": [-1.7e308, 1.7e308]}, x_range=(-1.0, 1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
