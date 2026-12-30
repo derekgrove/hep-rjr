@@ -202,6 +202,22 @@ class RegressionTests(_FigureTestCase):
                 diag.correlation_matrix(columns, observables=observables).to_svg(),
             )
 
+    def test_tree_boxes_stay_apart_and_inside_the_panel(self) -> None:
+        """Boxes of more than 20 leaves overlapped, and a lone box far below many leaves was cut off."""
+        wide = {0: list(range(1, 41)), **{i: [] for i in range(1, 41)}}
+        lopsided = {0: list(range(1, 18)), 1: [18], 18: [19], 19: [], **{i: [] for i in range(2, 18)}}
+        for children in (wide, lopsided):
+            frames = [{"id": i, "name": f"F{i}", "kind": "Decay", "children": below} for i, below in children.items()]
+            figure = self.assert_draws(diag.tree_diagram, {"lab_frame": 0, "frames": frames})
+            rows: dict[float, list[tuple[float, float]]] = {}
+            for layer in _layers(figure, "band"):
+                xs, ys = zip(*layer["polygons"][0])
+                rows.setdefault(round(sum(ys), 6), []).append((min(xs), max(xs)))
+            for boxes in rows.values():
+                boxes.sort()
+                self.assertTrue(all(left[1] < right[0] for left, right in zip(boxes, boxes[1:])))
+                self.assertTrue(boxes[0][0] > 0.0 and boxes[-1][1] < 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

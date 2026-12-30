@@ -2488,7 +2488,9 @@ def tree_diagram(
     for xs in xs_by_depth:
         xs.sort()
         spacing = min((right - left for left, right in zip(xs, xs[1:])), default=max(usable_w / n_leaves, 0.24))
-        half_w = min(0.088, max(0.022, 0.41 * spacing))
+        # Even tiny boxes must stay clear of each other and of the panel border.
+        available = min(0.47 * spacing, xs[0] - 0.005, 0.995 - xs[-1])
+        half_w = min(0.088, max(0.022, 0.41 * spacing), available)
         # Cap height relative to pixel width so dense 16-leaf nodes stay tidy rectangles.
         half_h_from_aspect = (0.78 * (2.0 * half_w * panel_w)) / (2.0 * panel_h)
         half_h = min(0.050, max(0.020, min(0.22 * row_h, half_h_from_aspect)))
