@@ -17,11 +17,12 @@ provided.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import itertools
 import math
 import os
 import re
 import sys
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -77,93 +78,51 @@ _CANONICAL_EDGE_LABELS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-def _parse_version_tuple(ver: str) -> tuple[int, int] | None:
-    m = re.match(r"^\s*(\d+)(?:\.(\d+))?", str(ver))
-    if m is None:
-        return None
-    return (int(m.group(1)), int(m.group(2) or 0))
-
-
 def _import_hep_fig() -> Any:
     """Lazily import ``hep_fig`` (>= 1.0) only when a diagnostic plot is built."""
     try:
         import hep_fig  # type: ignore[import-not-found]
     except ImportError as exc:
+        raise ImportError('hep_rjr.diagnostics requires hep-fig>=1.0: pip install "hep-rjr[plots]"') from exc
+
+    version = str(getattr(hep_fig, "__version__", "unknown"))
+    major = re.match(r"\s*(\d+)", version)
+    if (major is not None and int(major[1]) < 1) or not hasattr(hep_fig, "Figure"):
         raise ImportError(
-            'hep_rjr.diagnostics requires hep-fig>=1.0: pip install "hep-rjr[plots]"'
-        ) from exc
-
-    ver_str = getattr(hep_fig, "__version__", None)
-    if ver_str is None:
-        try:
-            from importlib import metadata as _il_metadata
-
-            ver_str = _il_metadata.version("hep-fig")
-        except Exception:
-            ver_str = None
-
-    if ver_str is not None:
-        parsed = _parse_version_tuple(str(ver_str))
-        if parsed is not None and parsed < (1, 0):
-            raise ImportError(
-                f'hep_rjr.diagnostics requires hep-fig>=1.0 (found {ver_str!r}): '
-                'pip install -U "hep-rjr[plots]"'
-            )
-    elif not (hasattr(hep_fig, "Figure") and hasattr(hep_fig, "table2d")):
-        raise ImportError(
-            'hep_rjr.diagnostics requires hep-fig>=1.0 (incompatible hep_fig installation): '
-            'pip install -U "hep-rjr[plots]"'
+            f'hep_rjr.diagnostics requires hep-fig>=1.0 (found {version!r}): pip install -U "hep-rjr[plots]"'
         )
     return hep_fig
 
 
-_EXPERIMENT_DISPLAY: dict[str, str] = {
-    "cms": "CMS",
-    "atlas": "ATLAS",
-    "lhcb": "LHCb",
-    "alice": "ALICE",
-    "dune": "DUNE",
-}
+def _grid_header(experiment: str, status: str | None) -> str | None:
+    """TLatex header of a multi-panel grid, e.g. ``#bf{CMS} #it{Preliminary}`` (``None`` without experiment)."""
+    name = experiment.strip().lower()
+    if name == "none":
+        return None
+    header = f"#bf{{{'LHCb' if name == 'lhcb' else name.upper()}}}"
+    status_text = "Preliminary" if status is None else status
+    return f"{header} #it{{{status_text}}}" if status_text else header
 
 
 def _make_figure(
     hf: Any,
+    experiment: str,
+    status: str | None,
+    lumi: str | None,
     *,
-    experiment: str = "none",
-    status: str | None = None,
-    lumi: str | None = None,
+    width: float,
+    height: float,
     suptitle: str | None = None,
-    width: float | None = None,
-    height: float | None = None,
     grid_header: bool = False,
 ) -> Any:
-    """Create a ``hep_fig.Figure`` with clean generic defaults."""
-    eff_status = "" if (experiment == "none" and status is None) else status
+    """Create a ``hep_fig.Figure``; *grid_header* puts one header above all panels instead of one per panel."""
+    if experiment == "none" and status is None:
+        status = ""
     if grid_header:
-        header_left: str | None = None
-        exp_key = experiment.strip().lower()
-        if exp_key != "none":
-            exp_disp = _EXPERIMENT_DISPLAY.get(exp_key, experiment.upper())
-            st_txt = eff_status if eff_status is not None else "Preliminary"
-            header_left = f"#bf{{{exp_disp}}} #it{{{st_txt}}}" if st_txt else f"#bf{{{exp_disp}}}"
-        if header_left is not None or lumi is not None:
-            return hf.Figure(
-                experiment=experiment,
-                status=eff_status,
-                header_left=header_left,
-                header_right=lumi,
-                suptitle=suptitle,
-                width=width,
-                height=height,
-            )
-    return hf.Figure(
-        experiment=experiment,
-        status=eff_status,
-        lumi=lumi,
-        suptitle=suptitle,
-        width=width,
-        height=height,
-    )
+        header = {"header_left": _grid_header(experiment, status), "header_right": lumi}
+    else:
+        header = {"lumi": lumi}
+    return hf.Figure(experiment=experiment, status=status, suptitle=suptitle, width=width, height=height, **header)
 
 
 def _maybe_save(fig: Any, out: PathLike | None, dpi: float) -> Any:
@@ -191,34 +150,16 @@ def _validate_range(
     return (lo, hi)
 
 
-def _strip_dangling_tlatex(prefix: str, *, full_source: str | None = None, cut_pos: int | None = None) -> str:
-    """Strip dangling TLatex modifiers (partial ``#cmd``, bare ``#``, trailing ``_``/``^``)."""
+def _strip_dangling_tlatex(prefix: str, next_char: str = "") -> str:
+    """Strip a trailing ``#``, ``_`` or ``^``, and a ``#command`` cut in the middle (before a letter *next_char*)."""
     out = prefix.rstrip()
-    while out:
-        # Remove trailing bare '#' or a '#command' cut mid-word.
-        m_cmd = re.search(r"#[A-Za-z]*$", out)
-        if m_cmd is not None:
-            cmd_txt = m_cmd.group(0)
-            cut_mid_cmd = (
-                full_source is not None
-                and cut_pos is not None
-                and cut_pos < len(full_source)
-                and full_source[cut_pos].isalpha()
-            )
-            if cmd_txt == "#" or cut_mid_cmd:
-                out = out[: m_cmd.start()].rstrip()
-                full_source = None
-                continue
-        if out.endswith(("_", "^")):
-            out = out[:-1].rstrip()
-            full_source = None
-            continue
-        break
-    return out
+    if next_char.isalpha():
+        out = re.sub(r"#[A-Za-z]+$", "", out)
+    return re.sub(r"[#_^\s]+$", "", out)
 
 
-def _unmatched_open_brace_positions(text: str) -> list[int]:
-    """Return stack of indices of unclosed ``{`` braces in *text*."""
+def _open_brace_positions(text: str) -> list[int]:
+    """Return the positions of all unclosed ``{`` braces in *text*, outermost first."""
     stack: list[int] = []
     for i, ch in enumerate(text):
         if ch == "{":
@@ -228,6 +169,11 @@ def _unmatched_open_brace_positions(text: str) -> list[int]:
     return stack
 
 
+def _text_before_group(text: str, brace: int) -> str:
+    """Return *text* before the group opened at *brace*, without the ``#command``, ``_`` or ``^`` attached to it."""
+    return re.sub(r"(?:#[A-Za-z]+|[_^])+$", "", text[:brace]).rstrip()
+
+
 def _truncate_label(text: str, max_chars: int = 44) -> str:
     """Truncate excessively long user labels gracefully without breaking TLatex tokens or braces."""
     s = str(text)
@@ -235,62 +181,65 @@ def _truncate_label(text: str, max_chars: int = 44) -> str:
         return s
 
     target = max(4, max_chars - 3)
-    cut = s[:target]
-    cut = _strip_dangling_tlatex(cut, full_source=s, cut_pos=target)
+    cut = _strip_dangling_tlatex(s[:target], next_char=s[target : target + 1])
+    open_braces = _open_brace_positions(cut)
+    if not open_braces:
+        return cut + "..."
 
-    # Resolve any unclosed '{...}' groups so output braces are always balanced.
-    while True:
-        open_stack = _unmatched_open_brace_positions(cut)
-        if not open_stack:
-            return cut + "..."
+    # Drop a trailing or mid-string group together with everything after its opening brace.
+    before_group = _strip_dangling_tlatex(_text_before_group(cut, open_braces[0]))
+    if before_group:
+        return before_group + "..."
 
-        # Check whether the outermost unclosed '{' starts a wrapper around the entire label
-        # (e.g. "#bf{VeryLongName}" or "{VeryLongName}"), vs a trailing/mid-string group.
-        first_open = open_stack[0]
-        outer_prefix = re.sub(r"(?:#[A-Za-z]+|[_^])+$", "", cut[:first_open]).rstrip()
-        if outer_prefix:
-            # Cut cleanly before the earliest unclosed '{' and strip its attached #cmd / _ / ^.
-            cleaned = _strip_dangling_tlatex(outer_prefix)
-            if cleaned:
-                cut = cleaned
-                continue
+    # The outermost group wraps the whole label (e.g. "#bf{VeryLongName}"): keep it and drop unclosed inner
+    # groups as long as that leaves some content inside the wrapper.
+    while len(open_braces) > 1:
+        before_group = _text_before_group(cut, open_braces[-1])
+        if len(before_group) <= open_braces[-2] + 1:
+            break
+        cut = before_group
+        open_braces.pop()
 
-        # Outermost open brace(s) wrap from the start of the string.
-        # Drop any inner unclosed group first if doing so leaves content inside the wrapper.
-        if len(open_stack) > 1:
-            inner_open = open_stack[-1]
-            inner_prefix = re.sub(r"(?:#[A-Za-z]+|[_^])+$", "", cut[:inner_open]).rstrip()
-            if len(inner_prefix) > open_stack[-2] + 1:
-                cut = inner_prefix
-                continue
-
-        # Close all remaining full-string wrapper braces after the ellipsis.
-        n_close = len(open_stack)
-        # Keep the wrapper opening intact while trimming inner text to fit closing braces.
-        inner_start = open_stack[-1] + 1
-        max_cut_len = max(inner_start, target - n_close)
-        if len(cut) > max_cut_len:
-            cut = cut[:max_cut_len]
-            cut = _strip_dangling_tlatex(cut, full_source=s, cut_pos=max_cut_len)
-            # Re-verify open_stack after trimming.
-            open_stack = _unmatched_open_brace_positions(cut)
-            n_close = len(open_stack)
-        return cut + "..." + ("}" * n_close)
+    # Trim the inner text to make room for the closing braces after the ellipsis.
+    limit = max(open_braces[-1] + 1, target - len(open_braces))
+    if len(cut) > limit:
+        cut = _strip_dangling_tlatex(cut[:limit], next_char=s[limit : limit + 1])
+        open_braces = _open_brace_positions(cut)
+    return cut + "..." + "}" * len(open_braces)
 
 
-def _truncate_edge_label(edge_lbl: str, max_chars: int) -> str:
+def _truncate_edge_label(edge_label: str, max_chars: int) -> str:
     """Truncate ``parent #rightarrow child`` preserving the arrow and both sides cleanly."""
-    sep = " #rightarrow "
-    if sep not in edge_lbl:
-        return _truncate_label(edge_lbl, max_chars=max_chars)
-    parent, child = edge_lbl.split(sep, 1)
-    # Visible character budget (arrow renders as 1 glyph, so allow space for both halves).
-    budget = max(10, max_chars)
-    if len(parent) + len(child) + 3 <= budget:
-        return edge_lbl
-    child_budget = max(6, (budget - 3) * 3 // 5)
-    parent_budget = max(5, (budget - 3) - child_budget)
-    return f"{_truncate_label(parent, max_chars=parent_budget)}{sep}{_truncate_label(child, max_chars=child_budget)}"
+    arrow = " #rightarrow "
+    if arrow not in edge_label:
+        return _truncate_label(edge_label, max_chars)
+    parent, child = edge_label.split(arrow, 1)
+    budget = max(10, max_chars) - 3  # The arrow and its spaces render as about 3 characters.
+    if len(parent) + len(child) <= budget:
+        return edge_label
+    child_budget = max(6, budget * 3 // 5)
+    parent_budget = max(5, budget - child_budget)
+    return f"{_truncate_label(parent, parent_budget)}{arrow}{_truncate_label(child, child_budget)}"
+
+
+# Only subscript canonical RJR patterns (letter + digits like X2a/D0, or known
+# hemisphere prefixes like Va/Vb, Ja/Jb, La/Lb, sJa/sLb, Ia/Ib, Pa/Pb, Xa/Xb, Sa/Sb)
+# so ordinary 2-letter particle/frame names like "Mu", "El", "Nu", "CM" stay untouched.
+_CANONICAL_SUBSCRIPT_PATTERNS = (
+    re.compile(r"(s?[A-Z])(\d+[a-z]?)"),
+    re.compile(r"(s?[VJL]|[VJLIPXSDWZ])([ab])"),
+)
+
+
+def _format_frame_tlatex(name: str, *, max_chars: int = 16) -> str:
+    """Format canonical short RJR frame names with TLatex subscripts, keeping arbitrary names safe."""
+    if len(name) > max_chars:
+        return _truncate_label(name, max_chars)
+    for pattern in _CANONICAL_SUBSCRIPT_PATTERNS:
+        match = pattern.fullmatch(name)
+        if match is not None:
+            return f"{match[1]}_{{{match[2]}}}"
+    return name
 
 
 def _should_use_sidebar_legend(
@@ -3110,323 +3059,234 @@ def overview(
 # Static Decay Tree & Jigsaw Schematic (`tree_diagram`)
 # ---------------------------------------------------------------------------
 
-_TREE_FRAME_STYLES: dict[str, dict[str, Any]] = {
-    "Lab": {
-        "label": "Lab frame",
-        "fill": "#1E293B",
-        "border": "#0F172A",
-        "text": "#FFFFFF",
-        "edge_style": "solid",
-        "edge_width": 2.0,
-    },
-    "Decay": {
-        "label": "Decay frame",
-        "fill": "#E8F1FA",
-        "border": "#2563EB",
-        "text": "#0F294A",
-        "edge_style": "solid",
-        "edge_width": 1.9,
-    },
-    "SelfAssembling": {
-        "label": "Self-assembling (dashed)",
-        "fill": "#FEF3C7",
-        "border": "#D97706",
-        "text": "#78350F",
-        "edge_style": "dashed",
-        "edge_width": 1.9,
-    },
-    "Visible": {
-        "label": "Visible leaf",
-        "fill": "#DCFCE7",
-        "border": "#15803D",
-        "text": "#14532D",
-        "edge_style": "solid",
-        "edge_width": 1.9,
-    },
-    "Invisible": {
-        "label": "Invisible leaf (dashed)",
-        "fill": "#F3E8FF",
-        "border": "#7E22CE",
-        "text": "#4C1D95",
-        "edge_style": "dashed",
-        "edge_width": 1.9,
-    },
+
+class _BoxStyle(NamedTuple):
+    """Look of a frame node or group badge; *label* describes it in the frame key."""
+
+    fill: str
+    border: str
+    text: str
+    edge_style: str = "solid"
+    edge_width: float = 1.9
+    label: str = ""
+
+
+_TREE_FRAME_STYLES: dict[str, _BoxStyle] = {
+    "Lab": _BoxStyle("#1E293B", "#0F172A", "#FFFFFF", edge_width=2.0, label="Lab frame"),
+    "Decay": _BoxStyle("#E8F1FA", "#2563EB", "#0F294A", label="Decay frame"),
+    "SelfAssembling": _BoxStyle("#FEF3C7", "#D97706", "#78350F", "dashed", label="Self-assembling (dashed)"),
+    "Visible": _BoxStyle("#DCFCE7", "#15803D", "#14532D", label="Visible leaf"),
+    "Invisible": _BoxStyle("#F3E8FF", "#7E22CE", "#4C1D95", "dashed", label="Invisible leaf (dashed)"),
 }
 
-_COMB_GROUP_PALETTE: tuple[tuple[str, str, str], ...] = (
-    ("#CCFBF1", "#0F766E", "#134E4A"),  # teal
-    ("#DBEAFE", "#1D4ED8", "#1E3A8A"),  # royal blue
-    ("#FFEDD5", "#C2410C", "#7C2D12"),  # burnt orange
-    ("#FCE7F3", "#BE185D", "#831843"),  # magenta
-    ("#ECFCCB", "#4D7C0F", "#365314"),  # olive
+_COMB_GROUP_STYLES = (
+    _BoxStyle("#CCFBF1", "#0F766E", "#134E4A", edge_width=1.2),  # teal
+    _BoxStyle("#DBEAFE", "#1D4ED8", "#1E3A8A", edge_width=1.2),  # royal blue
+    _BoxStyle("#FFEDD5", "#C2410C", "#7C2D12", edge_width=1.2),  # burnt orange
+    _BoxStyle("#FCE7F3", "#BE185D", "#831843", edge_width=1.2),  # magenta
+    _BoxStyle("#ECFCCB", "#4D7C0F", "#365314", edge_width=1.2),  # olive
 )
 
-_INV_GROUP_PALETTE: tuple[tuple[str, str, str], ...] = (
-    ("#F3E8FF", "#7E22CE", "#581C87"),  # purple
-    ("#E0E7FF", "#4338CA", "#312E81"),  # indigo
-    ("#FAE8FF", "#A21CAF", "#701A75"),  # plum
+_INV_GROUP_STYLES = (
+    _BoxStyle("#F3E8FF", "#7E22CE", "#581C87", edge_width=1.2),  # purple
+    _BoxStyle("#E0E7FF", "#4338CA", "#312E81", edge_width=1.2),  # indigo
+    _BoxStyle("#FAE8FF", "#A21CAF", "#701A75", edge_width=1.2),  # plum
 )
 
-# Only subscript canonical RJR patterns (letter + digits like X2a/D0, or known
-# hemisphere prefixes like Va/Vb, Ja/Jb, La/Lb, sJa/sLb, Ia/Ib, Pa/Pb, Xa/Xb, Sa/Sb)
-# so ordinary 2-letter particle/frame names like "Mu", "El", "Nu", "CM" stay untouched.
-_CANONICAL_DIGIT_SUB_RE = re.compile(r"^(s?[A-Z])(\d+[a-z]?)$")
-_CANONICAL_HEMI_SUB_RE = re.compile(r"^(s?[VJL]|[VJLIPXSDWZ])([ab])$")
 
-
-def _extract_topology_dict(tree: Any) -> dict[str, Any]:
-    """Extract a static topology dict from ``LabTree``, ``TreeBuilder``, or a mapping."""
+def _extract_topology(tree: Any) -> Mapping[str, Any]:
+    """Extract the static topology mapping of a ``LabTree`` or ``TreeBuilder``, or check a given one."""
     if isinstance(tree, Mapping):
         if "frames" not in tree or "lab_frame" not in tree:
             raise ValueError("Topology mapping must contain 'lab_frame' and 'frames' keys")
-        return dict(tree)
-    if hasattr(tree, "topology") and callable(tree.topology):
-        return dict(tree.topology())
-    if hasattr(tree, "build") and callable(tree.build):
-        built = tree.build()
-        if hasattr(built, "topology") and callable(built.topology):
-            return dict(built.topology())
+        return tree
+    built = tree.build() if hasattr(tree, "build") else tree
+    if hasattr(built, "topology"):
+        return built.topology()
     raise TypeError(
         "tree_diagram expects a hep_rjr.LabTree, hep_rjr.TreeBuilder, or LabTree.topology() dict "
         f"(got {type(tree).__name__})"
     )
 
 
-def _format_frame_tlatex(name: str, *, max_chars: int = 16) -> str:
-    """Format canonical short RJR frame names with TLatex subscripts, keeping arbitrary names safe."""
-    raw = str(name)
-    if len(raw) > max_chars:
-        return _truncate_label(raw, max_chars=max_chars)
-    if any(ch in raw for ch in ("_", "{", "}", "#", "^", " ")):
-        return raw
-    m = _CANONICAL_DIGIT_SUB_RE.match(raw)
-    if m is not None:
-        return f"{m.group(1)}_{{{m.group(2)}}}"
-    m = _CANONICAL_HEMI_SUB_RE.match(raw)
-    if m is not None:
-        return f"{m.group(1)}_{{{m.group(2)}}}"
-    return raw
-
-
-def _rounded_rect_polygon(
-    cx: float,
-    cy: float,
-    hw: float,
-    hh: float,
-    rx: float,
-    ry: float,
-    *,
-    n_arc: int = 6,
-) -> list[list[float]]:
-    """Generate polygon vertices for an aspect-corrected rounded rectangle in data coordinates."""
-    rx_c = min(max(rx, 0.0), hw * 0.48)
-    ry_c = min(max(ry, 0.0), hh * 0.48)
-    corners = (
-        (cx + hw - rx_c, cy + hh - ry_c, 0.0, 0.5 * math.pi),
-        (cx - hw + rx_c, cy + hh - ry_c, 0.5 * math.pi, math.pi),
-        (cx - hw + rx_c, cy - hh + ry_c, math.pi, 1.5 * math.pi),
-        (cx + hw - rx_c, cy - hh + ry_c, 1.5 * math.pi, 2.0 * math.pi),
-    )
-    pts: list[list[float]] = []
-    for ox, oy, a0, a1 in corners:
-        for k in range(n_arc + 1):
-            ang = a0 + (a1 - a0) * (k / n_arc)
-            pts.append([ox + rx_c * math.cos(ang), oy + ry_c * math.sin(ang)])
-    return pts
-
-
 def _layout_topology_tree(
-    frames_by_id: dict[int, dict[str, Any]],
-    lab_id: int,
-) -> tuple[dict[int, int], dict[int, float], int, int]:
-    """Compute depth and overlap-free horizontal slot positions for every reachable frame."""
+    frames_by_id: Mapping[int, Mapping[str, Any]], lab_id: int
+) -> tuple[dict[int, int], dict[int, float], int]:
+    """Return the depth and the horizontal slot of every reachable frame, and the number of slots.
+
+    Every leaf gets a slot of its own; parents are centered above their children.
+    """
     depths: dict[int, int] = {}
-    children_map: dict[int, list[int]] = {}
-    order_visited: set[int] = set()
+    children: dict[int, list[int]] = {}
 
-    def _dfs_depth(fid: int, d: int) -> None:
-        if fid in order_visited or fid not in frames_by_id:
+    def assign_depth(frame_id: int, depth: int) -> None:
+        depths[frame_id] = depth
+        listed = frames_by_id[frame_id].get("children", ())
+        children[frame_id] = [child for child in listed if child in frames_by_id and child not in depths]
+        for child in children[frame_id]:
+            if child not in depths:
+                assign_depth(child, depth + 1)
+
+    slots: dict[int, float] = {}
+    n_leaves = 0
+
+    def assign_slot(frame_id: int) -> float:
+        nonlocal n_leaves
+        if children[frame_id]:
+            child_slots = [assign_slot(child) for child in children[frame_id]]
+            slots[frame_id] = 0.5 * (min(child_slots) + max(child_slots))
+        else:
+            slots[frame_id] = float(n_leaves)
+            n_leaves += 1
+        return slots[frame_id]
+
+    assign_depth(lab_id, 0)
+    assign_slot(lab_id)
+    return depths, slots, n_leaves
+
+
+def _frame_conditions(
+    groups: Sequence[Mapping[str, Any]], frames_by_id: Mapping[int, Mapping[str, Any]], *, space: str = ""
+) -> dict[int, str]:
+    """Describe what groups require of their frames: a multiplicity (``#geq1``, ``=2``) or a mass (``m#geq50``).
+
+    *space* separates relation and number of a multiplicity.
+    """
+    conditions: dict[int, str] = {}
+    for group in groups:
+        frame_ids = group.get("frames", ())
+        if group.get("kind") == "Combinatoric":
+            for frame_id, constraint in zip(frame_ids, group.get("constraints", ())):
+                relation = "=" if constraint.get("exclusive") else "#geq"
+                conditions[frame_id] = f"{relation}{space}{constraint.get('min_elements', 0)}"
+        elif group.get("kind") == "Invisible":
+            for frame_id in frame_ids:
+                min_mass = frames_by_id.get(frame_id, {}).get("min_mass", 0.0)
+                if min_mass > 0.0:
+                    conditions[frame_id] = f"m#geq{min_mass:g}"
+                elif min_mass < 0.0:
+                    conditions[frame_id] = "m<0"
+    return conditions
+
+
+def _group_note_lines(
+    groups: Sequence[Mapping[str, Any]], frames_by_id: Mapping[int, Mapping[str, Any]], *, show_constraints: bool
+) -> list[str]:
+    """List every group with its member frames for the sidebar."""
+    conditions = _frame_conditions(groups, frames_by_id, space=" ") if show_constraints else {}
+    lines = ["#bf{Groups & Constraints}"]
+    for group in groups:
+        members: list[str] = []
+        for frame_id in group.get("frames", ()):
+            if frame_id in frames_by_id:
+                member = _truncate_label(frames_by_id[frame_id].get("name", frame_id), 14)
+                members.append(f"{member} ({conditions[frame_id]})" if frame_id in conditions else member)
+        if len(members) > 6:
+            members[5:] = [f"... (+{len(members) - 5})"]
+        member_text = ", ".join(members) if members else "(empty)"
+
+        tag = "Comb" if group.get("kind") == "Combinatoric" else "Inv"
+        name = _truncate_label(group.get("name", f"G{group['id']}"), 24)
+        heading = f"#bf{{{name}}} [{tag}]"
+        if len(groups) > 6:
+            lines.append(f"{heading}: {member_text}")
+        else:
+            lines += [heading, f"   {member_text}"]
+    return lines
+
+
+def _jigsaw_note_lines(
+    execution_order: Sequence[int],
+    jigsaws_by_id: Mapping[int, Mapping[str, Any]],
+    groups_by_id: Mapping[int, Mapping[str, Any]],
+    frames_by_id: Mapping[int, Mapping[str, Any]],
+) -> list[str]:
+    """List the jigsaws in execution order, each followed by the nested jigsaws it executes, for the sidebar."""
+    lines = ["#bf{Jigsaw Execution Schedule}"]
+    shown: set[int] = set()
+
+    def format_slots(slots: Sequence[Sequence[int]]) -> str:
+        parts: list[str] = []
+        for slot in slots:
+            names = [_truncate_label(frames_by_id[fid]["name"], 12) for fid in slot if fid in frames_by_id]
+            if len(names) > 3:
+                names[2:] = [f"+{len(names) - 2}"]
+            if names:
+                parts.append("{" + ", ".join(names) + "}")
+        return " | ".join(parts)
+
+    def add_jigsaw(jigsaw_id: int, step: int, callers: tuple[int, ...]) -> None:
+        if jigsaw_id not in jigsaws_by_id or jigsaw_id in callers:
             return
-        order_visited.add(fid)
-        depths[fid] = d
-        ch = [int(c) for c in frames_by_id[fid].get("children", ()) if int(c) in frames_by_id and int(c) not in order_visited]
-        children_map[fid] = ch
-        for cid in ch:
-            _dfs_depth(cid, d + 1)
+        shown.add(jigsaw_id)
+        jigsaw = jigsaws_by_id[jigsaw_id]
+        indent = "  " * min(len(callers), 4)
+        name = _truncate_label(jigsaw.get("name", f"J{jigsaw_id}"), 22)
+        heading = f"{indent}#rightarrow {name}" if callers else f"#bf{{{step}. {name}}}"
+        if jigsaw.get("group") in groups_by_id:
+            heading += f"  [{_truncate_label(groups_by_id[jigsaw['group']]['name'], 14)}]"
+        kind = jigsaw.get("kind", "") + (" (T)" if jigsaw.get("transverse") else "")
 
-    _dfs_depth(lab_id, 0)
+        if len(jigsaws_by_id) > 8:
+            lines.append(f"{heading} ({kind})")
+        else:
+            slots = jigsaw.get("child_frames", ())
+            split = format_slots(slots) if len(slots) >= 2 else ""
+            lines.extend([heading, f"{indent}   {kind}" + (f": {split}" if split else "")])
+        for nested_id in jigsaw.get("execute_jigsaws", ()):
+            add_jigsaw(nested_id, step, (*callers, jigsaw_id))
 
-    leaf_slots: dict[int, float] = {}
-    leaf_counter = [0]
-
-    def _assign_x(fid: int) -> float:
-        ch = children_map.get(fid, [])
-        if not ch:
-            slot = float(leaf_counter[0])
-            leaf_counter[0] += 1
-            leaf_slots[fid] = slot
-            return slot
-        xs = [_assign_x(cid) for cid in ch]
-        pos = 0.5 * (min(xs) + max(xs))
-        leaf_slots[fid] = pos
-        return pos
-
-    _assign_x(lab_id)
-    n_leaves = max(1, leaf_counter[0])
-    max_depth = max(depths.values()) if depths else 0
-    return depths, leaf_slots, n_leaves, max_depth
+    for step, jigsaw_id in enumerate(execution_order or jigsaws_by_id, start=1):
+        add_jigsaw(jigsaw_id, step, ())
+    if len(shown) < len(jigsaws_by_id):
+        lines.append(f"Other registered: {len(jigsaws_by_id) - len(shown)}")
+    if len(lines) > 26:
+        lines[25:] = [f"... (+{len(lines) - 25} more lines)"]
+    return lines
 
 
-def _format_jigsaw_kind(kind: str, transverse: bool) -> str:
-    short_map = {
-        "SetMassInv": "SetMassInv",
-        "SetRapidityInv": "SetRapidityInv",
-        "MinMassesSqInv": "MinMassesSqInv",
-        "ContraBoostInv": "ContraBoostInv",
-        "CombinedCBInv": "CombinedCBInv",
-        "MinMassesSqComb": "MinMassesSqComb",
-        "MinMassesComb": "MinMassesComb",
-    }
-    base = short_map.get(kind, str(kind))
-    return f"{base} (T)" if transverse else base
-
-
-def _format_constraint_short(min_el: int, exclusive: bool) -> str:
-    if exclusive:
-        return f"= {min_el}"
-    return f"#geq {min_el}"
-
-
-def _build_tree_sidebar_notes(
-    topo: Mapping[str, Any],
-    frames_by_id: dict[int, dict[str, Any]],
-    groups_by_id: dict[int, dict[str, Any]],
-    jigsaws_by_id: dict[int, dict[str, Any]],
+def _add_labelled_box(
+    panel: Any,
+    text: str,
+    center: tuple[float, float],
+    half_size: tuple[float, float],
+    corner_radius: tuple[float, float],
+    style: _BoxStyle,
     *,
-    show_groups: bool,
-    show_jigsaws: bool,
-    show_constraints: bool,
-) -> tuple[str | None, str | None, int]:
-    """Build formatted TLatex sidebar note strings for Groups and Jigsaw Schedule."""
-    groups_note: str | None = None
-    jigsaws_note: str | None = None
-    est_lines = 0
-
-    groups_list = list(topo.get("groups", ()))
-    jigsaws_list = list(topo.get("jigsaws", ()))
-
-    if show_groups and groups_list:
-        lines: list[str] = ["#bf{Groups & Constraints}"]
-        compact_groups = len(groups_list) > 6
-        for g in groups_list:
-            gname = _truncate_label(str(g.get("name", f"G{g.get('id', '')}")), max_chars=24)
-            gkind = str(g.get("kind", ""))
-            tag = "Comb" if gkind == "Combinatoric" else "Inv"
-            fids = [int(x) for x in g.get("frames", ())]
-            constraints = list(g.get("constraints", ()))
-            members: list[str] = []
-            for idx, fid in enumerate(fids):
-                f = frames_by_id.get(fid)
-                if f is None:
-                    continue
-                fn = _truncate_label(str(f.get("name", fid)), max_chars=14)
-                if show_constraints and gkind == "Combinatoric" and idx < len(constraints):
-                    c = constraints[idx]
-                    c_str = _format_constraint_short(int(c.get("min_elements", 0)), bool(c.get("exclusive", False)))
-                    members.append(f"{fn} ({c_str})")
-                elif show_constraints and gkind == "Invisible":
-                    mm = float(f.get("min_mass", 0.0))
-                    if mm > 0.0:
-                        members.append(f"{fn} (m#geq{mm:g})")
-                    elif mm < 0.0:
-                        members.append(f"{fn} (m<0)")
-                    else:
-                        members.append(fn)
-                else:
-                    members.append(fn)
-            if len(members) > 6:
-                member_txt = ", ".join(members[:5]) + f", ... (+{len(members) - 5})"
-            else:
-                member_txt = ", ".join(members) if members else "(empty)"
-            if compact_groups:
-                lines.append(f"#bf{{{gname}}} [{tag}]: {member_txt}")
-            else:
-                lines.append(f"#bf{{{gname}}} [{tag}]")
-                lines.append(f"   {member_txt}")
-        groups_note = "\n".join(lines)
-        est_lines += sum(max(1, math.ceil(len(ln) / 34.0)) for ln in lines) + 2
-
-    if show_jigsaws and jigsaws_list:
-        j_lines: list[str] = ["#bf{Jigsaw Execution Schedule}"]
-        exec_order = [int(j) for j in topo.get("execution_order", ())]
-        if not exec_order:
-            exec_order = [int(j["id"]) for j in jigsaws_list]
-
-        compact_j = len(jigsaws_list) > 8
-        seen_top: set[int] = set()
-
-        def _fmt_slots(slots: Sequence[Sequence[int]]) -> str:
-            parts: list[str] = []
-            for slot in slots:
-                names = [
-                    _truncate_label(str(frames_by_id[int(fid)]["name"]), max_chars=12)
-                    for fid in slot
-                    if int(fid) in frames_by_id
-                ]
-                if len(names) > 3:
-                    parts.append("{" + ", ".join(names[:2]) + f", +{len(names) - 2}" + "}")
-                elif names:
-                    parts.append("{" + ", ".join(names) + "}")
-            return " | ".join(parts)
-
-        def _emit_jigsaw(jid: int, depth: int, step_num: int | None, path_seen: set[int]) -> None:
-            if jid not in jigsaws_by_id or jid in path_seen:
-                return
-            seen_top.add(jid)
-            j = jigsaws_by_id[jid]
-            jname = _truncate_label(str(j.get("name", f"J{jid}")), max_chars=22)
-            jkind = _format_jigsaw_kind(str(j.get("kind", "")), bool(j.get("transverse", False)))
-            g_id = j.get("group")
-            g_name = (
-                _truncate_label(str(groups_by_id[int(g_id)]["name"]), max_chars=14)
-                if g_id is not None and int(g_id) in groups_by_id
-                else ""
-            )
-            indent = "  " * min(depth, 4)
-            if step_num is not None:
-                j_lines.append(f"#bf{{{step_num}. {jname}}}  [{g_name}]" if g_name else f"#bf{{{step_num}. {jname}}}")
-            else:
-                j_lines.append(f"{indent}#rightarrow {jname}  [{g_name}]" if g_name else f"{indent}#rightarrow {jname}")
-
-            c_slots = j.get("child_frames", ())
-            split_txt = _fmt_slots(c_slots) if len(c_slots) >= 2 else ""
-            if not compact_j:
-                detail = f"{indent}   {jkind}"
-                if split_txt:
-                    detail += f": {split_txt}"
-                j_lines.append(detail)
-            else:
-                j_lines[-1] += f" ({jkind})"
-
-            next_seen = path_seen | {jid}
-            for nested_id in j.get("execute_jigsaws", ()):
-                _emit_jigsaw(int(nested_id), depth + 1, None, next_seen)
-
-        for idx, jid in enumerate(exec_order, start=1):
-            _emit_jigsaw(jid, 0, idx, set())
-
-        # Mention any remaining registered jigsaws not reachable via execution_order.
-        unscheduled = [int(j["id"]) for j in jigsaws_list if int(j["id"]) not in seen_top]
-        if unscheduled:
-            j_lines.append(f"Other registered: {len(unscheduled)}")
-
-        if len(j_lines) > 26:
-            j_lines = j_lines[:25] + [f"... (+{len(j_lines) - 25} more lines)"]
-
-        jigsaws_note = "\n".join(j_lines)
-        est_lines += sum(max(1, math.ceil(len(ln) / 34.0)) for ln in j_lines) + 2
-
-    return groups_note, jigsaws_note, est_lines
+    font_size: float,
+    zorder: float,
+) -> None:
+    """Draw *text* in a rounded box given in data coordinates; the radii keep its corners round on the canvas."""
+    (cx, cy), (half_w, half_h) = center, half_size
+    rx, ry = min(corner_radius[0], half_w * 0.48), min(corner_radius[1], half_h * 0.48)
+    polygon: list[list[float]] = []
+    for quarter, (sign_x, sign_y) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1))):
+        start, stop = 0.5 * quarter * math.pi, 0.5 * (quarter + 1) * math.pi
+        corner_x = cx + sign_x * half_w - sign_x * rx
+        corner_y = cy + sign_y * half_h - sign_y * ry
+        for step in range(7):
+            angle = start + (stop - start) * (step / 6)
+            polygon.append([corner_x + rx * math.cos(angle), corner_y + ry * math.sin(angle)])
+    panel.add_band(
+        polygon=polygon,
+        color=style.fill,
+        alpha=0.98,
+        edge_color=style.border,
+        edge_style=style.edge_style,
+        edge_width=style.edge_width,
+        zorder=zorder,
+    )
+    panel.add_annotation(
+        text,
+        cx,
+        cy,
+        coords="data",
+        align="center",
+        color=style.text,
+        size=font_size,
+        clip=True,
+        zorder=zorder + 2.0,
+    )
 
 
 def tree_diagram(
@@ -3470,350 +3330,190 @@ def tree_diagram(
         Optional output path (``.png``, ``.pdf``, ``.svg``) and raster DPI.
     """
     hf = _import_hep_fig()
-    topo = _extract_topology_dict(tree)
-    raw_frames = list(topo.get("frames", ()))
-    if not raw_frames:
+    topology = _extract_topology(tree)
+    frames_by_id = {frame["id"]: frame for frame in topology["frames"]}
+    groups_by_id = {group["id"]: group for group in topology.get("groups", ())}
+    jigsaws_by_id = {jigsaw["id"]: jigsaw for jigsaw in topology.get("jigsaws", ())}
+    groups = list(groups_by_id.values())
+    lab_id = topology["lab_frame"]
+    if not frames_by_id:
         raise ValueError("Tree topology contains no frames")
-
-    frames_by_id: dict[int, dict[str, Any]] = {int(f["id"]): dict(f) for f in raw_frames}
-    groups_by_id: dict[int, dict[str, Any]] = {int(g["id"]): dict(g) for g in topo.get("groups", ())}
-    jigsaws_by_id: dict[int, dict[str, Any]] = {int(j["id"]): dict(j) for j in topo.get("jigsaws", ())}
-
-    lab_id = int(topo["lab_frame"])
     if lab_id not in frames_by_id:
         raise ValueError(f"lab_frame {lab_id} not found in topology frames")
 
-    depths, leaf_slots, n_leaves, max_depth = _layout_topology_tree(frames_by_id, lab_id)
+    depths, slots, n_leaves = _layout_topology_tree(frames_by_id, lab_id)
+    max_depth = max(depths.values())
     n_levels = max_depth + 1
 
-    # Assign distinct visual accents per group.
-    group_colors: dict[int, tuple[str, str, str]] = {}
-    comb_idx = 0
-    inv_idx = 0
-    for gid, g in sorted(groups_by_id.items()):
-        if str(g.get("kind", "")) == "Invisible":
-            group_colors[gid] = _INV_GROUP_PALETTE[inv_idx % len(_INV_GROUP_PALETTE)]
-            inv_idx += 1
-        else:
-            group_colors[gid] = _COMB_GROUP_PALETTE[comb_idx % len(_COMB_GROUP_PALETTE)]
-            comb_idx += 1
-
-    # Lookup per-frame combinatoric constraints.
-    frame_constraints: dict[int, tuple[int, bool]] = {}
-    for g in groups_by_id.values():
-        if str(g.get("kind", "")) == "Combinatoric":
-            for fid, c in zip(g.get("frames", ()), g.get("constraints", ())):
-                frame_constraints[int(fid)] = (int(c.get("min_elements", 0)), bool(c.get("exclusive", False)))
-
-    # Build sidebar notes early so figure height accommodates deep trees AND long schedules.
-    present_kinds = [
-        k for k in ("Lab", "Decay", "SelfAssembling", "Visible", "Invisible")
-        if any(str(frames_by_id[fid].get("kind", "")) == k for fid in depths)
-    ]
-    groups_note, jigsaws_note, est_note_lines = _build_tree_sidebar_notes(
-        topo,
-        frames_by_id,
-        groups_by_id,
-        jigsaws_by_id,
-        show_groups=show_groups,
-        show_jigsaws=show_jigsaws,
-        show_constraints=show_constraints,
-    )
-    summary_note: str | None = None
-    if groups_note is None and jigsaws_note is None:
-        summary_note = (
-            f"#bf{{Topology Summary}}\n"
-            f"Frames: {len(depths)} (depth {max_depth})\n"
-            f"Groups: {len(groups_by_id)}  |  Jigsaws: {len(jigsaws_by_id)}"
+    # Build the sidebar notes early so the figure height accommodates deep trees AND long schedules.
+    notes: list[list[str]] = []
+    if show_groups and groups:
+        notes.append(_group_note_lines(groups, frames_by_id, show_constraints=show_constraints))
+    if show_jigsaws and jigsaws_by_id:
+        order = topology.get("execution_order", ())
+        notes.append(_jigsaw_note_lines(order, jigsaws_by_id, groups_by_id, frames_by_id))
+    if not notes:
+        notes.append(
+            [
+                "#bf{Topology Summary}",
+                f"Frames: {len(depths)} (depth {max_depth})",
+                f"Groups: {len(groups)}  |  Jigsaws: {len(jigsaws_by_id)}",
+            ]
         )
-        est_note_lines += 4
+    n_note_lines = sum(2 + sum(math.ceil(len(line) / 34.0) for line in lines) for lines in notes)
+    kinds = {frames_by_id[frame_id].get("kind") for frame_id in depths}
+    key_styles = [style for kind, style in _TREE_FRAME_STYLES.items() if kind in kinds]
 
     # Dynamic canvas sizing so wide/deep/jigsaw-heavy trees stay crisp and unclipped.
     sidebar_frac = 0.31 if n_leaves <= 8 else (0.28 if n_leaves <= 12 else 0.25)
-    tree_w_px = min(1420.0, max(680.0, 122.0 * n_leaves + 90.0))
-    total_w = min(1850.0, tree_w_px / (1.0 - sidebar_frac))
-    note_size = 0.022 if est_note_lines <= 18 else (0.019 if est_note_lines <= 26 else 0.017)
-    est_sidebar_h = (36.0 + 23.0 * len(present_kinds)) + (est_note_lines * (note_size * 680.0 * 1.48) + 84.0)
-    tree_h_px = max(560.0, 118.0 * n_levels + 110.0)
-    total_h = min(1550.0, max(tree_h_px, est_sidebar_h + 70.0))
+    tree_w = min(1420.0, max(680.0, 122.0 * n_leaves + 90.0))
+    total_w = min(1850.0, tree_w / (1.0 - sidebar_frac))
+    note_size = 0.022 if n_note_lines <= 18 else (0.019 if n_note_lines <= 26 else 0.017)
+    sidebar_h = (36.0 + 23.0 * len(key_styles)) + (n_note_lines * (note_size * 680.0 * 1.48) + 84.0)
+    total_h = min(1550.0, max(560.0, 118.0 * n_levels + 110.0, sidebar_h + 70.0))
+    # Estimated size of the drawing area, for converting between pixels and data coordinates.
+    panel_w = total_w * (1.0 - sidebar_frac) * 0.84
+    panel_h = total_h * 0.84
 
-    eff_title = title if title is not None else f"RJR Decay Tree ({len(depths)} frames, {len(jigsaws_by_id)} jigsaws)"
+    if title is None:
+        title = f"RJR Decay Tree ({len(depths)} frames, {len(jigsaws_by_id)} jigsaws)"
     fig = _make_figure(
-        hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        suptitle=eff_title,
-        width=total_w,
-        height=total_h,
-        grid_header=True,
+        hf, experiment, status, lumi, width=total_w, height=total_h, suptitle=title, grid_header=True
     )
-
-    y_cats = ["Lab" if d == 0 else f"Depth {d}" for d in range(max_depth, -1, -1)]
     panel = fig.panel(
         id="tree_diagram",
         x_range=(0.0, 1.0),
         y_range=(0.0, 1.0),
         categories=[""],
         show_x_labels=False,
-        y_categories=y_cats,
+        y_categories=[f"Depth {depth}" for depth in range(max_depth, 0, -1)] + ["Lab"],
     )
     panel.set_grid(x=False, y=False)
     panel.legend(pos="none")
 
     # Subtle alternating depth guide stripes to aid visual reading of wide trees.
     row_h = 1.0 / n_levels
-    for d in range(n_levels):
-        if d % 2 == 1:
-            yb = (max_depth - d) * row_h
-            yt = yb + row_h
-            panel.add_hspan(yb, yt, color="#F8FAFC", alpha=0.85, zorder=0.2)
+    for depth in range(1, n_levels, 2):
+        stripe = (max_depth - depth) * row_h
+        panel.add_hspan(stripe, stripe + row_h, color="#F8FAFC", alpha=0.85, zorder=0.2)
 
-    # Convert slots -> data coordinates inside [x_pad, 1 - x_pad].
-    x_pad = max(0.045, min(0.14, 0.5 / max(n_leaves, 1)))
-    avail_x = max(1.0 - 2.0 * x_pad, 0.2)
+    x_pad = max(0.045, min(0.14, 0.5 / n_leaves))
+    usable_w = 1.0 - 2.0 * x_pad
     coords: dict[int, tuple[float, float]] = {}
-    depth_xs: dict[int, list[float]] = {}
-    for fid, d in depths.items():
-        if n_leaves == 1:
-            cx = 0.5
-        else:
-            cx = x_pad + ((leaf_slots[fid] + 0.5) / n_leaves) * avail_x
-        cy = (max_depth - d) * row_h + 0.58 * row_h
-        coords[fid] = (cx, cy)
-        depth_xs.setdefault(d, []).append(cx)
+    xs_by_depth: list[list[float]] = [[] for _ in range(n_levels)]
+    for frame_id, depth in depths.items():
+        x = x_pad + ((slots[frame_id] + 0.5) / n_leaves) * usable_w
+        coords[frame_id] = (x, (max_depth - depth) * row_h + 0.58 * row_h)
+        xs_by_depth[depth].append(x)
 
-    # Compute guaranteed non-overlapping node box dimensions independently per depth level
-    # so upper levels with wide spacing aren't artificially squeezed by dense leaf layers.
-    est_panel_w = total_w * (1.0 - sidebar_frac) * 0.84
-    est_panel_h = total_h * 0.84
-    base_min_dx = avail_x / max(n_leaves, 1)
-    hw_by_depth: dict[int, float] = {}
-    hh_by_depth: dict[int, float] = {}
-    min_dx_by_depth: dict[int, float] = {}
-    for d in range(n_levels):
-        xs = sorted(depth_xs.get(d, []))
-        if len(xs) >= 2:
-            d_min_dx = min(xs[i + 1] - xs[i] for i in range(len(xs) - 1))
-        else:
-            d_min_dx = max(base_min_dx, 0.24)
-        min_dx_by_depth[d] = d_min_dx
-        hw_d = min(0.088, max(0.022, 0.41 * d_min_dx))
+    # Size the non-overlapping node boxes independently per depth level so upper levels with wide
+    # spacing aren't artificially squeezed by dense leaf layers.
+    spacings: list[float] = []
+    half_sizes: list[tuple[float, float]] = []
+    for xs in xs_by_depth:
+        xs.sort()
+        spacing = min((right - left for left, right in zip(xs, xs[1:])), default=max(usable_w / n_leaves, 0.24))
+        half_w = min(0.088, max(0.022, 0.41 * spacing))
         # Cap height relative to pixel width so dense 16-leaf nodes stay tidy rectangles.
-        box_w_px_d = 2.0 * hw_d * est_panel_w
-        max_hh_from_aspect = (0.78 * box_w_px_d) / max(2.0 * est_panel_h, 100.0)
-        hh_d = min(0.050, max(0.020, min(0.22 * row_h, max_hh_from_aspect)))
-        hw_by_depth[d] = hw_d
-        hh_by_depth[d] = hh_d
-
-    rx_box = 7.0 / max(est_panel_w, 100.0)
-    ry_box = 7.0 / max(est_panel_h, 100.0)
+        half_h_from_aspect = (0.78 * (2.0 * half_w * panel_w)) / (2.0 * panel_h)
+        half_h = min(0.050, max(0.020, min(0.22 * row_h, half_h_from_aspect)))
+        spacings.append(spacing)
+        half_sizes.append((half_w, half_h))
 
     # 1. Orthogonal bus-style parent -> child connectors (zero crossing even at high fan-out).
-    edge_col = "#475569"
-    arrow_gap = 2.0 / max(est_panel_h, 100.0)
-    for fid, d in depths.items():
-        ch = [int(c) for c in frames_by_id[fid].get("children", ()) if int(c) in coords]
-        if not ch:
+    line: dict[str, Any] = {"color": "#475569", "width": 1.6}
+    arrow_gap = 2.0 / panel_h
+    for frame_id, (x, y) in coords.items():
+        children = [child for child in frames_by_id[frame_id].get("children", ()) if child in coords]
+        if not children:
             continue
-        px, py = coords[fid]
-        py_bot = py - hh_by_depth[d]
-        if len(ch) == 1:
-            cid = ch[0]
-            cx, cy = coords[cid]
-            panel.add_arrow(
-                px,
-                py_bot,
-                cx,
-                cy + hh_by_depth[depths[cid]] + arrow_gap,
-                coords="data",
-                color=edge_col,
-                width=1.6,
-                zorder=5.0,
-            )
-        else:
-            c_info = [(cid, coords[cid][0], coords[cid][1], hh_by_depth[depths[cid]]) for cid in ch]
-            max_child_top = max(cy + chh for _, _, cy, chh in c_info)
-            y_bus = py_bot - 0.42 * max(py_bot - max_child_top, 0.02)
-            cxs = [cx for _, cx, _, _ in c_info]
-            # Parent stem down to bus
-            panel.add_curve(
-                [px, px],
-                [py_bot, y_bus],
-                color=edge_col,
-                width=1.6,
-                round=False,
-                zorder=4.5,
-            )
-            # Horizontal distribution bar spanning parent & children
-            panel.add_curve(
-                [min(min(cxs), px), max(max(cxs), px)],
-                [y_bus, y_bus],
-                color=edge_col,
-                width=1.6,
-                round=False,
-                zorder=4.5,
-            )
-            # Vertical downward arrows into every child top border
-            for _, cx, cy, chh in c_info:
-                panel.add_arrow(
-                    cx,
-                    y_bus,
-                    cx,
-                    cy + chh + arrow_gap,
-                    coords="data",
-                    color=edge_col,
-                    width=1.6,
-                    zorder=5.0,
-                )
+        bottom = y - half_sizes[depths[frame_id]][1]
+        child_tops = [(coords[child][0], coords[child][1] + half_sizes[depths[child]][1]) for child in children]
+        arrow_starts = [(x, bottom)]
+        if len(children) > 1:
+            y_bus = bottom - 0.42 * max(bottom - max(top for _, top in child_tops), 0.02)
+            bus_xs = [x, *(child_x for child_x, _ in child_tops)]
+            panel.add_curve([x, x], [bottom, y_bus], round=False, zorder=4.5, **line)
+            panel.add_curve([min(bus_xs), max(bus_xs)], [y_bus, y_bus], round=False, zorder=4.5, **line)
+            arrow_starts = [(child_x, y_bus) for child_x, _ in child_tops]
+        for (start_x, start_y), (child_x, top) in zip(arrow_starts, child_tops):
+            panel.add_arrow(start_x, start_y, child_x, top + arrow_gap, coords="data", zorder=5.0, **line)
 
-    # 2. Frame nodes + optional group membership pills.
-    pill_hh = min(0.021, 0.10 * row_h)
-    pill_gap = 0.030 * row_h
-    rx_pill = 5.0 / max(est_panel_w, 100.0)
-    ry_pill = 5.0 / max(est_panel_h, 100.0)
-
-    for fid, (cx, cy) in coords.items():
-        d = depths[fid]
-        hw = hw_by_depth[d]
-        hh = hh_by_depth[d]
-        d_min_dx = min_dx_by_depth[d]
-        box_w_px = 2.0 * hw * est_panel_w
-        box_h_px = 2.0 * hh * est_panel_h
-
-        f = frames_by_id[fid]
-        kind = str(f.get("kind", "Decay"))
-        st = _TREE_FRAME_STYLES.get(kind, _TREE_FRAME_STYLES["Decay"])
-        poly = _rounded_rect_polygon(cx, cy, hw, hh, rx_box, ry_box)
-        panel.add_band(
-            polygon=poly,
-            color=st["fill"],
-            alpha=0.98,
-            edge_color=st["border"],
-            edge_style=st["edge_style"],
-            edge_width=st["edge_width"],
+    # 2. Frame nodes + optional group membership pills in a distinct color per group.
+    comb_styles, inv_styles = itertools.cycle(_COMB_GROUP_STYLES), itertools.cycle(_INV_GROUP_STYLES)
+    group_styles = {
+        group_id: next(inv_styles if group.get("kind") == "Invisible" else comb_styles)
+        for group_id, group in sorted(groups_by_id.items())
+    }
+    conditions = _frame_conditions(groups, frames_by_id) if show_constraints else {}
+    pill_half_h = min(0.021, 0.10 * row_h)
+    for frame_id, (x, y) in coords.items():
+        frame = frames_by_id[frame_id]
+        half_w, half_h = half_sizes[depths[frame_id]]
+        box_w = 2.0 * half_w * panel_w
+        name = _format_frame_tlatex(str(frame.get("name", f"F{frame_id}")), max_chars=max(6, int(box_w / 5.2)))
+        n_visible_chars = max(2, len(name.replace("_{", "").replace("}", "")))
+        font_from_height = min(0.031, max(0.015, (2.0 * half_h * panel_h * 0.44) / total_h))
+        font_from_width = (box_w * 0.80) / (n_visible_chars * 0.56 * total_h)
+        _add_labelled_box(
+            panel,
+            f"#bf{{{name}}}",
+            (x, y),
+            (half_w, half_h),
+            (7.0 / panel_w, 7.0 / panel_h),
+            _TREE_FRAME_STYLES.get(frame.get("kind"), _TREE_FRAME_STYLES["Decay"]),
+            font_size=max(0.012, min(font_from_height, font_from_width)),
             zorder=9.0,
         )
-        raw_name = str(f.get("name", f"F{fid}"))
-        max_node_chars = max(6, int(box_w_px / 5.2))
-        disp_name = _format_frame_tlatex(raw_name, max_chars=max_node_chars)
-        base_node_font = min(0.031, max(0.015, (box_h_px * 0.44) / max(total_h, 400.0)))
-        vis_len = max(2, len(disp_name.replace("_{", "").replace("}", "")))
-        width_fit_font = (box_w_px * 0.80) / max(vis_len * 0.56 * total_h, 1.0)
-        node_font = max(0.012, min(base_node_font, width_fit_font))
-        panel.add_annotation(
-            f"#bf{{{disp_name}}}",
-            cx,
-            cy,
-            coords="data",
-            align="center",
-            color=st["text"],
-            size=node_font,
-            clip=True,
-            zorder=11.0,
+
+        group_id = frame.get("group")
+        if not show_groups or group_id not in groups_by_id:
+            continue
+        pill_half_w = min(half_w * 1.06, 0.44 * spacings[depths[frame_id]])
+        pill_w = 2.0 * pill_half_w * panel_w
+        badge = str(groups_by_id[group_id].get("name", f"G{group_id}"))
+        condition = conditions.get(frame_id, "")
+        if condition.startswith("m"):  # A minimum mass is only shown if it fits.
+            if pill_w >= (95.0 if condition == "m<0" else 100.0):
+                badge += f" ({condition})"
+        elif condition:
+            badge += f" ({condition})" if pill_w >= 90.0 else f":{condition}"
+        badge = _truncate_label(badge, max(6, int(pill_w / 5.4)))
+        n_visible_chars = max(3, len(badge.replace("#geq", ">=")))
+        font_from_width = (pill_w * 0.86) / (n_visible_chars * 0.54 * total_h)
+        font_from_height = (2.0 * pill_half_h * panel_h * 0.64) / total_h
+        _add_labelled_box(
+            panel,
+            badge,
+            (x, (y - half_h) - 0.030 * row_h - pill_half_h),
+            (pill_half_w, pill_half_h),
+            (5.0 / panel_w, 5.0 / panel_h),
+            group_styles[group_id],
+            font_size=max(0.010, min(0.019, font_from_width, font_from_height)),
+            zorder=9.5,
         )
 
-        # Group badge pill attached beneath grouped terminal frames.
-        gid_raw = f.get("group")
-        if show_groups and gid_raw is not None and int(gid_raw) in groups_by_id:
-            gid = int(gid_raw)
-            g = groups_by_id[gid]
-            g_fill, g_border, g_text = group_colors[gid]
-            gname = str(g.get("name", f"G{gid}"))
-            pill_hw = min(hw * 1.06, 0.44 * d_min_dx)
-            pill_w_px = 2.0 * pill_hw * est_panel_w
-            badge_txt = gname
-            if show_constraints:
-                if str(g.get("kind", "")) == "Combinatoric" and fid in frame_constraints:
-                    min_el, excl = frame_constraints[fid]
-                    c_str = f"={min_el}" if excl else f"#geq{min_el}"
-                    badge_txt = f"{gname} ({c_str})" if pill_w_px >= 90.0 else f"{gname}:{c_str}"
-                elif str(g.get("kind", "")) == "Invisible":
-                    mm = float(f.get("min_mass", 0.0))
-                    if mm > 0.0:
-                        badge_txt = f"{gname} (m#geq{mm:g})" if pill_w_px >= 100.0 else f"{gname}"
-                    elif mm < 0.0:
-                        badge_txt = f"{gname} (m<0)" if pill_w_px >= 95.0 else f"{gname}"
-
-            max_pill_chars = max(6, int(pill_w_px / 5.4))
-            badge_disp = _truncate_label(badge_txt, max_chars=max_pill_chars)
-            pill_cy = (cy - hh) - pill_gap - pill_hh
-            pill_poly = _rounded_rect_polygon(cx, pill_cy, pill_hw, pill_hh, rx_pill, ry_pill)
-            panel.add_band(
-                polygon=pill_poly,
-                color=g_fill,
-                alpha=0.98,
-                edge_color=g_border,
-                edge_style="solid",
-                edge_width=1.2,
-                zorder=9.5,
-            )
-            pill_plain_len = max(3, len(badge_disp.replace("#geq", ">=")))
-            pill_font = max(
-                0.010,
-                min(
-                    0.019,
-                    (pill_w_px * 0.86) / max(pill_plain_len * 0.54 * total_h, 1.0),
-                    (2.0 * pill_hh * est_panel_h * 0.64) / max(total_h, 400.0),
-                ),
-            )
-            panel.add_annotation(
-                badge_disp,
-                cx,
-                pill_cy,
-                coords="data",
-                align="center",
-                color=g_text,
-                size=pill_font,
-                clip=True,
-                zorder=11.5,
-            )
-
     # 3. Right Sidebar: Frame Key + Groups & Constraints + Jigsaw Execution Schedule.
-    sb = fig.sidebar_right(width_frac=sidebar_frac)
-    key_entries = [
-        {
-            "label": _TREE_FRAME_STYLES[k]["label"],
-            "fill": _TREE_FRAME_STYLES[k]["fill"],
-            "fill_alpha": 1.0,
-            "fill_edge": _TREE_FRAME_STYLES[k]["border"],
-            "fill_edge_width": 1.6,
-        }
-        for k in present_kinds
-    ]
-    sb.add_style_key(
+    sidebar = fig.sidebar_right(width_frac=sidebar_frac)
+    sidebar.add_style_key(
         title="Frame Types",
-        entries=key_entries,
+        entries=[
+            {
+                "label": style.label,
+                "fill": style.fill,
+                "fill_alpha": 1.0,
+                "fill_edge": style.border,
+                "fill_edge_width": 1.6,
+            }
+            for style in key_styles
+        ],
         frame=True,
         bg="#F8FAFC",
         alpha=1.0,
         size=0.022 if total_h <= 850.0 else 0.019,
     )
-    if groups_note is not None:
-        sb.add_note(
-            groups_note,
-            bg="#F8FAFC",
-            border="#CBD5E1",
-            rx=6.0,
-            size=note_size,
-        )
-    if jigsaws_note is not None:
-        sb.add_note(
-            jigsaws_note,
-            bg="#F8FAFC",
-            border="#CBD5E1",
-            rx=6.0,
-            size=note_size,
-        )
-    if summary_note is not None:
-        sb.add_note(
-            summary_note,
-            bg="#F8FAFC",
-            border="#CBD5E1",
-            rx=6.0,
-            size=note_size,
-        )
-
+    for lines in notes:
+        sidebar.add_note("\n".join(lines), bg="#F8FAFC", border="#CBD5E1", rx=6.0, size=note_size)
     return _maybe_save(fig, out, dpi)
 
 
