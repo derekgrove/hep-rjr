@@ -4,7 +4,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Charge, EventData, FrameId, GroupId, SolvedTree};
+use crate::engine::{EventData, FrameId, GroupId, SolvedTree};
 use crate::error::RjrError;
 use crate::gen::event::GeneratedEvent;
 use crate::gen::tree::GenFrameId;
@@ -24,25 +24,25 @@ impl GeneratedEvent {
 
         let mut truth_group_assignments = Vec::with_capacity(mapping.combinatoric_maps.len());
         for spec in &mapping.combinatoric_maps {
-            let mut items: Vec<(usize, GenFrameId, FrameId, FourVector, Charge, u64)> =
-                Vec::with_capacity(spec.entries.len());
-            for (orig_idx, &(gen_id, reco_id)) in spec.entries.iter().enumerate() {
-                let p = self.four_vector(gen_id)?;
-                let q = self.charge(gen_id)?;
-                let tags = self.tags(gen_id)?;
-                items.push((orig_idx, gen_id, reco_id, p, q, tags));
-            }
-
+            let momenta = spec
+                .entries
+                .iter()
+                .map(|&(gen_id, _)| self.four_vector(gen_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut order: Vec<usize> = (0..momenta.len()).collect();
             if spec.sort_by_pt {
-                items.sort_by(|a, b| b.3.pt().total_cmp(&a.3.pt()).then_with(|| a.0.cmp(&b.0)));
+                // The sort is stable: entries of equal pT keep their order.
+                order.sort_by(|&a, &b| momenta[b].pt().total_cmp(&momenta[a].pt()));
             }
 
-            let mut input_truth = Vec::with_capacity(items.len());
-            let mut truth_to_input = vec![0usize; items.len()];
-            for (input_idx, &(orig_idx, gen_id, reco_id, p, q, tags)) in items.iter().enumerate() {
-                ev.add_combinatoric_full(spec.group, p, q, tags);
+            let mut input_truth = Vec::with_capacity(order.len());
+            let mut truth_to_input = vec![0usize; order.len()];
+            for (input_idx, &entry) in order.iter().enumerate() {
+                let (gen_id, reco_id) = spec.entries[entry];
+                let (charge, tags) = (self.charge(gen_id)?, self.tags(gen_id)?);
+                ev.add_combinatoric_full(spec.group, momenta[entry], charge, tags);
                 input_truth.push((gen_id, reco_id));
-                truth_to_input[orig_idx] = input_idx;
+                truth_to_input[entry] = input_idx;
             }
 
             truth_group_assignments.push(CombinatoricTruthAssignment {
@@ -53,14 +53,11 @@ impl GeneratedEvent {
         }
 
         for (group, gen_ids) in &mapping.invisible_maps {
-            let mut px = 0.0;
-            let mut py = 0.0;
+            let mut sum = FourVector::ZERO;
             for &gen_id in gen_ids {
-                let p = self.four_vector(gen_id)?;
-                px += p.px;
-                py += p.py;
+                sum += self.four_vector(gen_id)?;
             }
-            ev.set_invisible_met(*group, Vec3::new(px, py, 0.0));
+            ev.set_invisible_met(*group, Vec3::new(sum.px, sum.py, 0.0));
         }
 
         Ok(MappedEvent {
@@ -118,16 +115,9 @@ impl EventMapping {
         entries: &[(GenFrameId, FrameId)],
         sort_by_pt: bool,
     ) -> &mut Self {
-        if let Some(existing) = self.combinatoric_maps.iter_mut().find(|m| m.group == group) {
-            existing.entries = entries.to_vec();
-            existing.sort_by_pt = sort_by_pt;
-        } else {
-            self.combinatoric_maps.push(CombinatoricMapSpec {
-                group,
-                entries: entries.to_vec(),
-                sort_by_pt,
-            });
-        }
+        let map = self.combinatoric_map_mut(group);
+        map.entries = entries.to_vec();
+        map.sort_by_pt = sort_by_pt;
         self
     }
 
@@ -139,30 +129,15 @@ impl EventMapping {
         gen_frame: GenFrameId,
         reco_frame: FrameId,
     ) -> &mut Self {
-        if let Some(existing) = self.combinatoric_maps.iter_mut().find(|m| m.group == group) {
-            existing.entries.push((gen_frame, reco_frame));
-        } else {
-            self.combinatoric_maps.push(CombinatoricMapSpec {
-                group,
-                entries: vec![(gen_frame, reco_frame)],
-                sort_by_pt: false,
-            });
-        }
+        let map = self.combinatoric_map_mut(group);
+        map.entries.push((gen_frame, reco_frame));
         self
     }
 
     /// Sets whether objects mapped to combinatoric group `group` are sorted by
     /// descending lab `pT`.
     pub fn set_combinatoric_sort_by_pt(&mut self, group: GroupId, sort_by_pt: bool) -> &mut Self {
-        if let Some(existing) = self.combinatoric_maps.iter_mut().find(|m| m.group == group) {
-            existing.sort_by_pt = sort_by_pt;
-        } else {
-            self.combinatoric_maps.push(CombinatoricMapSpec {
-                group,
-                entries: Vec::new(),
-                sort_by_pt,
-            });
-        }
+        self.combinatoric_map_mut(group).sort_by_pt = sort_by_pt;
         self
     }
 
@@ -175,6 +150,23 @@ impl EventMapping {
             self.invisible_maps.push((group, gen_frames.to_vec()));
         }
         self
+    }
+
+    /// Entry of `group`, starting an empty unsorted one if there is none.
+    fn combinatoric_map_mut(&mut self, group: GroupId) -> &mut CombinatoricMapSpec {
+        let maps = &mut self.combinatoric_maps;
+        let index = maps
+            .iter()
+            .position(|m| m.group == group)
+            .unwrap_or_else(|| {
+                maps.push(CombinatoricMapSpec {
+                    group,
+                    entries: Vec::new(),
+                    sort_by_pt: false,
+                });
+                maps.len() - 1
+            });
+        &mut maps[index]
     }
 }
 
@@ -215,15 +207,7 @@ impl MappedEvent {
     /// Returns `true` iff every object in combinatoric group `group` was assigned
     /// by `solved` to its exact truth reconstruction frame.
     pub fn matches_group(&self, solved: &SolvedTree, group: GroupId) -> Result<bool, RjrError> {
-        let Some(truth) = self.group_assignment(group) else {
-            return Err(RjrError::UnknownGroup { id: group.0 });
-        };
-        for (input_idx, &(_, expected_reco)) in truth.input_truth.iter().enumerate() {
-            if solved.element_frame(group, input_idx)? != Some(expected_reco) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.matches_group_up_to_swap(solved, group, &[])
     }
 
     /// Returns `true` iff combinatoric group `group` matches truth either
@@ -235,25 +219,20 @@ impl MappedEvent {
         group: GroupId,
         swap_pairs: &[(FrameId, FrameId)],
     ) -> Result<bool, RjrError> {
-        let Some(truth) = self.group_assignment(group) else {
-            return Err(RjrError::UnknownGroup { id: group.0 });
-        };
+        let truth = self
+            .group_assignment(group)
+            .ok_or(RjrError::UnknownGroup { id: group.0 })?;
         let mut direct_ok = true;
         let mut swapped_ok = true;
         for (input_idx, &(_, expected_reco)) in truth.input_truth.iter().enumerate() {
             let assigned = solved.element_frame(group, input_idx)?;
-            if assigned != Some(expected_reco) {
-                direct_ok = false;
-            }
-            let swapped_expected = swap_frame(expected_reco, swap_pairs);
-            if assigned != Some(swapped_expected) {
-                swapped_ok = false;
-            }
+            direct_ok &= assigned == Some(expected_reco);
+            swapped_ok &= assigned == Some(swap_frame(expected_reco, swap_pairs));
             if !direct_ok && !swapped_ok {
                 return Ok(false);
             }
         }
-        Ok(direct_ok || swapped_ok)
+        Ok(true)
     }
 
     /// Returns `true` iff every mapped combinatoric group matches truth exactly.
