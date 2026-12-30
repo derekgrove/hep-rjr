@@ -767,7 +767,7 @@ impl Executor<'_> {
         let ordered_inputs: Vec<StateId> = order.iter().map(|&i| inputs[i]).collect();
 
         // Each beam entry: partial assignment (in `order`) and per-partition counts.
-        let mut beam = vec![(Vec::with_capacity(n_input), vec![0usize; n_comb])];
+        let mut beam = vec![(Vec::new(), vec![0usize; n_comb])];
         for (step, &sid) in ordered_inputs.iter().enumerate() {
             let remaining_after = n_input - 1 - step;
             let tags = self.store.get(sid).tags;
@@ -792,8 +792,7 @@ impl Executor<'_> {
                         continue;
                     }
 
-                    let mut partial = partial.clone();
-                    partial.push(part);
+                    let partial = [partial.as_slice(), &[part]].concat();
                     // Complete assignments are ranked later with full validation.
                     let score = if remaining_after > 0 {
                         apply_assignments(j, &ordered_inputs, partial.iter().copied(), self.store);
