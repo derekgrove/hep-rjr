@@ -11,16 +11,14 @@ use std::sync::Arc;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::engine::errors::invalid_config;
 use crate::engine::group::{CombinatoricGroup, Group, GroupId, InvisibleGroup};
+use crate::engine::jigsaw::{
+    check_axis, CombinatoricRule, CombinatoricRuleHandle, CombinatoricSearchMode, InvisibleRule,
+    InvisibleRuleHandle, Jigsaw, JigsawId, JigsawKind, DEFAULT_MAX_COMBINATORIC_TRIALS,
+};
 #[cfg(feature = "serde")]
-use crate::engine::jigsaw::{
-    kind_is_invisible, kind_n_children, kind_n_dep_slots, JigsawKindWire, RuleRegistry,
-};
-use crate::engine::jigsaw::{
-    validate_jigsaw_kind, CombinatoricRule, CombinatoricRuleHandle, CombinatoricSearchMode,
-    InvisibleRule, InvisibleRuleHandle, Jigsaw, JigsawId, JigsawKind,
-    DEFAULT_MAX_COMBINATORIC_TRIALS,
-};
+use crate::engine::jigsaw::{JigsawKindWire, RuleRegistry};
 use crate::engine::schedule::initialize_all_jigsaws;
 use crate::engine::state::{Charge, StateId, StateKind, StateStore};
 use crate::error::RjrError;
@@ -627,7 +625,7 @@ impl TreeBuilder {
         group: GroupId,
         kind: JigsawKind,
     ) -> Result<JigsawId, RjrError> {
-        validate_jigsaw_kind(&kind)?;
+        kind.validate()?;
         let g = self
             .groups
             .get_mut(group.0)
@@ -683,12 +681,7 @@ impl TreeBuilder {
         jigsaw: JigsawId,
         axis: Vec3,
     ) -> Result<&mut Self, RjrError> {
-        let mag = axis.mag();
-        if !(mag.is_finite() && mag > 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: "rapidity axis must be finite and non-zero".to_owned(),
-            });
-        }
+        check_axis("rapidity", axis)?;
         let j = self
             .jigsaws
             .get_mut(jigsaw.0)
@@ -1187,57 +1180,23 @@ impl TreeBuilder {
         axis: Vec3,
     ) -> Result<&mut Self, RjrError> {
         if transverse {
-            let mag = axis.mag();
-            if !(mag.is_finite() && mag > 0.0) {
-                return Err(RjrError::InvalidConfiguration {
-                    message: "transverse projection axis must be finite and non-zero".to_owned(),
-                });
-            }
+            check_axis("transverse projection", axis)?;
         }
         let j = self
             .jigsaws
             .get_mut(jigsaw.0)
             .ok_or(RjrError::UnknownJigsaw { id: jigsaw.0 })?;
-        match &mut j.kind {
-            JigsawKind::MinMassesSqComb {
-                transverse: t,
-                transverse_axis: a,
-                ..
-            }
-            | JigsawKind::MinMassesComb {
-                transverse: t,
-                transverse_axis: a,
-            }
-            | JigsawKind::MinMassChi2Comb {
-                transverse: t,
-                transverse_axis: a,
-                ..
-            }
-            | JigsawKind::MinMassDiffComb {
-                transverse: t,
-                transverse_axis: a,
-                ..
-            }
-            | JigsawKind::MaxProbBreitWignerComb {
-                transverse: t,
-                transverse_axis: a,
-                ..
-            }
-            | JigsawKind::CustomComb {
-                transverse: t,
-                transverse_axis: a,
-                ..
-            } => {
-                *t = transverse;
-                if transverse {
-                    *a = axis.unit();
-                }
-                Ok(self)
-            }
-            _ => Err(RjrError::InvalidConfiguration {
-                message: format!("jigsaw '{}' is not a combinatoric jigsaw", j.name),
-            }),
+        let Some((t, a)) = j.kind.transverse_mode_mut() else {
+            return Err(invalid_config(format!(
+                "jigsaw '{}' is not a combinatoric jigsaw",
+                j.name
+            )));
+        };
+        *t = transverse;
+        if transverse {
+            *a = axis.unit();
         }
+        Ok(self)
     }
 
     /// Sets an electric charge constraint on combinatoric child partition `slot`
@@ -1663,7 +1622,7 @@ impl JigsawRaw {
 
     fn into_jigsaw(self, registry: Option<&RuleRegistry>) -> Result<Jigsaw, RjrError> {
         let kind = self.kind.into_kind(registry)?;
-        let n_child = kind_n_children(&kind);
+        let n_child = kind.n_children();
         let req_tags = if self.required_tags_for_child.is_empty() {
             vec![0; n_child]
         } else {
@@ -2011,8 +1970,8 @@ impl LabTreeRaw {
                     message: format!("jigsaw '{}' group id {} out of range", j.name, j.group.0),
                 });
             }
-            validate_jigsaw_kind(&j.kind)?;
-            let is_inv = kind_is_invisible(&j.kind);
+            j.kind.validate()?;
+            let is_inv = j.is_invisible();
             if is_inv != self.groups[j.group.0].as_invisible().is_some() {
                 return Err(RjrError::InvalidConfiguration {
                     message: format!(
@@ -2022,8 +1981,8 @@ impl LabTreeRaw {
                     ),
                 });
             }
-            let expected_children = kind_n_children(&j.kind);
-            let expected_deps = kind_n_dep_slots(&j.kind);
+            let expected_children = j.kind.n_children();
+            let expected_deps = j.kind.n_dep_slots();
             if j.child_frames.len() != expected_children
                 || j.child_states.len() != expected_children
                 || j.dep_frames.len() != expected_deps

@@ -7,7 +7,7 @@ use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::engine::execute::{execute_jigsaw, JigsawExecScratch, JigsawTraceSink};
+use crate::engine::execute::{Executor, JigsawTraceSink};
 use crate::engine::frame::{
     query_boost_four_vector, query_charge, query_cos_decay_angle, query_decay_plane_normal,
     query_delta_phi_boost_visible, query_delta_phi_decay_angle, query_delta_phi_decay_planes,
@@ -215,7 +215,7 @@ pub struct EngineWorkspace {
     store: StateStore,
     active_child_states: Vec<Vec<Vec<StateId>>>,
     assembled: Vec<bool>,
-    jigsaw_scratch: JigsawExecScratch,
+    input_buffers: Vec<Vec<StateId>>,
 }
 
 impl EngineWorkspace {
@@ -226,7 +226,7 @@ impl EngineWorkspace {
             store: tree.template_states.clone(),
             active_child_states,
             assembled: vec![false; tree.frames.len()],
-            jigsaw_scratch: JigsawExecScratch::new(),
+            input_buffers: Vec::new(),
         }
     }
 
@@ -1063,21 +1063,22 @@ impl LabTree {
         }
 
         // 3. Execute top-level jigsaws in scheduled order (LabRecoFrame.cc:271-279).
-        let mut trace_sink = trace_options.map(|o| JigsawTraceSink::new(o.include_nested_trials));
+        let mut trace_sink = trace_options.map(|options| JigsawTraceSink {
+            include_nested_trials: options.include_nested_trials,
+            ..JigsawTraceSink::default()
+        });
+        let mut executor = Executor {
+            frames: &self.frames,
+            jigsaws: &self.jigsaws,
+            overrides,
+            max_trials: self.max_combinatoric_trials,
+            store: &mut ws.store,
+            input_buffers: &mut ws.input_buffers,
+            trace: trace_sink.as_mut(),
+            outer_trial_code: None,
+        };
         for &jid in &self.execution_order {
-            execute_jigsaw(
-                jid,
-                &self.frames,
-                &self.jigsaws,
-                &mut ws.store,
-                overrides,
-                trace_sink.as_mut(),
-                true,
-                self.max_combinatoric_trials,
-                &mut ws.jigsaw_scratch,
-                0,
-                None,
-            )?;
+            executor.execute(jid)?;
         }
 
         // 4. Recursively reconstruct frames using reusable workspace buffers.

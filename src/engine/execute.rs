@@ -1,6 +1,7 @@
 //! Per-event execution of invisible and combinatoric jigsaws
 //! (`Jigsaw::AnalyzeEvent`), including nested trials, overrides and tracing.
 
+use crate::engine::errors::{invalid_input, invalid_override};
 use crate::engine::frame::FrameSpec;
 use crate::engine::group::frame_set_equal;
 use crate::engine::jigsaw::{
@@ -19,951 +20,1231 @@ use crate::kernels::{
 use crate::lorentz::{clamp_nonneg, get_p, FourVector, Vec3};
 use crate::math;
 
-/// Reusable scratch buffers for zero-allocation nested combinatoric execution.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct JigsawExecScratch {
-    input_states_stack: Vec<Vec<StateId>>,
-    assignments_buf: Vec<usize>,
-}
-
-impl JigsawExecScratch {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-/// Optional collector passed during event solve to record jigsaw traces.
+/// Collector of jigsaw traces during one event solve.
+#[derive(Default)]
 pub(crate) struct JigsawTraceSink {
     pub include_nested_trials: bool,
     pub combinatoric_traces: Vec<CombinatoricJigsawTrace>,
     pub invisible_traces: Vec<InvisibleJigsawTrace>,
 }
 
-impl JigsawTraceSink {
-    pub fn new(include_nested_trials: bool) -> Self {
-        Self {
-            include_nested_trials,
-            combinatoric_traces: Vec::new(),
-            invisible_traces: Vec::new(),
+/// Runs jigsaws on the state values of one event.
+pub(crate) struct Executor<'a> {
+    pub frames: &'a [FrameSpec],
+    pub jigsaws: &'a [Jigsaw],
+    pub overrides: &'a [JigsawOverride],
+    pub max_trials: usize,
+    pub store: &'a mut StateStore,
+    /// Spare input lists for nested combinatoric jigsaws, so that trial loops do not allocate.
+    pub input_buffers: &'a mut Vec<Vec<StateId>>,
+    /// Set only while executed jigsaws are to be recorded.
+    pub trace: Option<&'a mut JigsawTraceSink>,
+    /// Assignment code of the enclosing combinatoric trial, if any.
+    pub outer_trial_code: Option<usize>,
+}
+
+impl Executor<'_> {
+    /// Executes a single jigsaw (`Jigsaw::AnalyzeEvent`), including the nested
+    /// jigsaws of a combinatoric one, and records it if tracing is on.
+    pub fn execute(&mut self, jid: JigsawId) -> Result<(), RjrError> {
+        let j = &self.jigsaws[jid.0];
+        if j.is_combinatoric() {
+            return self.exec_combinatoric(j);
         }
+
+        let parent_p = self.store.four_vector(j.parent());
+        let branch = match &j.kind {
+            JigsawKind::SetMassInv => self.set_mass(j, parent_p),
+            JigsawKind::SetRapidityInv { axis } => self.set_rapidity(j, *axis, parent_p),
+            // Fast path sharing the exact kernel with the ISR solvers.
+            JigsawKind::MinMassesSqInv { n_pairs: 2 } => self.split_two_body(j, parent_p),
+            JigsawKind::ContraBoostInv => self.split_contra_boost(j, parent_p),
+            JigsawKind::CombinedCBInv { n_cb } => {
+                self.split_combined_contra_boost(j, *n_cb, parent_p)
+            }
+            JigsawKind::CustomInv { rule, .. } => self.apply_invisible_rule(j, rule)?,
+            _ => self.split_by_rotation(j, parent_p),
+        };
+        self.record_invisible(j, branch, parent_p);
+        Ok(())
+    }
+
+    /// Runs the nested dependency jigsaws of `j` for the trial `trial_code`.
+    fn execute_nested(&mut self, j: &Jigsaw, trial_code: usize) -> Result<(), RjrError> {
+        let outer_trial_code = self.outer_trial_code.replace(trial_code);
+        let result = j
+            .execute_jigsaws
+            .iter()
+            .try_for_each(|&nested| self.execute(nested));
+        self.outer_trial_code = outer_trial_code;
+        result
+    }
+
+    /// Runs `trials` with tracing suspended.
+    fn untraced<T>(&mut self, trials: impl FnOnce(&mut Self) -> T) -> T {
+        let trace = self.trace.take();
+        let result = trials(self);
+        self.trace = trace;
+        result
+    }
+
+    fn view<'v>(&'v self, j: &'v Jigsaw) -> InvisibleRuleContext<'v> {
+        InvisibleRuleContext {
+            j,
+            frames: self.frames,
+            jigsaws: self.jigsaws,
+            store: self.store,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Invisible jigsaws
+    // ------------------------------------------------------------------
+
+    fn record_invisible(&mut self, j: &Jigsaw, branch: InvisibleSplitBranch, parent_p: FourVector) {
+        if self.trace.is_none() {
+            return;
+        }
+        let minimum_mass = match j.kind {
+            JigsawKind::SetRapidityInv { .. } | JigsawKind::CustomInv { .. } => None,
+            JigsawKind::SetMassInv
+            | JigsawKind::ContraBoostInv
+            | JigsawKind::CombinedCBInv { .. } => Some(self.view(j).minimum_mass()),
+            _ => Some(parent_p.m()),
+        };
+        let record = InvisibleJigsawTrace {
+            jigsaw: j.id,
+            name: j.name.clone(),
+            branch,
+            parent_p,
+            minimum_mass,
+            child_outputs: j
+                .child_states
+                .iter()
+                .map(|&sid| self.store.four_vector(sid))
+                .collect(),
+            outer_trial_code: self.outer_trial_code,
+        };
+        if let Some(sink) = self.trace.as_deref_mut() {
+            sink.invisible_traces.push(record);
+        }
+    }
+
+    fn apply_invisible_rule(
+        &mut self,
+        j: &Jigsaw,
+        rule: &InvisibleRuleHandle,
+    ) -> Result<InvisibleSplitBranch, RjrError> {
+        let mut out = vec![FourVector::ZERO; j.child_states.len()];
+        rule.0.solve(&self.view(j), &mut out)?;
+        if let Some(i) = out.iter().position(|p| !p.is_finite()) {
+            return Err(invalid_input(format!(
+                "custom invisible rule '{}' produced non-finite four-vector for child {i}",
+                j.name
+            )));
+        }
+        for (&sid, &p) in j.child_states.iter().zip(&out) {
+            self.store.set_four_vector(sid, p);
+        }
+        Ok(InvisibleSplitBranch::Custom)
+    }
+
+    /// `SetMassInvJigsaw::AnalyzeEvent` (`SetMassInvJigsaw.cc:53-64`).
+    fn set_mass(&mut self, j: &Jigsaw, parent_p: FourVector) -> InvisibleSplitBranch {
+        let m = clamp_nonneg(self.view(j).child_state_minimum_mass(0));
+        self.store
+            .set_four_vector_clamped(j.child_states[0], set_mass_inv(parent_p.vect(), m));
+        InvisibleSplitBranch::SetMass
+    }
+
+    /// `SetRapidityInvJigsaw::AnalyzeEvent` (`SetRapidityInvJigsaw.cc:51-72`).
+    fn set_rapidity(
+        &mut self,
+        j: &Jigsaw,
+        axis: Vec3,
+        parent_p: FourVector,
+    ) -> InvisibleSplitBranch {
+        let vis_p = self.store.sum_four_vectors(&j.dep_states[0]);
+        self.store.set_four_vector_clamped(
+            j.child_states[0],
+            set_rapidity_inv_axis(parent_p, vis_p, axis),
+        );
+        InvisibleSplitBranch::SetRapidity
+    }
+
+    /// `MinMassesSqInvJigsaw::AnalyzeEvent` for two pairs.
+    fn split_two_body(&mut self, j: &Jigsaw, parent_p: FourVector) -> InvisibleSplitBranch {
+        let va = self.store.sum_four_vectors(&j.dep_states[0]);
+        let vb = self.store.sum_four_vectors(&j.dep_states[1]);
+        let ma = self.view(j).child_state_minimum_mass(0);
+        let mb = self.view(j).child_state_minimum_mass(1);
+        let split = split_invisible_2body(parent_p, va, vb, ma, mb);
+        self.store
+            .set_four_vector_clamped(j.child_states[0], split.inv_a);
+        self.store
+            .set_four_vector_clamped(j.child_states[1], split.inv_b);
+        match split.branch {
+            MinMassesSq2BodyBranch::DegenerateCmOrEmpty => {
+                InvisibleSplitBranch::MinMassesSqDegenerateCmOrEmpty
+            }
+            MinMassesSq2BodyBranch::DegenerateInvOrVis => {
+                InvisibleSplitBranch::MinMassesSqDegenerateInvOrVis
+            }
+            MinMassesSq2BodyBranch::TwoBody => InvisibleSplitBranch::MinMassesSqTwoBody,
+        }
+    }
+
+    /// `MinMassesSqInvJigsaw::AnalyzeEvent` (`MinMassesSqInvJigsaw.cc:96-306`)
+    /// for three or more pairs, `MinMassDiffInvJigsaw` and
+    /// `MaxProbBreitWignerInvJigsaw`.
+    ///
+    /// All three work in the invisible rest frame, where each child starts out
+    /// along its visible partner with its minimum mass, and differ only in how
+    /// the children are then scaled and rotated.
+    fn split_by_rotation(&mut self, j: &Jigsaw, parent_p: FourVector) -> InvisibleSplitBranch {
+        let n_pairs = j.n_children();
+        let (degenerate_cm_or_empty, degenerate_inv_or_vis) = match j.kind {
+            JigsawKind::MinMassDiffInv { .. } => (
+                InvisibleSplitBranch::MinMassDiffDegenerateCmOrEmpty,
+                InvisibleSplitBranch::MinMassDiffDegenerateInvOrVis,
+            ),
+            JigsawKind::MaxProbBreitWignerInv { .. } => (
+                InvisibleSplitBranch::MaxProbBreitWignerDegenerateCmOrEmpty,
+                InvisibleSplitBranch::MaxProbBreitWignerDegenerateInvOrVis,
+            ),
+            _ => (
+                InvisibleSplitBranch::MinMassesSqDegenerateCmOrEmpty,
+                InvisibleSplitBranch::MinMassesSqDegenerateInvOrVis,
+            ),
+        };
+
+        let mut inv = parent_p;
+        let minv_tot = inv.m();
+        let mut vis = FourVector::ZERO;
+        let mut p_vis = Vec::with_capacity(n_pairs);
+        for dep_slot in &j.dep_states[..n_pairs] {
+            let pv = self.store.sum_four_vectors(dep_slot);
+            vis += pv;
+            p_vis.push(pv);
+        }
+
+        // Branch A: no centre-of-mass frame, or a visible slot is empty.
+        let boost_cm = (vis + inv).boost_vector();
+        if !is_valid_boost(boost_cm) || !p_vis.iter().all(|pv| pv.e > EMPTY_SIDE_ENERGY) {
+            self.assign_all_to_first_child(j, inv, None);
+            return degenerate_cm_or_empty;
+        }
+
+        inv.boost_in_place(-boost_cm);
+        vis.boost_in_place(-boost_cm);
+        for pv in &mut p_vis {
+            pv.boost_in_place(-boost_cm);
+        }
+
+        // Branch B: no invisible or visible rest frame.
+        let boost_inv = inv.boost_vector();
+        let boost_vis = vis.boost_vector();
+        if !is_valid_boost(boost_inv) || !is_valid_boost(boost_vis) {
+            self.assign_all_to_first_child(j, inv, Some(boost_cm));
+            return degenerate_inv_or_vis;
+        }
+
+        let mut p_inv = Vec::with_capacity(n_pairs);
+        let mut m_inv = Vec::with_capacity(n_pairs);
+        for (i, &pv) in p_vis.iter().enumerate() {
+            let mi = clamp_nonneg(self.view(j).child_state_minimum_mass(i));
+            m_inv.push(mi);
+            p_inv.push(FourVector::from_vect_m(pv.boost(-boost_vis).vect(), mi));
+        }
+        for pv in &mut p_vis {
+            pv.boost_in_place(-boost_inv);
+        }
+
+        // Branch C: arrange the children in the invisible rest frame.
+        let branch = match &j.kind {
+            JigsawKind::MinMassDiffInv { .. } => {
+                equalize_pair_masses(minv_tot, &p_vis, &mut p_inv, &m_inv)
+            }
+            JigsawKind::MaxProbBreitWignerInv {
+                pole_masses,
+                widths,
+            } => {
+                let branch = if n_pairs == 2 {
+                    let vdiff = (p_vis[0].vect() - p_vis[1].vect()).unit();
+                    let pinv = get_p(minv_tot, m_inv[0], m_inv[1]);
+                    set_back_to_back(&mut p_inv, vdiff, pinv, &m_inv);
+                    InvisibleSplitBranch::MaxProbBreitWignerTwoBody
+                } else {
+                    scale_to_total_mass(minv_tot, &mut p_inv, &m_inv);
+                    InvisibleSplitBranch::MaxProbBreitWignerMultiBody
+                };
+                optimize_invisible_rotation(&p_vis, &mut p_inv, |trial_inv| {
+                    let mut neg_log_bw = 0.0;
+                    for (i, (&vi, &ii)) in p_vis.iter().zip(trial_inv).enumerate() {
+                        let den =
+                            breit_wigner_denominator((vi + ii).m2(), pole_masses[i], widths[i]);
+                        if den > 0.0 {
+                            neg_log_bw += math::log(den);
+                        } else {
+                            return f64::INFINITY;
+                        }
+                    }
+                    neg_log_bw
+                });
+                branch
+            }
+            _ => {
+                apply_optimal_rotation(&p_vis, &mut p_inv);
+                scale_to_total_mass(minv_tot, &mut p_inv, &m_inv);
+                InvisibleSplitBranch::MinMassesSqMultiBody
+            }
+        };
+
+        for (&sid, pi) in j.child_states.iter().zip(&p_inv) {
+            self.store
+                .set_four_vector(sid, pi.boost(boost_inv).boost(boost_cm));
+        }
+        branch
+    }
+
+    /// Degenerate splits: child 0 takes the whole invisible momentum `inv`
+    /// (boosted back by `boost_cm` if given) and the other children rest.
+    fn assign_all_to_first_child(&mut self, j: &Jigsaw, inv: FourVector, boost_cm: Option<Vec3>) {
+        for (i, &sid) in j.child_states.iter().enumerate() {
+            let mi = clamp_nonneg(self.view(j).child_state_minimum_mass(i));
+            let p = match (i, boost_cm) {
+                (0, None) => FourVector::from_vect_m(inv.vect(), mi),
+                (0, Some(beta)) => FourVector::from_vect_m(inv.vect(), mi).boost(beta),
+                _ => FourVector::from_vect_m(Vec3::ZERO, mi),
+            };
+            self.store.set_four_vector(sid, p);
+        }
+    }
+
+    /// `ContraBoostInvJigsaw::AnalyzeEvent` (`ContraBoostInvJigsaw.cc:85-154`).
+    fn split_contra_boost(&mut self, j: &Jigsaw, parent_p: FourVector) -> InvisibleSplitBranch {
+        let mut vis = [0, 1].map(|slot| self.store.sum_four_vectors(&j.dep_states[slot]));
+        let mut inv = parent_p;
+
+        let boost = (vis[0] + vis[1] + inv).boost_vector();
+        let valid_boost = is_valid_boost(boost);
+        if valid_boost {
+            vis[0].boost_in_place(-boost);
+            vis[1].boost_in_place(-boost);
+            inv.boost_in_place(-boost);
+        }
+
+        let min_mass = [0, 1].map(|i| self.view(j).child_state_minimum_mass(i));
+        let mut pair = ContraBoostPair::new(vis, min_mass);
+        let (sum_e, sum_ce) = pair.energy_sums();
+        let e_tot2 = sum_e * sum_e - (vis[0] + vis[1]).m2() + inv.m2();
+        pair.rescale(contra_boost_scale(e_tot2, sum_e, sum_ce));
+
+        self.store_contra_boost_pair(j, 0, &pair, valid_boost.then_some(boost));
+        InvisibleSplitBranch::ContraBoost
+    }
+
+    /// `CombinedCBInvJigsaw::AnalyzeEvent` (`CombinedCBInvJigsaw.cc:130-242`).
+    fn split_combined_contra_boost(
+        &mut self,
+        j: &Jigsaw,
+        n_cb: usize,
+        parent_p: FourVector,
+    ) -> InvisibleSplitBranch {
+        let mut vis_tot = FourVector::ZERO;
+        let mut vis_pairs = Vec::with_capacity(n_cb);
+        for i in 0..n_cb {
+            let vis =
+                [2 * i, 2 * i + 1].map(|slot| self.store.sum_four_vectors(&j.dep_states[slot]));
+            vis_tot += vis[0] + vis[1];
+            vis_pairs.push(vis);
+        }
+
+        let boost = (vis_tot + parent_p).boost_vector();
+        let valid_boost = is_valid_boost(boost);
+
+        // Contra-boost each pair on its own at its minimum mass...
+        let mut pairs = Vec::with_capacity(n_cb);
+        let mut sum_e = 0.0;
+        let mut sum_ce = 0.0;
+        for (i, mut vis) in vis_pairs.into_iter().enumerate() {
+            if valid_boost {
+                vis[0].boost_in_place(-boost);
+                vis[1].boost_in_place(-boost);
+            }
+            let min_mass = [2 * i, 2 * i + 1].map(|c| self.view(j).child_state_minimum_mass(c));
+            let mut pair = ContraBoostPair::new(vis, min_mass);
+            let pair_min_mass = self.view(j).contra_boost_pair_minimum_mass(i);
+            let (pair_e, pair_ce) = pair.energy_sums();
+            let e_tot2 = pair_e * pair_e + pair_min_mass * pair_min_mass - (vis[0] + vis[1]).m2();
+            pair.rescale(contra_boost_scale(e_tot2, pair_e, pair_ce));
+
+            let (pair_e, pair_ce) = pair.energy_sums();
+            sum_e += pair_e;
+            sum_ce += pair_ce;
+            pairs.push(pair);
+        }
+
+        // ... then scale all pairs together to the total invisible mass.
+        let e_tot2 = sum_e * sum_e + parent_p.m2() - vis_tot.m2();
+        let scale = contra_boost_scale(e_tot2, sum_e, sum_ce);
+        for (i, pair) in pairs.iter_mut().enumerate() {
+            pair.rescale(scale);
+            self.store_contra_boost_pair(j, i, pair, valid_boost.then_some(boost));
+        }
+        InvisibleSplitBranch::CombinedContraBoost
+    }
+
+    fn store_contra_boost_pair(
+        &mut self,
+        j: &Jigsaw,
+        pair_index: usize,
+        pair: &ContraBoostPair,
+        boost: Option<Vec3>,
+    ) {
+        for (side, mut p) in pair.invisible_momenta().into_iter().enumerate() {
+            if let Some(beta) = boost {
+                p.boost_in_place(beta);
+            }
+            self.store
+                .set_four_vector(j.child_states[2 * pair_index + side], p);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Combinatoric jigsaws
+    // ------------------------------------------------------------------
+
+    /// Partitions the elements of the parent state among the child states.
+    fn exec_combinatoric(&mut self, j: &Jigsaw) -> Result<(), RjrError> {
+        let mut inputs = self.input_buffers.pop().unwrap_or_default();
+        inputs.clear();
+        inputs.extend_from_slice(&self.store.get(j.parent()).elements);
+        let result = self.partition(j, &inputs);
+        self.input_buffers.push(inputs);
+        result
+    }
+
+    /// Selects the partitioning algorithm: an explicit override, a custom
+    /// [`CombinatoricRule::solve`](crate::engine::jigsaw::CombinatoricRule::solve),
+    /// the hemisphere split of `MinMassesComb`, beam search or enumeration.
+    fn partition(&mut self, j: &Jigsaw, inputs: &[StateId]) -> Result<(), RjrError> {
+        let n_input = inputs.len();
+        if n_input < j.min_input_total {
+            return Err(invalid_input(format!(
+                "jigsaw '{}' requires at least {} input objects, got {n_input}",
+                j.name, j.min_input_total
+            )));
+        }
+        if j.excl_input_total && n_input != j.min_input_total {
+            return Err(invalid_input(format!(
+                "jigsaw '{}' requires exactly {} input objects, got {n_input}",
+                j.name, j.min_input_total
+            )));
+        }
+
+        if let Some(code) = self.override_code(j) {
+            return self.partition_by_override(j, inputs, code);
+        }
+        if let JigsawKind::CustomComb { rule, .. } = &j.kind {
+            let mut ctx = CombinatoricSolveContext {
+                j,
+                input_states: inputs,
+                exec: Executor {
+                    store: &mut *self.store,
+                    input_buffers: &mut *self.input_buffers,
+                    trace: None,
+                    ..*self
+                },
+            };
+            if let Some(assignments) = rule.0.solve(&mut ctx)? {
+                return self.partition_by_rule(j, inputs, assignments);
+            }
+        }
+        if n_input >= 2 && j.is_hemisphere_split() {
+            return self.partition_by_hemispheres(j, inputs);
+        }
+        match j.search_mode {
+            CombinatoricSearchMode::Exhaustive => self.partition_exhaustively(j, inputs),
+            CombinatoricSearchMode::Beam { width } => self.partition_by_beam(j, inputs, width),
+        }
+    }
+
+    fn override_code(&self, j: &Jigsaw) -> Option<usize> {
+        self.overrides
+            .iter()
+            .find(|ov| ov.jigsaw == j.id)
+            .map(|ov| ov.code)
+    }
+
+    fn partition_by_override(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        code: usize,
+    ) -> Result<(), RjrError> {
+        let n_codes = j.n_assignments(inputs.len())?;
+        if code >= n_codes {
+            return Err(invalid_override(format!(
+                "override code {code} for jigsaw '{}' exceeds max {}",
+                j.name,
+                n_codes - 1
+            )));
+        }
+        let assignments = decode_assignments(code, j.n_children(), inputs.len());
+        apply_assignments(j, inputs, assignments.iter().copied(), self.store);
+        if !j.child_constraints_hold(self.store) {
+            return Err(invalid_override(format!(
+                "override code {code} for jigsaw '{}' violates multiplicity/charge/tag constraints",
+                j.name
+            )));
+        }
+        self.execute_nested(j, code)?;
+        if !j.object_constraints_hold(self.store) {
+            return Err(invalid_override(format!(
+                "override code {code} for jigsaw '{}' violates object charge constraints",
+                j.name
+            )));
+        }
+        let metric = combinatoric_metric(j, self.store).ok_or_else(|| {
+            invalid_override(format!(
+                "override code {code} for jigsaw '{}' was rejected by its metric",
+                j.name
+            ))
+        })?;
+        self.record_combinatoric(j, inputs, candidate(code, assignments, metric), Vec::new());
+        Ok(())
+    }
+
+    /// Applies the assignment chosen by a custom solver.
+    fn partition_by_rule(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        assignments: Vec<usize>,
+    ) -> Result<(), RjrError> {
+        let n_comb = j.n_children();
+        if assignments.len() != inputs.len() {
+            return Err(invalid_input(format!(
+                "custom combinatoric solver '{}' returned {} assignments for {} inputs",
+                j.name,
+                assignments.len(),
+                inputs.len()
+            )));
+        }
+        if let Some(idx) = assignments.iter().position(|&part| part >= n_comb) {
+            return Err(invalid_input(format!(
+                "custom combinatoric solver '{}' returned invalid partition {} at index {idx} (n_partitions={n_comb})",
+                j.name, assignments[idx]
+            )));
+        }
+        apply_assignments(j, inputs, assignments.iter().copied(), self.store);
+        if !j.child_constraints_hold(self.store) {
+            return Err(invalid_input(format!(
+                "custom combinatoric solver '{}' returned an assignment violating child constraints",
+                j.name
+            )));
+        }
+        let code = encode_assignments(&assignments, n_comb);
+        self.execute_nested(j, code)?;
+        if !j.object_constraints_hold(self.store) {
+            return Err(invalid_input(format!(
+                "custom combinatoric solver '{}' returned an assignment violating object constraints",
+                j.name
+            )));
+        }
+        let metric = combinatoric_metric(j, self.store).unwrap_or(0.0);
+        self.record_combinatoric(j, inputs, candidate(code, assignments, metric), Vec::new());
+        Ok(())
+    }
+
+    /// `O(N^3)` probe-pair hemisphere split for `MinMassesCombJigsaw`
+    /// (`MinMassesCombJigsaw.cc:106-195`).
+    fn partition_by_hemispheres(&mut self, j: &Jigsaw, inputs: &[StateId]) -> Result<(), RjrError> {
+        let mut ps = Vec::with_capacity(inputs.len());
+        let mut tot = FourVector::ZERO;
+        for &sid in inputs {
+            let mut p = self.store.four_vector(sid);
+            if p.m() < 0.0 {
+                p = FourVector::from_vect_m(p.vect(), 0.0);
+            }
+            if j.is_transverse() {
+                p = p.transverse_projected(j.transverse_axis());
+            }
+            tot += p;
+            ps.push(p);
+        }
+        let mut boost = tot.boost_vector();
+        let bmag = boost.mag();
+        if !bmag.is_finite() {
+            boost = Vec3::ZERO;
+        } else if bmag >= 1.0 {
+            boost = boost.scale((1.0 - 1.0e-8) / bmag);
+        }
+        for p in &mut ps {
+            p.boost_in_place(-boost);
+        }
+
+        let split = hemisphere_split(&ps).ok_or_else(|| {
+            invalid_input(format!(
+                "MinMassesCombJigsaw '{}' found no valid hemisphere split",
+                j.name
+            ))
+        })?;
+
+        // Note: RestFrames MinMassesCombJigsaw.cc:185 compares child 1 to itself,
+        // so no post-hoc hemisphere swap occurs in C++ RestFrames.
+        let mut assignments = vec![0usize; inputs.len()];
+        for (side, members) in split.members.iter().enumerate() {
+            let child = self.store.get_mut(j.child_states[side]);
+            child.clear_elements();
+            for &i in members {
+                child.push_element_unchecked(inputs[i]);
+                assignments[i] = side;
+            }
+        }
+        let code = encode_assignments(&assignments, 2);
+        self.execute_nested(j, code)?;
+        self.record_combinatoric(
+            j,
+            inputs,
+            candidate(code, assignments, split.metric),
+            Vec::new(),
+        );
+        Ok(())
+    }
+
+    /// Exhaustive base-`k` LSB-first enumeration with strict `<` tie-breaking.
+    fn partition_exhaustively(&mut self, j: &Jigsaw, inputs: &[StateId]) -> Result<(), RjrError> {
+        let (n_comb, n_input) = (j.n_children(), inputs.len());
+        let n_codes = j.n_assignments(n_input)?;
+        if n_codes > self.max_trials {
+            return Err(invalid_input(format!(
+                "jigsaw '{}' combinatoric space {n_comb}^{n_input} = {n_codes} exceeds limit {}",
+                j.name, self.max_trials
+            )));
+        }
+
+        let trace_nested_trials = self
+            .trace
+            .as_deref()
+            .is_some_and(|sink| sink.include_nested_trials);
+        let mut best: Option<(usize, f64)> = None;
+        let mut candidates = Vec::new();
+        let mut rejection = None;
+        for code in 0..n_codes {
+            let parts = partitions_of_code(code, n_comb);
+            let metric = if trace_nested_trials {
+                self.evaluate_trial(j, inputs, parts, code, &mut rejection)?
+            } else {
+                self.untraced(|exec| exec.evaluate_trial(j, inputs, parts, code, &mut rejection))?
+            };
+            let Some(metric) = metric else { continue };
+            if self.trace.is_some() {
+                let assignments = decode_assignments(code, n_comb, n_input);
+                candidates.push(candidate(code, assignments, metric));
+            }
+            // Exact C++ CombinatoricJigsaw.cc:450-458 strict `<` tie-breaking.
+            if best.is_none_or(|(_, best_metric)| metric < best_metric) {
+                best = Some((code, metric));
+            }
+        }
+        let Some((code, metric)) = best else {
+            return Err(rejection.unwrap_or_else(|| {
+                invalid_input(format!(
+                    "jigsaw '{}' found no combinatoric assignment satisfying constraints",
+                    j.name
+                ))
+            }));
+        };
+
+        // Re-apply the winning assignment and its nested jigsaws.
+        apply_assignments(j, inputs, partitions_of_code(code, n_comb), self.store);
+        if trace_nested_trials {
+            self.untraced(|exec| exec.execute_nested(j, code))?;
+        } else {
+            self.execute_nested(j, code)?;
+        }
+        if self.trace.is_some() {
+            let assignments = decode_assignments(code, n_comb, n_input);
+            self.record_combinatoric(j, inputs, candidate(code, assignments, metric), candidates);
+        }
+        Ok(())
+    }
+
+    /// Beam search followed by greedy single-object refinement, for multiplicities
+    /// beyond the reach of enumeration.
+    fn partition_by_beam(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        width: usize,
+    ) -> Result<(), RjrError> {
+        let n_comb = j.n_children();
+        let mut best: Option<(Vec<usize>, f64)> = None;
+        let mut candidates = Vec::new();
+        let mut rejection = None;
+
+        // Evaluate all beam completions with exact constraints, nested jigsaws and metric.
+        for assignments in self.beam_completions(j, inputs, width)? {
+            let Some(metric) = self.evaluate_untraced(j, inputs, &assignments, &mut rejection)?
+            else {
+                continue;
+            };
+            if self.trace.is_some() {
+                let code = encode_assignments(&assignments, n_comb);
+                candidates.push(candidate(code, assignments.clone(), metric));
+            }
+            if best
+                .as_ref()
+                .is_none_or(|&(_, best_metric)| metric < best_metric)
+            {
+                best = Some((assignments, metric));
+            }
+        }
+        let Some((mut assignments, mut best_metric)) = best else {
+            return Err(rejection.unwrap_or_else(|| {
+                invalid_input(format!(
+                    "beam search for jigsaw '{}' found no valid combinatoric assignment",
+                    j.name
+                ))
+            }));
+        };
+
+        // Greedy single-object local refinement (up to 4 passes).
+        for _pass in 0..4 {
+            let mut improved = false;
+            for idx in 0..inputs.len() {
+                let orig_part = assignments[idx];
+                for alt_part in (0..n_comb).filter(|&part| part != orig_part) {
+                    assignments[idx] = alt_part;
+                    let metric = self.evaluate_untraced(j, inputs, &assignments, &mut rejection)?;
+                    if let Some(metric) = metric.filter(|&m| m < best_metric) {
+                        best_metric = metric;
+                        improved = true;
+                        if self.trace.is_some() {
+                            let code = encode_assignments(&assignments, n_comb);
+                            candidates.push(candidate(code, assignments.clone(), metric));
+                        }
+                        break;
+                    }
+                    assignments[idx] = orig_part;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+
+        // Re-apply the winning assignment and its nested jigsaws.
+        let code = encode_assignments(&assignments, n_comb);
+        apply_assignments(j, inputs, assignments.iter().copied(), self.store);
+        self.execute_nested(j, code)?;
+        self.record_combinatoric(
+            j,
+            inputs,
+            candidate(code, assignments, best_metric),
+            candidates,
+        );
+        Ok(())
+    }
+
+    /// Grows assignments object by object in descending energy, keeping the
+    /// `width` best partial assignments at each step. Returns complete
+    /// assignments in input order.
+    fn beam_completions(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        width: usize,
+    ) -> Result<Vec<Vec<usize>>, RjrError> {
+        let (n_comb, n_input) = (j.n_children(), inputs.len());
+        let mut order: Vec<usize> = (0..n_input).collect();
+        let energy = |i: usize| self.store.four_vector(inputs[i]).e;
+        order.sort_by(|&a, &b| energy(b).total_cmp(&energy(a)));
+        let ordered_inputs: Vec<StateId> = order.iter().map(|&i| inputs[i]).collect();
+
+        // Each beam entry: partial assignment (in `order`) and per-partition counts.
+        let mut beam = vec![(Vec::with_capacity(n_input), vec![0usize; n_comb])];
+        for (step, &sid) in ordered_inputs.iter().enumerate() {
+            let remaining_after = n_input - 1 - step;
+            let tags = self.store.get(sid).tags;
+            let mut next: Vec<(f64, Vec<usize>, Vec<usize>)> =
+                Vec::with_capacity(beam.len() * n_comb);
+
+            for (partial, counts) in &beam {
+                for part in 0..n_comb {
+                    let mut counts = counts.clone();
+                    counts[part] += 1;
+                    // Prune exclusive upper bounds, forbidden tags, and minimum
+                    // counts that the remaining objects can no longer satisfy.
+                    let needed: usize = counts
+                        .iter()
+                        .zip(&j.min_for_child)
+                        .map(|(&count, &min)| min.saturating_sub(count))
+                        .sum();
+                    if (j.excl_for_child[part] && counts[part] > j.min_for_child[part])
+                        || (tags & j.forbidden_tags_for_child[part]) != 0
+                        || needed > remaining_after
+                    {
+                        continue;
+                    }
+
+                    let mut partial = partial.clone();
+                    partial.push(part);
+                    // Complete assignments are ranked later with full validation.
+                    let score = if remaining_after > 0 {
+                        apply_assignments(j, &ordered_inputs, partial.iter().copied(), self.store);
+                        self.partial_score(j)
+                    } else {
+                        0.0
+                    };
+                    next.push((score, partial, counts));
+                }
+            }
+
+            if next.is_empty() {
+                return Err(invalid_input(format!(
+                    "beam search for jigsaw '{}' found no feasible partial assignment at step {step}",
+                    j.name
+                )));
+            }
+            if remaining_after > 0 {
+                next.sort_by(|a, b| {
+                    a.0.partial_cmp(&b.0)
+                        .unwrap_or(core::cmp::Ordering::Equal)
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                next.truncate(width.max(1));
+            }
+            beam = next
+                .into_iter()
+                .map(|(_, partial, counts)| (partial, counts))
+                .collect();
+        }
+
+        let to_input_order = |(partial, _): (Vec<usize>, Vec<usize>)| {
+            let mut assignments = vec![0usize; n_input];
+            for (&i, part) in order.iter().zip(partial) {
+                assignments[i] = part;
+            }
+            assignments
+        };
+        Ok(beam.into_iter().map(to_input_order).collect())
+    }
+
+    /// Ranks a partial assignment by the metric or, if that needs nested jigsaws
+    /// or rejects the trial, by the sum of squared partition masses.
+    fn partial_score(&self, j: &Jigsaw) -> f64 {
+        let metric = if j.execute_jigsaws.is_empty() {
+            combinatoric_metric(j, self.store)
+        } else {
+            None
+        };
+        metric.unwrap_or_else(|| {
+            j.child_states
+                .iter()
+                .map(|&sid| self.store.four_vector(sid).m2())
+                .sum()
+        })
+    }
+
+    /// Checks the assignment currently applied to the child states of `j` against
+    /// all constraints, running its nested jigsaws in between.
+    ///
+    /// A nested jigsaw that cannot resolve the trial makes it not viable; its
+    /// error is kept in `rejection`. Any other error is structural and propagates.
+    pub fn trial_is_viable(
+        &mut self,
+        j: &Jigsaw,
+        trial_code: usize,
+        rejection: &mut Option<RjrError>,
+    ) -> Result<bool, RjrError> {
+        if !j.child_constraints_hold(self.store) {
+            return Ok(false);
+        }
+        match self.execute_nested(j, trial_code) {
+            Ok(()) => Ok(j.object_constraints_hold(self.store)),
+            Err(e @ (RjrError::InvalidInput { .. } | RjrError::InvalidOverride { .. })) => {
+                *rejection = Some(e);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Applies the assignment `parts` and returns its metric, or `None` if the
+    /// trial is not viable.
+    fn evaluate_trial(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        parts: impl Iterator<Item = usize>,
+        trial_code: usize,
+        rejection: &mut Option<RjrError>,
+    ) -> Result<Option<f64>, RjrError> {
+        apply_assignments(j, inputs, parts, self.store);
+        if !self.trial_is_viable(j, trial_code, rejection)? {
+            return Ok(None);
+        }
+        Ok(combinatoric_metric(j, self.store))
+    }
+
+    fn evaluate_untraced(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        assignments: &[usize],
+        rejection: &mut Option<RjrError>,
+    ) -> Result<Option<f64>, RjrError> {
+        let parts = assignments.iter().copied();
+        self.untraced(|exec| exec.evaluate_trial(j, inputs, parts, 0, rejection))
+    }
+
+    /// Records a solved combinatoric jigsaw. `candidates` holds every viable trial
+    /// of a search and is empty if `winner` was found without one.
+    fn record_combinatoric(
+        &mut self,
+        j: &Jigsaw,
+        inputs: &[StateId],
+        winner: CombinatoricCandidateTrace,
+        mut candidates: Vec<CombinatoricCandidateTrace>,
+    ) {
+        let overridden = self.override_code(j).is_some();
+        let Some(sink) = self.trace.as_deref_mut() else {
+            return;
+        };
+        for candidate in &mut candidates {
+            candidate.is_winner = candidate.assignments == winner.assignments;
+            candidate.delta_from_winner = candidate.metric - winner.metric;
+        }
+        if candidates.is_empty() {
+            candidates.push(winner.clone());
+        }
+        sink.combinatoric_traces.push(CombinatoricJigsawTrace {
+            jigsaw: j.id,
+            name: j.name.clone(),
+            input_element_indices: inputs
+                .iter()
+                .enumerate()
+                .map(|(i, &sid)| self.store.get(sid).source_index.unwrap_or(i))
+                .collect(),
+            n_partitions: j.n_children(),
+            candidates,
+            winner_code: winner.code,
+            winner_assignments: winner.assignments,
+            winner_metric: winner.metric,
+            overridden,
+            used_n3_hemisphere: !overridden && inputs.len() >= 2 && j.is_hemisphere_split(),
+            outer_trial_code: self.outer_trial_code,
+        });
     }
 }
 
-/// Evaluates `InvisibleState::GetMinimumMass()` (`InvisibleState.cc:81-88`).
-pub(crate) fn state_minimum_mass(
-    sid: StateId,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &StateStore,
-) -> f64 {
-    let s = store.get(sid);
-    if let Some(cj) = s.child_jigsaw {
-        return jigsaw_minimum_mass(cj, frames, jigsaws, store);
+fn candidate(code: usize, assignments: Vec<usize>, metric: f64) -> CombinatoricCandidateTrace {
+    CombinatoricCandidateTrace {
+        code,
+        assignments,
+        metric,
+        is_winner: true,
+        delta_from_winner: 0.0,
     }
-    if s.frames.len() == 1 {
-        frames[s.frames[0].0].min_mass
+}
+
+// ----------------------------------------------------------------------
+// Minimum masses of invisible states
+// ----------------------------------------------------------------------
+
+impl InvisibleRuleContext<'_> {
+    /// `InvisibleState::GetMinimumMass()` of child state `i` (`InvisibleState.cc:81-88`).
+    pub(super) fn child_state_minimum_mass(&self, i: usize) -> f64 {
+        let state = self.store.get(self.j.child_states[i]);
+        match state.child_jigsaw {
+            Some(next) => Self {
+                j: &self.jigsaws[next.0],
+                ..*self
+            }
+            .minimum_mass(),
+            None if state.frames.len() == 1 => self.frames[state.frames[0].0].min_mass,
+            None => 0.0,
+        }
+    }
+
+    /// `InvisibleJigsaw::GetMinimumMass()` and its overrides.
+    fn minimum_mass(&self) -> f64 {
+        let n_children = self.j.child_states.len();
+        match &self.j.kind {
+            JigsawKind::SetMassInv | JigsawKind::SetRapidityInv { .. } => {
+                clamp_nonneg(self.child_state_minimum_mass(0))
+            }
+            JigsawKind::MinMassesSqInv { .. }
+            | JigsawKind::MinMassDiffInv { .. }
+            | JigsawKind::MaxProbBreitWignerInv { .. } => {
+                let mass_slot = |i: usize| {
+                    self.store
+                        .sum_four_vectors(&self.j.dep_states[n_children + i])
+                };
+                if n_children == 2 {
+                    return minimum_mass_2body(
+                        mass_slot(0),
+                        mass_slot(1),
+                        self.child_state_minimum_mass(0),
+                        self.child_state_minimum_mass(1),
+                    );
+                }
+                let p_vis: Vec<FourVector> = (0..n_children).map(mass_slot).collect();
+                let m_inv: Vec<f64> = (0..n_children)
+                    .map(|i| self.child_state_minimum_mass(i))
+                    .collect();
+                minimum_mass_nbody(&p_vis, &m_inv)
+            }
+            JigsawKind::ContraBoostInv | JigsawKind::CombinedCBInv { n_cb: 1 } => {
+                self.contra_boost_pair_minimum_mass(0)
+            }
+            JigsawKind::CombinedCBInv { n_cb } => self.combined_contra_boost_minimum_mass(*n_cb),
+            JigsawKind::CustomInv { rule, .. } => rule.0.minimum_mass(self),
+            JigsawKind::MinMassesSqComb { .. }
+            | JigsawKind::MinMassesComb { .. }
+            | JigsawKind::MinMassChi2Comb { .. }
+            | JigsawKind::MinMassDiffComb { .. }
+            | JigsawKind::MaxProbBreitWignerComb { .. }
+            | JigsawKind::CustomComb { .. } => 0.0,
+        }
+    }
+
+    fn contra_boost_pair_minimum_mass(&self, pair: usize) -> f64 {
+        cb_pair_minimum_mass(
+            self.child_state_minimum_mass(2 * pair),
+            self.child_state_minimum_mass(2 * pair + 1),
+            self.store.sum_four_vectors(&self.j.dep_states[2 * pair]),
+            self.store
+                .sum_four_vectors(&self.j.dep_states[2 * pair + 1]),
+        )
+    }
+
+    /// `CombinedCBInvJigsaw::GetMinimumMass()` for two or more pairs.
+    fn combined_contra_boost_minimum_mass(&self, n_cb: usize) -> f64 {
+        let mut m_min2 = 0.0;
+        let mut minv2 = Vec::with_capacity(n_cb);
+        let mut p_vis = Vec::with_capacity(n_cb);
+        let mut m_vis2 = Vec::with_capacity(n_cb);
+        for i in 0..n_cb {
+            let m = self.contra_boost_pair_minimum_mass(i);
+            minv2.push(m * m);
+            m_min2 += m * m;
+            let pv = self.store.sum_four_vectors(&self.j.dep_states[2 * i])
+                + self.store.sum_four_vectors(&self.j.dep_states[2 * i + 1]);
+            m_vis2.push(pv.m2());
+            p_vis.push(pv);
+        }
+
+        let mass_ratio = |i: usize| {
+            if minv2[i] > 0.0 && m_vis2[i] <= 0.0 {
+                1.0
+            } else {
+                minv2[i] / m_vis2[i]
+            }
+        };
+        for i in 0..(n_cb - 1) {
+            for k in (i + 1)..n_cb {
+                let cross = clamp_nonneg((p_vis[i] + p_vis[k]).m2() - m_vis2[i] - m_vis2[k]);
+                if minv2[i] > m_vis2[i] || minv2[k] > m_vis2[k] {
+                    let ri = mass_ratio(i);
+                    let rk = mass_ratio(k);
+                    let rmax = if ri > rk { ri } else { rk };
+                    m_min2 += cross * rmax;
+                } else {
+                    m_min2 += cross;
+                    let di = minv2[i] - m_vis2[i];
+                    let dk = minv2[k] - m_vis2[k];
+                    let dmax = if di > dk { di } else { dk };
+                    m_min2 += dmax * 2.0;
+                }
+            }
+        }
+        clamp_nonneg(m_min2).sqrt()
+    }
+}
+
+// ----------------------------------------------------------------------
+// Contra-boost pairs
+// ----------------------------------------------------------------------
+
+/// One visible pair of a contra-boost split in the rest frame of the whole
+/// (visible + invisible) system.
+struct ContraBoostPair {
+    vis: [FourVector; 2],
+    /// Minimum masses of the two invisible partners (negative: tachyonic allowed).
+    min_mass: [f64; 2],
+    /// Coefficients `c1, c2` of the visible momenta in the invisible ones.
+    c: [f64; 2],
+}
+
+impl ContraBoostPair {
+    /// Computes the contra-boost coefficients up to their common scale.
+    fn new(vis: [FourVector; 2], min_mass: [f64; 2]) -> Self {
+        let [e1, e2] = [vis[0].e, vis[1].e];
+        let [m1, m2] = [clamp_nonneg(vis[0].m()), clamp_nonneg(vis[1].m())];
+        let minv = clamp_nonneg(min_mass[0].max(min_mass[1]));
+        let mvis = m1.min(m2);
+
+        let mut c = [1.0, 1.0];
+        if minv < mvis {
+            let mc2 = 2.0 * (e1 * e2 + vis[0].vect().dot(vis[1].vect()));
+            let k1 = (m1 + m2) * (m1 - m2) * (1.0 - minv / mvis) + mc2 - 2.0 * m1 * m2
+                + (m1 + m2) * (m1 - m2).abs() * minv / mvis;
+            let k2 = -(m1 + m2) * (m1 - m2) * (1.0 - minv / mvis) + mc2 - 2.0 * m1 * m2
+                + (m1 + m2) * (m1 - m2).abs() * minv / mvis;
+            let denom = k1 * k1 * m1 * m1 + k2 * k2 * m2 * m2 + k1 * k2 * mc2;
+            if denom > 0.0 {
+                let xbar = clamp_nonneg(
+                    (k1 + k2) * (k1 + k2) * (mc2 * mc2 - 4.0 * m1 * m1 * m2 * m2)
+                        + 16.0 * minv * minv * denom,
+                )
+                .sqrt();
+                let k_val = ((k1 * m1 * m1 - k2 * m2 * m2).abs() - 0.5 * (k2 - k1).abs() * mc2
+                    + 0.5 * xbar)
+                    / denom;
+                c = [0.5 * (1.0 + k_val * k1), 0.5 * (1.0 + k_val * k2)];
+            }
+        }
+        Self { vis, min_mass, c }
+    }
+
+    /// `(E1 + E2, c1 E1 + c2 E2)`.
+    fn energy_sums(&self) -> (f64, f64) {
+        let [e1, e2] = [self.vis[0].e, self.vis[1].e];
+        (e1 + e2, self.c[0] * e1 + self.c[1] * e2)
+    }
+
+    fn rescale(&mut self, scale: f64) {
+        self.c[0] *= scale;
+        self.c[1] *= scale;
+    }
+
+    /// Invisible four-vectors, raised to their minimum masses if below them.
+    fn invisible_momenta(&self) -> [FourVector; 2] {
+        let [c1, c2] = self.c;
+        let [e1, e2] = [self.vis[0].e, self.vis[1].e];
+        let [p1, p2] = [self.vis[0].vect(), self.vis[1].vect()];
+        let at_least = |p: Vec3, e: f64, min_mass: f64| {
+            let inv = FourVector::new(p.x, p.y, p.z, e);
+            if min_mass >= 0.0 && inv.m() < min_mass {
+                FourVector::from_vect_m(p, min_mass)
+            } else {
+                inv
+            }
+        };
+        [
+            at_least(
+                p1.scale(c1 - 1.0) - p2.scale(c2),
+                (c1 - 1.0) * e1 + c2 * e2,
+                self.min_mass[0],
+            ),
+            at_least(
+                p2.scale(c2 - 1.0) - p1.scale(c1),
+                c1 * e1 + (c2 - 1.0) * e2,
+                self.min_mass[1],
+            ),
+        ]
+    }
+}
+
+/// Common factor of the contra-boost coefficients that yields the squared total
+/// energy `e_tot2`.
+fn contra_boost_scale(e_tot2: f64, sum_e: f64, sum_ce: f64) -> f64 {
+    if sum_ce > 0.0 {
+        (clamp_nonneg(e_tot2).sqrt() + sum_e) / sum_ce / 2.0
     } else {
         0.0
     }
 }
 
-/// Evaluates `InvisibleJigsaw::GetMinimumMass()` and its overrides.
-pub(crate) fn jigsaw_minimum_mass(
-    jid: JigsawId,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &StateStore,
-) -> f64 {
-    let j = &jigsaws[jid.0];
-    match &j.kind {
-        JigsawKind::SetMassInv | JigsawKind::SetRapidityInv { .. } => {
-            let mut m = 0.0;
-            for &csid in &j.child_states {
-                m += clamp_nonneg(state_minimum_mass(csid, frames, jigsaws, store));
-            }
-            m
-        }
-        JigsawKind::MinMassesSqInv { n_pairs } | JigsawKind::MinMassDiffInv { n_pairs } => {
-            let n_pairs = *n_pairs;
-            if n_pairs == 0 {
-                return 0.0;
-            }
-            if n_pairs == 1 {
-                return clamp_nonneg(state_minimum_mass(
-                    j.child_states[0],
-                    frames,
-                    jigsaws,
-                    store,
-                ));
-            }
-            if n_pairs == 2 {
-                let va = store.sum_four_vectors(&j.dep_states[2]);
-                let vb = store.sum_four_vectors(&j.dep_states[3]);
-                let ma = state_minimum_mass(j.child_states[0], frames, jigsaws, store);
-                let mb = state_minimum_mass(j.child_states[1], frames, jigsaws, store);
-                return minimum_mass_2body(va, vb, ma, mb);
-            }
-            let mut p_vis = Vec::with_capacity(n_pairs);
-            let mut m_inv = Vec::with_capacity(n_pairs);
-            for i in 0..n_pairs {
-                p_vis.push(store.sum_four_vectors(&j.dep_states[i + n_pairs]));
-                m_inv.push(state_minimum_mass(
-                    j.child_states[i],
-                    frames,
-                    jigsaws,
-                    store,
-                ));
-            }
-            minimum_mass_nbody(&p_vis, &m_inv)
-        }
-        JigsawKind::MaxProbBreitWignerInv { pole_masses, .. } => {
-            let n_pairs = pole_masses.len();
-            if n_pairs == 2 {
-                let va = store.sum_four_vectors(&j.dep_states[2]);
-                let vb = store.sum_four_vectors(&j.dep_states[3]);
-                let ma = state_minimum_mass(j.child_states[0], frames, jigsaws, store);
-                let mb = state_minimum_mass(j.child_states[1], frames, jigsaws, store);
-                return minimum_mass_2body(va, vb, ma, mb);
-            }
-            let mut p_vis = Vec::with_capacity(n_pairs);
-            let mut m_inv = Vec::with_capacity(n_pairs);
-            for i in 0..n_pairs {
-                p_vis.push(store.sum_four_vectors(&j.dep_states[i + n_pairs]));
-                m_inv.push(state_minimum_mass(
-                    j.child_states[i],
-                    frames,
-                    jigsaws,
-                    store,
-                ));
-            }
-            minimum_mass_nbody(&p_vis, &m_inv)
-        }
-        JigsawKind::ContraBoostInv => cb_pair_minimum_mass(
-            state_minimum_mass(j.child_states[0], frames, jigsaws, store),
-            state_minimum_mass(j.child_states[1], frames, jigsaws, store),
-            store.sum_four_vectors(&j.dep_states[0]),
-            store.sum_four_vectors(&j.dep_states[1]),
-        ),
-        JigsawKind::CombinedCBInv { n_cb } => {
-            let n_cb = *n_cb;
-            if n_cb == 0 {
-                return 0.0;
-            }
-            if n_cb == 1 {
-                return cb_pair_minimum_mass(
-                    state_minimum_mass(j.child_states[0], frames, jigsaws, store),
-                    state_minimum_mass(j.child_states[1], frames, jigsaws, store),
-                    store.sum_four_vectors(&j.dep_states[0]),
-                    store.sum_four_vectors(&j.dep_states[1]),
-                );
-            }
-            let mut m_min2 = 0.0;
-            let mut minv2 = Vec::with_capacity(n_cb);
-            for i in 0..n_cb {
-                let m = cb_pair_minimum_mass(
-                    state_minimum_mass(j.child_states[2 * i], frames, jigsaws, store),
-                    state_minimum_mass(j.child_states[2 * i + 1], frames, jigsaws, store),
-                    store.sum_four_vectors(&j.dep_states[2 * i]),
-                    store.sum_four_vectors(&j.dep_states[2 * i + 1]),
-                );
-                let m2 = m * m;
-                minv2.push(m2);
-                m_min2 += m2;
-            }
+// ----------------------------------------------------------------------
+// Arrangements in the invisible rest frame
+// ----------------------------------------------------------------------
 
-            let mut p_vis = Vec::with_capacity(n_cb);
-            let mut m_vis2 = Vec::with_capacity(n_cb);
-            for i in 0..n_cb {
-                let pv = store.sum_four_vectors(&j.dep_states[2 * i])
-                    + store.sum_four_vectors(&j.dep_states[2 * i + 1]);
-                m_vis2.push(pv.m2());
-                p_vis.push(pv);
-            }
-
-            for i in 0..(n_cb - 1) {
-                for k in (i + 1)..n_cb {
-                    let cross = clamp_nonneg((p_vis[i] + p_vis[k]).m2() - m_vis2[i] - m_vis2[k]);
-                    if minv2[i] > m_vis2[i] || minv2[k] > m_vis2[k] {
-                        let ri = if minv2[i] > 0.0 && m_vis2[i] <= 0.0 {
-                            1.0
-                        } else {
-                            minv2[i] / m_vis2[i]
-                        };
-                        let rk = if minv2[k] > 0.0 && m_vis2[k] <= 0.0 {
-                            1.0
-                        } else {
-                            minv2[k] / m_vis2[k]
-                        };
-                        let rmax = if ri > rk { ri } else { rk };
-                        m_min2 += cross * rmax;
-                    } else {
-                        m_min2 += cross;
-                        let di = minv2[i] - m_vis2[i];
-                        let dk = minv2[k] - m_vis2[k];
-                        let dmax = if di > dk { di } else { dk };
-                        m_min2 += dmax * 2.0;
-                    }
-                }
-            }
-            clamp_nonneg(m_min2).sqrt()
-        }
-        JigsawKind::CustomInv { rule, .. } => rule.0.minimum_mass(&InvisibleRuleContext {
-            j,
-            frames,
-            jigsaws,
-            store,
-        }),
-        JigsawKind::MinMassesSqComb { .. }
-        | JigsawKind::MinMassesComb { .. }
-        | JigsawKind::MinMassChi2Comb { .. }
-        | JigsawKind::MinMassDiffComb { .. }
-        | JigsawKind::MaxProbBreitWignerComb { .. }
-        | JigsawKind::CustomComb { .. } => 0.0,
-    }
-}
-
-/// Executes a single jigsaw (`Jigsaw::AnalyzeEvent`), recursively invoking
-/// nested dependency jigsaws when needed and optionally recording traces.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_jigsaw(
-    jid: JigsawId,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    overrides: &[JigsawOverride],
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    max_trials: usize,
-    scratch: &mut JigsawExecScratch,
-    depth: usize,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let j = &jigsaws[jid.0];
-    match &j.kind {
-        JigsawKind::SetMassInv => exec_set_mass_inv(
-            j,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::SetRapidityInv { axis } => {
-            exec_set_rapidity_inv(j, *axis, store, trace, record_this, outer_trial_code)
-        }
-        JigsawKind::MinMassesSqInv { n_pairs } => exec_min_masses_sq_inv(
-            j,
-            *n_pairs,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::ContraBoostInv => exec_contra_boost_inv(
-            j,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::CombinedCBInv { n_cb } => exec_combined_cb_inv(
-            j,
-            *n_cb,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::MinMassDiffInv { n_pairs } => exec_min_mass_diff_inv(
-            j,
-            *n_pairs,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::MaxProbBreitWignerInv {
-            pole_masses,
-            widths,
-        } => exec_max_prob_bw_inv(
-            j,
-            pole_masses,
-            widths,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::CustomInv { rule, .. } => exec_custom_inv(
-            j,
-            rule,
-            frames,
-            jigsaws,
-            store,
-            trace,
-            record_this,
-            outer_trial_code,
-        ),
-        JigsawKind::MinMassesComb { .. } => exec_combinatoric(
-            j,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            trace,
-            record_this,
-            true,
-            max_trials,
-            scratch,
-            depth,
-            outer_trial_code,
-        ),
-        JigsawKind::MinMassesSqComb { .. }
-        | JigsawKind::MinMassChi2Comb { .. }
-        | JigsawKind::MinMassDiffComb { .. }
-        | JigsawKind::MaxProbBreitWignerComb { .. }
-        | JigsawKind::CustomComb { .. } => exec_combinatoric(
-            j,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            trace,
-            record_this,
-            false,
-            max_trials,
-            scratch,
-            depth,
-            outer_trial_code,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_custom_inv(
-    j: &Jigsaw,
-    rule: &InvisibleRuleHandle,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let parent_p = store.four_vector(parent_sid);
-    let mut out = vec![FourVector::ZERO; j.child_states.len()];
-    rule.0.solve(
-        &InvisibleRuleContext {
-            j,
-            frames,
-            jigsaws,
-            store,
-        },
-        &mut out,
-    )?;
-    for (i, &p) in out.iter().enumerate() {
-        if !p.is_finite() {
-            return Err(RjrError::InvalidInput {
-                message: format!(
-                    "custom invisible rule '{}' produced non-finite four-vector for child {i}",
-                    j.name
-                ),
-            });
-        }
-    }
-    for (&sid, &p) in j.child_states.iter().zip(&out) {
-        store.set_four_vector(sid, p);
-    }
-    if record_this {
-        if let Some(sink) = trace {
-            sink.invisible_traces.push(InvisibleJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                branch: InvisibleSplitBranch::Custom,
-                parent_p,
-                minimum_mass: None,
-                child_outputs: j
-                    .child_states
-                    .iter()
-                    .map(|&sid| store.four_vector(sid))
-                    .collect(),
-                outer_trial_code,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// `SetMassInvJigsaw::AnalyzeEvent` (`SetMassInvJigsaw.cc:53-64`).
-fn exec_set_mass_inv(
-    j: &Jigsaw,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let inv_p = store.four_vector(parent_sid);
-    let m = clamp_nonneg(state_minimum_mass(
-        j.child_states[0],
-        frames,
-        jigsaws,
-        store,
-    ));
-    let updated = set_mass_inv(inv_p.vect(), m);
-    store.set_four_vector_clamped(j.child_states[0], updated);
-    if record_this {
-        if let Some(sink) = trace {
-            sink.invisible_traces.push(InvisibleJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                branch: InvisibleSplitBranch::SetMass,
-                parent_p: inv_p,
-                minimum_mass: Some(m),
-                child_outputs: vec![updated],
-                outer_trial_code,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// `SetRapidityInvJigsaw::AnalyzeEvent` (`SetRapidityInvJigsaw.cc:51-72`).
-fn exec_set_rapidity_inv(
-    j: &Jigsaw,
-    axis: Vec3,
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let parent_p = store.four_vector(parent_sid);
-    let vis_p = store.sum_four_vectors(&j.dep_states[0]);
-    let updated = set_rapidity_inv_axis(parent_p, vis_p, axis);
-    store.set_four_vector_clamped(j.child_states[0], updated);
-    if record_this {
-        if let Some(sink) = trace {
-            sink.invisible_traces.push(InvisibleJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                branch: InvisibleSplitBranch::SetRapidity,
-                parent_p,
-                minimum_mass: None,
-                child_outputs: vec![updated],
-                outer_trial_code,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// `MinMassesSqInvJigsaw::AnalyzeEvent` (`MinMassesSqInvJigsaw.cc:96-306`).
-#[allow(clippy::too_many_arguments)]
-fn exec_min_masses_sq_inv(
-    j: &Jigsaw,
-    n_pairs: usize,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    if n_pairs <= 1 {
-        return Err(RjrError::InvalidConfiguration {
-            message: format!(
-                "MinMassesSqInvJigsaw '{}' requires at least 2 pairs, got {n_pairs}",
-                j.name
-            ),
-        });
-    }
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-
-    let parent_p = store.four_vector(parent_sid);
-
-    // Fast path for n_pairs == 2 sharing the exact kernel with Layer 2.
-    if n_pairs == 2 {
-        let va = store.sum_four_vectors(&j.dep_states[0]);
-        let vb = store.sum_four_vectors(&j.dep_states[1]);
-        let ma = state_minimum_mass(j.child_states[0], frames, jigsaws, store);
-        let mb = state_minimum_mass(j.child_states[1], frames, jigsaws, store);
-        let res = split_invisible_2body(parent_p, va, vb, ma, mb);
-        store.set_four_vector_clamped(j.child_states[0], res.inv_a);
-        store.set_four_vector_clamped(j.child_states[1], res.inv_b);
-        if record_this {
-            if let Some(sink) = trace {
-                let branch = match res.branch {
-                    MinMassesSq2BodyBranch::DegenerateCmOrEmpty => {
-                        InvisibleSplitBranch::MinMassesSqDegenerateCmOrEmpty
-                    }
-                    MinMassesSq2BodyBranch::DegenerateInvOrVis => {
-                        InvisibleSplitBranch::MinMassesSqDegenerateInvOrVis
-                    }
-                    MinMassesSq2BodyBranch::TwoBody => InvisibleSplitBranch::MinMassesSqTwoBody,
-                };
-                sink.invisible_traces.push(InvisibleJigsawTrace {
-                    jigsaw: j.id,
-                    name: j.name.clone(),
-                    branch,
-                    parent_p,
-                    minimum_mass: Some(parent_p.m()),
-                    child_outputs: vec![res.inv_a, res.inv_b],
-                    outer_trial_code,
-                });
-            }
-        }
-        return Ok(());
-    }
-
-    // General N >= 3 path with unified is_finite() / subluminal guards.
-    let mut inv = parent_p;
-    let minv_tot = inv.m();
-
-    let mut vis = FourVector::ZERO;
-    let mut p_vis = Vec::with_capacity(n_pairs);
-    let mut n_nonzero = 0usize;
-    for dep_slot in j.dep_states.iter().take(n_pairs) {
-        let pv = store.sum_four_vectors(dep_slot);
-        vis += pv;
-        if pv.e > EMPTY_SIDE_ENERGY {
-            n_nonzero += 1;
-        }
-        p_vis.push(pv);
-    }
-
-    let boost_cm = (vis + inv).boost_vector();
-    if !is_valid_boost(boost_cm) || n_nonzero < n_pairs {
-        assign_degenerate_branch_a(j, n_pairs, inv, frames, jigsaws, store);
-        record_inv_trace(
-            trace,
-            record_this,
-            j,
-            InvisibleSplitBranch::MinMassesSqDegenerateCmOrEmpty,
-            parent_p,
-            Some(minv_tot),
-            store,
-            outer_trial_code,
-        );
-        return Ok(());
-    }
-
-    inv.boost_in_place(-boost_cm);
-    vis.boost_in_place(-boost_cm);
-    for pv in &mut p_vis {
-        pv.boost_in_place(-boost_cm);
-    }
-
-    let boost_inv = inv.boost_vector();
-    let boost_vis = vis.boost_vector();
-    if !is_valid_boost(boost_inv) || !is_valid_boost(boost_vis) {
-        assign_degenerate_branch_b(j, n_pairs, inv, boost_cm, frames, jigsaws, store);
-        record_inv_trace(
-            trace,
-            record_this,
-            j,
-            InvisibleSplitBranch::MinMassesSqDegenerateInvOrVis,
-            parent_p,
-            Some(minv_tot),
-            store,
-            outer_trial_code,
-        );
-        return Ok(());
-    }
-
-    let mut p_inv = Vec::with_capacity(n_pairs);
-    let mut m_inv = Vec::with_capacity(n_pairs);
-    for (i, &pv) in p_vis.iter().enumerate() {
-        let mi = clamp_nonneg(state_minimum_mass(
-            j.child_states[i],
-            frames,
-            jigsaws,
-            store,
-        ));
-        m_inv.push(mi);
-        let pi = pv.boost(-boost_vis);
-        p_inv.push(FourVector::from_vect_m(pi.vect(), mi));
-    }
-    for pv in &mut p_vis {
-        pv.boost_in_place(-boost_inv);
-    }
-
-    apply_optimal_rotation(&p_vis, &mut p_inv);
-    let k = get_p_scale(minv_tot, &p_inv, &m_inv);
-    for (pi, &mi) in p_inv.iter_mut().zip(&m_inv) {
+/// Scales all momenta by a common factor so that the total mass is `minv_tot`.
+fn scale_to_total_mass(minv_tot: f64, p_inv: &mut [FourVector], m_inv: &[f64]) {
+    let k = get_p_scale(minv_tot, p_inv, m_inv);
+    for (pi, &mi) in p_inv.iter_mut().zip(m_inv) {
         *pi = FourVector::from_vect_m(pi.vect().scale(k), mi);
     }
-
-    for (i, pi) in p_inv.iter_mut().enumerate() {
-        pi.boost_in_place(boost_inv);
-        pi.boost_in_place(boost_cm);
-        store.set_four_vector(j.child_states[i], *pi);
-    }
-
-    record_inv_trace(
-        trace,
-        record_this,
-        j,
-        InvisibleSplitBranch::MinMassesSqMultiBody,
-        parent_p,
-        Some(minv_tot),
-        store,
-        outer_trial_code,
-    );
-    Ok(())
 }
 
-/// `MinMassDiffInvJigsaw::AnalyzeEvent`: minimizes pairwise parent mass differences
-/// `sum_{i<j} (M(V_i + I_i) - M(V_j + I_j))^2` in the invisible rest frame.
-#[allow(clippy::too_many_arguments)]
-fn exec_min_mass_diff_inv(
-    j: &Jigsaw,
-    n_pairs: usize,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    if n_pairs <= 1 {
-        return Err(RjrError::InvalidConfiguration {
-            message: format!(
-                "MinMassDiffInvJigsaw '{}' requires at least 2 pairs, got {n_pairs}",
-                j.name
-            ),
-        });
-    }
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let parent_p = store.four_vector(parent_sid);
-    let mut inv = parent_p;
-    let minv_tot = inv.m();
+fn set_back_to_back(p_inv: &mut [FourVector], dir: Vec3, pinv: f64, m_inv: &[f64]) {
+    p_inv[0] = FourVector::from_vect_m(dir.scale(pinv), m_inv[0]);
+    p_inv[1] = FourVector::from_vect_m(dir.scale(-pinv), m_inv[1]);
+}
 
-    let mut vis = FourVector::ZERO;
-    let mut p_vis = Vec::with_capacity(n_pairs);
-    let mut n_nonzero = 0usize;
-    for dep_slot in j.dep_states.iter().take(n_pairs) {
-        let pv = store.sum_four_vectors(dep_slot);
-        vis += pv;
-        if pv.e > EMPTY_SIDE_ENERGY {
-            n_nonzero += 1;
-        }
-        p_vis.push(pv);
-    }
-
-    let boost_cm = (vis + inv).boost_vector();
-    if !is_valid_boost(boost_cm) || n_nonzero < n_pairs {
-        assign_degenerate_branch_a(j, n_pairs, inv, frames, jigsaws, store);
-        record_inv_trace(
-            trace,
-            record_this,
-            j,
-            InvisibleSplitBranch::MinMassDiffDegenerateCmOrEmpty,
-            parent_p,
-            Some(minv_tot),
-            store,
-            outer_trial_code,
-        );
-        return Ok(());
-    }
-
-    inv.boost_in_place(-boost_cm);
-    vis.boost_in_place(-boost_cm);
-    for pv in &mut p_vis {
-        pv.boost_in_place(-boost_cm);
-    }
-
-    let boost_inv = inv.boost_vector();
-    let boost_vis = vis.boost_vector();
-    if !is_valid_boost(boost_inv) || !is_valid_boost(boost_vis) {
-        assign_degenerate_branch_b(j, n_pairs, inv, boost_cm, frames, jigsaws, store);
-        record_inv_trace(
-            trace,
-            record_this,
-            j,
-            InvisibleSplitBranch::MinMassDiffDegenerateInvOrVis,
-            parent_p,
-            Some(minv_tot),
-            store,
-            outer_trial_code,
-        );
-        return Ok(());
-    }
-
-    let mut m_inv = Vec::with_capacity(n_pairs);
-    let mut p_inv = Vec::with_capacity(n_pairs);
-    for (i, &pv) in p_vis.iter().enumerate() {
-        let mi = clamp_nonneg(state_minimum_mass(
-            j.child_states[i],
-            frames,
-            jigsaws,
-            store,
-        ));
-        m_inv.push(mi);
-        let pi = pv.boost(-boost_vis);
-        p_inv.push(FourVector::from_vect_m(pi.vect(), mi));
-    }
-    for pv in &mut p_vis {
-        pv.boost_in_place(-boost_inv);
-    }
-
-    let branch = if n_pairs == 2 {
-        // Exact closed-form 2-body solution equating M(V0 + I0) = M(V1 + I1)
-        // in the invisible rest frame while preserving I0 + I1 = I_parent and M(I_i) = m_inv[i].
-        let pinv = get_p(minv_tot, m_inv[0], m_inv[1]);
-        let e0 = (pinv * pinv + m_inv[0] * m_inv[0]).sqrt();
-        let e1 = (pinv * pinv + m_inv[1] * m_inv[1]).sqrt();
-        let v0 = p_vis[0];
-        let v1 = p_vis[1];
-        let s_vec = v0.vect() + v1.vect();
-        let s_mag = s_vec.mag();
-        let diff_vec = v0.vect() - v1.vect();
-
-        let dir = if pinv > 0.0 && s_mag > 1e-12 {
-            let e1_hat = s_vec.scale(1.0 / s_mag);
-            let c_val = (v0.m2() + m_inv[0] * m_inv[0] + 2.0 * v0.e * e0)
-                - (v1.m2() + m_inv[1] * m_inv[1] + 2.0 * v1.e * e1);
-            let cos_alpha = (c_val / (2.0 * pinv * s_mag)).clamp(-1.0, 1.0);
-            let sin_alpha = clamp_nonneg(1.0 - cos_alpha * cos_alpha).sqrt();
-
-            let e2_raw = diff_vec - e1_hat.scale(diff_vec.dot(e1_hat));
-            let e2_hat = if e2_raw.mag() > 1e-12 {
-                e2_raw.unit()
-            } else {
-                orthogonal_unit(e1_hat)
-            };
-            (e1_hat.scale(cos_alpha) + e2_hat.scale(sin_alpha)).unit()
-        } else {
-            diff_vec.unit()
-        };
-
-        p_inv[0] = FourVector::from_vect_m(dir.scale(pinv), m_inv[0]);
-        p_inv[1] = FourVector::from_vect_m(dir.scale(-pinv), m_inv[1]);
-        InvisibleSplitBranch::MinMassDiffTwoBody
-    } else {
-        let k = get_p_scale(minv_tot, &p_inv, &m_inv);
-        for (pi, &mi) in p_inv.iter_mut().zip(&m_inv) {
-            *pi = FourVector::from_vect_m(pi.vect().scale(k), mi);
-        }
-        optimize_invisible_rotation(&p_vis, &mut p_inv, |rot_inv| {
+/// `MinMassDiffInvJigsaw`: minimizes the pairwise parent mass differences
+/// `sum_{i<j} (M(V_i + I_i) - M(V_j + I_j))^2`.
+fn equalize_pair_masses(
+    minv_tot: f64,
+    p_vis: &[FourVector],
+    p_inv: &mut [FourVector],
+    m_inv: &[f64],
+) -> InvisibleSplitBranch {
+    if p_vis.len() > 2 {
+        scale_to_total_mass(minv_tot, p_inv, m_inv);
+        optimize_invisible_rotation(p_vis, p_inv, |trial_inv| {
             let mut masses = [0.0_f64; MAX_JIGSAW_SLOTS];
-            for (i, (&vi, &ii)) in p_vis.iter().zip(rot_inv).enumerate() {
+            for (i, (&vi, &ii)) in p_vis.iter().zip(trial_inv).enumerate() {
                 masses[i] = (vi + ii).m();
             }
-            let mut diff = 0.0;
-            for i in 0..(n_pairs - 1) {
-                for k_idx in (i + 1)..n_pairs {
-                    let d = masses[i] - masses[k_idx];
-                    diff += d * d;
-                }
-            }
-            diff
+            sum_squared_differences(&masses[..p_vis.len()])
         });
-        InvisibleSplitBranch::MinMassDiffMultiBody
-    };
-
-    for (i, pi) in p_inv.iter_mut().enumerate() {
-        pi.boost_in_place(boost_inv);
-        pi.boost_in_place(boost_cm);
-        store.set_four_vector(j.child_states[i], *pi);
+        return InvisibleSplitBranch::MinMassDiffMultiBody;
     }
 
-    record_inv_trace(
-        trace,
-        record_this,
-        j,
-        branch,
-        parent_p,
-        Some(minv_tot),
-        store,
-        outer_trial_code,
-    );
-    Ok(())
+    // Exact closed-form 2-body solution equating M(V0 + I0) = M(V1 + I1)
+    // in the invisible rest frame while preserving I0 + I1 = I_parent and M(I_i) = m_inv[i].
+    let pinv = get_p(minv_tot, m_inv[0], m_inv[1]);
+    let e0 = (pinv * pinv + m_inv[0] * m_inv[0]).sqrt();
+    let e1 = (pinv * pinv + m_inv[1] * m_inv[1]).sqrt();
+    let (v0, v1) = (p_vis[0], p_vis[1]);
+    let s_vec = v0.vect() + v1.vect();
+    let s_mag = s_vec.mag();
+    let diff_vec = v0.vect() - v1.vect();
+
+    let dir = if pinv > 0.0 && s_mag > 1e-12 {
+        let e1_hat = s_vec.scale(1.0 / s_mag);
+        let c_val = (v0.m2() + m_inv[0] * m_inv[0] + 2.0 * v0.e * e0)
+            - (v1.m2() + m_inv[1] * m_inv[1] + 2.0 * v1.e * e1);
+        let cos_alpha = (c_val / (2.0 * pinv * s_mag)).clamp(-1.0, 1.0);
+        let sin_alpha = clamp_nonneg(1.0 - cos_alpha * cos_alpha).sqrt();
+
+        let e2_raw = diff_vec - e1_hat.scale(diff_vec.dot(e1_hat));
+        let e2_hat = if e2_raw.mag() > 1e-12 {
+            e2_raw.unit()
+        } else {
+            orthogonal_unit(e1_hat)
+        };
+        (e1_hat.scale(cos_alpha) + e2_hat.scale(sin_alpha)).unit()
+    } else {
+        diff_vec.unit()
+    };
+    set_back_to_back(p_inv, dir, pinv, m_inv);
+    InvisibleSplitBranch::MinMassDiffTwoBody
 }
 
-/// `MaxProbBreitWignerInvJigsaw::AnalyzeEvent`: splits an invisible state to
-/// maximize `prod_i BW(M(V_i + I_i); pole_masses[i], widths[i])` via exact
-/// 4-momentum-conserving rotation optimization in the invisible rest frame.
-#[allow(clippy::too_many_arguments)]
-fn exec_max_prob_bw_inv(
-    j: &Jigsaw,
-    pole_masses: &[f64],
-    widths: &[f64],
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let n_pairs = pole_masses.len();
-    if n_pairs <= 1 {
-        return Err(RjrError::InvalidConfiguration {
-            message: format!(
-                "MaxProbBreitWignerInvJigsaw '{}' requires at least 2 pairs, got {n_pairs}",
-                j.name
-            ),
-        });
-    }
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let parent_p = store.four_vector(parent_sid);
-    let mut inv = parent_p;
-    let minv_tot = inv.m();
-
-    let mut vis = FourVector::ZERO;
-    let mut p_vis = Vec::with_capacity(n_pairs);
-    let mut n_nonzero = 0usize;
-    for dep_slot in j.dep_states.iter().take(n_pairs) {
-        let pv = store.sum_four_vectors(dep_slot);
-        vis += pv;
-        if pv.e > EMPTY_SIDE_ENERGY {
-            n_nonzero += 1;
+/// `sum_{i<j} (m_i - m_j)^2`.
+fn sum_squared_differences(masses: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for (i, &mi) in masses.iter().enumerate() {
+        for &mk in &masses[i + 1..] {
+            let d = mi - mk;
+            sum += d * d;
         }
-        p_vis.push(pv);
     }
+    sum
+}
 
-    let boost_cm = (vis + inv).boost_vector();
-    if !is_valid_boost(boost_cm) || n_nonzero < n_pairs {
-        assign_degenerate_branch_a(j, n_pairs, inv, frames, jigsaws, store);
-        record_inv_trace(
-            trace,
-            record_this,
-            j,
-            InvisibleSplitBranch::MaxProbBreitWignerDegenerateCmOrEmpty,
-            parent_p,
-            Some(minv_tot),
-            store,
-            outer_trial_code,
-        );
-        return Ok(());
-    }
-
-    inv.boost_in_place(-boost_cm);
-    vis.boost_in_place(-boost_cm);
-    for pv in &mut p_vis {
-        pv.boost_in_place(-boost_cm);
-    }
-
-    let boost_inv = inv.boost_vector();
-    let boost_vis = vis.boost_vector();
-    if !is_valid_boost(boost_inv) || !is_valid_boost(boost_vis) {
-        assign_degenerate_branch_b(j, n_pairs, inv, boost_cm, frames, jigsaws, store);
-        record_inv_trace(
-            trace,
-            record_this,
-            j,
-            InvisibleSplitBranch::MaxProbBreitWignerDegenerateInvOrVis,
-            parent_p,
-            Some(minv_tot),
-            store,
-            outer_trial_code,
-        );
-        return Ok(());
-    }
-
-    let mut m_inv = Vec::with_capacity(n_pairs);
-    let mut p_inv = Vec::with_capacity(n_pairs);
-    for (i, &pv) in p_vis.iter().enumerate() {
-        let mi = clamp_nonneg(state_minimum_mass(
-            j.child_states[i],
-            frames,
-            jigsaws,
-            store,
-        ));
-        m_inv.push(mi);
-        let pi = pv.boost(-boost_vis);
-        p_inv.push(FourVector::from_vect_m(pi.vect(), mi));
-    }
-    for pv in &mut p_vis {
-        pv.boost_in_place(-boost_inv);
-    }
-
-    let branch = if n_pairs == 2 {
-        let vdiff = (p_vis[0].vect() - p_vis[1].vect()).unit();
-        let pinv = get_p(minv_tot, m_inv[0], m_inv[1]);
-        p_inv[0] = FourVector::from_vect_m(vdiff.scale(pinv), m_inv[0]);
-        p_inv[1] = FourVector::from_vect_m(vdiff.scale(-pinv), m_inv[1]);
-        InvisibleSplitBranch::MaxProbBreitWignerTwoBody
-    } else {
-        let k = get_p_scale(minv_tot, &p_inv, &m_inv);
-        for (pi, &mi) in p_inv.iter_mut().zip(&m_inv) {
-            *pi = FourVector::from_vect_m(pi.vect().scale(k), mi);
-        }
-        InvisibleSplitBranch::MaxProbBreitWignerMultiBody
-    };
-
-    optimize_invisible_rotation(&p_vis, &mut p_inv, |rot_inv| {
-        let mut neg_log_bw = 0.0;
-        for (i, (&vi, &ii)) in p_vis.iter().zip(rot_inv).enumerate() {
-            let m2 = (vi + ii).m2();
-            let m0 = pole_masses[i];
-            let w = widths[i];
-            let dm2 = m2 - m0 * m0;
-            let den = dm2 * dm2 + (m0 * w) * (m0 * w);
-            if den > 0.0 {
-                neg_log_bw += math::log(den);
-            } else {
-                return f64::INFINITY;
-            }
-        }
-        neg_log_bw
-    });
-
-    for (i, pi) in p_inv.iter_mut().enumerate() {
-        pi.boost_in_place(boost_inv);
-        pi.boost_in_place(boost_cm);
-        store.set_four_vector(j.child_states[i], *pi);
-    }
-
-    record_inv_trace(
-        trace,
-        record_this,
-        j,
-        branch,
-        parent_p,
-        Some(minv_tot),
-        store,
-        outer_trial_code,
-    );
-    Ok(())
+/// `(M^2 - m0^2)^2 + m0^2 Gamma^2`, the inverse of the Breit-Wigner probability
+/// up to a constant.
+fn breit_wigner_denominator(m2: f64, pole_mass: f64, width: f64) -> f64 {
+    let dm2 = m2 - pole_mass * pole_mass;
+    dm2 * dm2 + (pole_mass * width) * (pole_mass * width)
 }
 
 /// Shared SO(3) / SO(2) rigid rotation optimizer for `MinMassDiffInv` and
@@ -974,79 +1255,64 @@ fn optimize_invisible_rotation<F: Fn(&[FourVector]) -> f64>(
     objective: F,
 ) {
     let n = p_inv.len();
-    let mut z = Vec3::ZERO;
-    for i in 0..n {
-        let c = p_inv[i].vect().cross(p_vis[i].vect());
-        if c.mag() > 1e-12 {
-            z = c.unit();
-            break;
-        }
-    }
+    let mut z = p_inv
+        .iter()
+        .zip(p_vis)
+        .map(|(pi, pv)| pi.vect().cross(pv.vect()))
+        .find(|normal| normal.mag() > 1e-12)
+        .map_or(Vec3::ZERO, Vec3::unit);
     if z.mag() <= 0.0 {
         // Vectors are collinear; choose a deterministic perpendicular axis.
-        let ref_v = p_vis
+        let along = p_vis
             .iter()
             .chain(p_inv.iter())
             .find(|v| v.p() > 1e-12)
             .map_or(Vec3::X_AXIS, |v| v.vect().unit());
-        z = orthogonal_unit(ref_v);
+        z = orthogonal_unit(along);
     }
-
-    let mut is_2d = true;
-    if n > 2 {
-        for i in 0..n {
-            if z.dot(p_vis[i].vect().unit()).abs() > 1e-8
-                || z.dot(p_inv[i].vect().unit()).abs() > 1e-8
-            {
-                is_2d = false;
-                break;
-            }
-        }
-    }
+    let leaves_plane = |v: &FourVector| z.dot(v.vect().unit()).abs() > 1e-8;
+    let is_planar = n <= 2 || !p_vis.iter().chain(p_inv.iter()).any(leaves_plane);
 
     let base: Vec<FourVector> = p_inv.to_vec();
-    if is_2d {
+    if is_planar {
+        let rotate_all = |phi: f64, out: &mut [FourVector]| {
+            for (o, b) in out.iter_mut().zip(&base) {
+                let r = rotate_around(b.vect(), phi, z);
+                *o = FourVector::new(r.x, r.y, r.z, b.e);
+            }
+        };
         let best_phi = optimize_angle_1d(|phi| {
             let mut trial = [FourVector::ZERO; MAX_JIGSAW_SLOTS];
-            for i in 0..n {
-                let r = rotate_around(base[i].vect(), phi, z);
-                trial[i] = FourVector::new(r.x, r.y, r.z, base[i].e);
-            }
+            rotate_all(phi, &mut trial[..n]);
             objective(&trial[..n])
         });
-        for i in 0..n {
-            let r = rotate_around(base[i].vect(), best_phi, z);
-            p_inv[i] = FourVector::new(r.x, r.y, r.z, base[i].e);
-        }
+        rotate_all(best_phi, p_inv);
     } else {
         let mut x = Vec3::ZERO;
-        for i in 0..n {
-            x += p_vis[i].vect() - p_inv[i].vect();
+        for (pv, pi) in p_vis.iter().zip(&base) {
+            x += pv.vect() - pi.vect();
         }
         x -= z.scale(x.dot(z));
-        if x.mag() <= 1e-12 {
-            x = orthogonal_unit(z);
+        let x = if x.mag() <= 1e-12 {
+            orthogonal_unit(z)
         } else {
-            x = x.unit();
-        }
+            x.unit()
+        };
         let y = z.cross(x).unit();
-
-        let best = optimize_angles_3d(|p0, p1, p2| {
-            let mut trial = [FourVector::ZERO; MAX_JIGSAW_SLOTS];
-            for i in 0..n {
-                let r0 = rotate_around(base[i].vect(), p0, z);
+        let rotate_all = |[p0, p1, p2]: [f64; 3], out: &mut [FourVector]| {
+            for (o, b) in out.iter_mut().zip(&base) {
+                let r0 = rotate_around(b.vect(), p0, z);
                 let r1 = rotate_around(r0, p1, y);
                 let r2 = rotate_around(r1, p2, x);
-                trial[i] = FourVector::new(r2.x, r2.y, r2.z, base[i].e);
+                *o = FourVector::new(r2.x, r2.y, r2.z, b.e);
             }
+        };
+        let best = optimize_angles_3d(|p0, p1, p2| {
+            let mut trial = [FourVector::ZERO; MAX_JIGSAW_SLOTS];
+            rotate_all([p0, p1, p2], &mut trial[..n]);
             objective(&trial[..n])
         });
-        for i in 0..n {
-            let r0 = rotate_around(base[i].vect(), best[0], z);
-            let r1 = rotate_around(r0, best[1], y);
-            let r2 = rotate_around(r1, best[2], x);
-            p_inv[i] = FourVector::new(r2.x, r2.y, r2.z, base[i].e);
-        }
+        rotate_all(best, p_inv);
     }
 }
 
@@ -1059,478 +1325,183 @@ fn orthogonal_unit(u: Vec3) -> Vec3 {
     u.cross(trial).unit()
 }
 
-fn assign_degenerate_branch_a(
+// ----------------------------------------------------------------------
+// Combinatoric assignments, constraints and metrics
+// ----------------------------------------------------------------------
+
+/// Partition of each input object for assignment `code`: its base-`n_comb`
+/// digits, least significant first.
+fn partitions_of_code(mut code: usize, n_comb: usize) -> impl Iterator<Item = usize> {
+    core::iter::repeat_with(move || {
+        let part = code % n_comb;
+        code /= n_comb;
+        part
+    })
+}
+
+fn decode_assignments(code: usize, n_comb: usize, n_input: usize) -> Vec<usize> {
+    partitions_of_code(code, n_comb).take(n_input).collect()
+}
+
+/// Inverse of [`decode_assignments`]; meaningless once `n_comb^n_input`
+/// overflows `usize`.
+fn encode_assignments(assignments: &[usize], n_comb: usize) -> usize {
+    let mut code = 0usize;
+    let mut mult = 1usize;
+    for &part in assignments {
+        if let Some(next) = part
+            .checked_mul(mult)
+            .and_then(|term| code.checked_add(term))
+        {
+            code = next;
+        }
+        mult = mult.saturating_mul(n_comb);
+    }
+    code
+}
+
+/// Distributes `inputs` over the child states of `j`, in input order.
+pub(crate) fn apply_assignments(
     j: &Jigsaw,
-    n_pairs: usize,
-    inv: FourVector,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
+    inputs: &[StateId],
+    parts: impl Iterator<Item = usize>,
     store: &mut StateStore,
 ) {
-    let m0 = clamp_nonneg(state_minimum_mass(
-        j.child_states[0],
-        frames,
-        jigsaws,
-        store,
-    ));
-    store.set_four_vector(j.child_states[0], FourVector::from_vect_m(inv.vect(), m0));
-    for &csid in j.child_states.iter().take(n_pairs).skip(1) {
-        let mi = clamp_nonneg(state_minimum_mass(csid, frames, jigsaws, store));
-        store.set_four_vector(csid, FourVector::from_vect_m(Vec3::ZERO, mi));
+    for &sid in &j.child_states {
+        store.get_mut(sid).clear_elements();
+    }
+    for (&elem, part) in inputs.iter().zip(parts) {
+        store
+            .get_mut(j.child_states[part])
+            .push_element_unchecked(elem);
     }
 }
 
-fn assign_degenerate_branch_b(
-    j: &Jigsaw,
-    n_pairs: usize,
-    inv_cm: FourVector,
-    boost_cm: Vec3,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-) {
-    let m0 = clamp_nonneg(state_minimum_mass(
-        j.child_states[0],
-        frames,
-        jigsaws,
-        store,
-    ));
-    let p0 = FourVector::from_vect_m(inv_cm.vect(), m0).boost(boost_cm);
-    store.set_four_vector(j.child_states[0], p0);
-    for &csid in j.child_states.iter().take(n_pairs).skip(1) {
-        let mi = clamp_nonneg(state_minimum_mass(csid, frames, jigsaws, store));
-        store.set_four_vector(csid, FourVector::from_vect_m(Vec3::ZERO, mi));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_inv_trace(
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    j: &Jigsaw,
-    branch: InvisibleSplitBranch,
-    parent_p: FourVector,
-    minimum_mass: Option<f64>,
-    store: &StateStore,
-    outer_trial_code: Option<usize>,
-) {
-    if record_this {
-        if let Some(sink) = trace {
-            sink.invisible_traces.push(InvisibleJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                branch,
-                parent_p,
-                minimum_mass,
-                child_outputs: j
-                    .child_states
-                    .iter()
-                    .map(|&s| store.four_vector(s))
-                    .collect(),
-                outer_trial_code,
-            });
-        }
-    }
-}
-
-/// `ContraBoostInvJigsaw::AnalyzeEvent` (`ContraBoostInvJigsaw.cc:85-154`).
-#[allow(clippy::too_many_arguments)]
-fn exec_contra_boost_inv(
-    j: &Jigsaw,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let parent_p = store.four_vector(parent_sid);
-    let mut pvis1 = store.sum_four_vectors(&j.dep_states[0]);
-    let mut pvis2 = store.sum_four_vectors(&j.dep_states[1]);
-    let mut inv = parent_p;
-
-    let boost = (pvis1 + pvis2 + inv).boost_vector();
-    let valid_boost = is_valid_boost(boost);
-    if valid_boost {
-        pvis1.boost_in_place(-boost);
-        pvis2.boost_in_place(-boost);
-        inv.boost_in_place(-boost);
+impl Jigsaw {
+    /// Size `n_comb^n_input` of the assignment space.
+    fn n_assignments(&self, n_input: usize) -> Result<usize, RjrError> {
+        let n_comb = self.n_children();
+        u32::try_from(n_input)
+            .ok()
+            .and_then(|exp| n_comb.checked_pow(exp))
+            .ok_or_else(|| {
+                invalid_input(format!(
+                    "jigsaw '{}' combinatoric space {n_comb}^{n_input} overflows usize",
+                    self.name
+                ))
+            })
     }
 
-    let e1 = pvis1.e;
-    let e2 = pvis2.e;
-    let m1 = clamp_nonneg(pvis1.m());
-    let m2 = clamp_nonneg(pvis2.m());
-    let p1 = pvis1.vect();
-    let p2 = pvis2.vect();
-
-    let minv1 = state_minimum_mass(j.child_states[0], frames, jigsaws, store);
-    let minv2 = state_minimum_mass(j.child_states[1], frames, jigsaws, store);
-    let minv = clamp_nonneg(minv1.max(minv2));
-    let mvis = m1.min(m2);
-
-    let mut c1 = 1.0;
-    let mut c2 = 1.0;
-    if minv < mvis {
-        let mc2 = 2.0 * (e1 * e2 + p1.dot(p2));
-        let k1 = (m1 + m2) * (m1 - m2) * (1.0 - minv / mvis) + mc2 - 2.0 * m1 * m2
-            + (m1 + m2) * (m1 - m2).abs() * minv / mvis;
-        let k2 = -(m1 + m2) * (m1 - m2) * (1.0 - minv / mvis) + mc2 - 2.0 * m1 * m2
-            + (m1 + m2) * (m1 - m2).abs() * minv / mvis;
-        let denom = k1 * k1 * m1 * m1 + k2 * k2 * m2 * m2 + k1 * k2 * mc2;
-        if denom > 0.0 {
-            let xbar = clamp_nonneg(
-                (k1 + k2) * (k1 + k2) * (mc2 * mc2 - 4.0 * m1 * m1 * m2 * m2)
-                    + 16.0 * minv * minv * denom,
-            )
-            .sqrt();
-            let k_val = ((k1 * m1 * m1 - k2 * m2 * m2).abs() - 0.5 * (k2 - k1).abs() * mc2
-                + 0.5 * xbar)
-                / denom;
-            c1 = 0.5 * (1.0 + k_val * k1);
-            c2 = 0.5 * (1.0 + k_val * k2);
-        }
+    /// Whether `MinMassesComb` may use its `O(N^3)` hemisphere algorithm: the
+    /// objects are the partitions themselves, without further constraints
+    /// (`MinMassesCombJigsaw.cc:83-96`).
+    fn is_hemisphere_split(&self) -> bool {
+        matches!(self.kind, JigsawKind::MinMassesComb { .. })
+            && frame_set_equal(&self.dep_frames[0], &self.child_frames[0])
+            && frame_set_equal(&self.dep_frames[1], &self.child_frames[1])
+            && self.min_for_child.iter().all(|&min| min <= 1)
+            && self.excl_for_child.iter().all(|&exclusive| !exclusive)
+            && self.charge_for_child.iter().all(Option::is_none)
+            && self.charge_for_object.iter().all(Option::is_none)
+            && self.required_tags_for_child.iter().all(|&tags| tags == 0)
+            && self.forbidden_tags_for_child.iter().all(|&tags| tags == 0)
     }
 
-    let sum_e = e1 + e2;
-    let sum_ce = c1 * e1 + c2 * e2;
-    let n_scale = if sum_ce > 0.0 {
-        (clamp_nonneg(sum_e * sum_e - (pvis1 + pvis2).m2() + inv.m2()).sqrt() + sum_e)
-            / sum_ce
-            / 2.0
-    } else {
-        0.0
-    };
-
-    c1 *= n_scale;
-    c2 *= n_scale;
-
-    let e_inv1 = (c1 - 1.0) * e1 + c2 * e2;
-    let e_inv2 = c1 * e1 + (c2 - 1.0) * e2;
-    let p_inv1 = p1.scale(c1 - 1.0) - p2.scale(c2);
-    let p_inv2 = p2.scale(c2 - 1.0) - p1.scale(c1);
-
-    let mut inv1 = FourVector::new(p_inv1.x, p_inv1.y, p_inv1.z, e_inv1);
-    let mut inv2 = FourVector::new(p_inv2.x, p_inv2.y, p_inv2.z, e_inv2);
-
-    if minv1 >= 0.0 && inv1.m() < minv1 {
-        inv1 = FourVector::from_vect_m(p_inv1, minv1);
-    }
-    if minv2 >= 0.0 && inv2.m() < minv2 {
-        inv2 = FourVector::from_vect_m(p_inv2, minv2);
-    }
-
-    if valid_boost {
-        inv1.boost_in_place(boost);
-        inv2.boost_in_place(boost);
-    }
-
-    store.set_four_vector(j.child_states[0], inv1);
-    store.set_four_vector(j.child_states[1], inv2);
-
-    if record_this {
-        if let Some(sink) = trace {
-            sink.invisible_traces.push(InvisibleJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                branch: InvisibleSplitBranch::ContraBoost,
-                parent_p,
-                minimum_mass: Some(jigsaw_minimum_mass(j.id, frames, jigsaws, store)),
-                child_outputs: vec![
-                    store.four_vector(j.child_states[0]),
-                    store.four_vector(j.child_states[1]),
-                ],
-                outer_trial_code,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// `CombinedCBInvJigsaw::AnalyzeEvent` (`CombinedCBInvJigsaw.cc:130-242`).
-#[allow(clippy::too_many_arguments)]
-fn exec_combined_cb_inv(
-    j: &Jigsaw,
-    n_cb: usize,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    if n_cb < 1 {
-        return Err(RjrError::InvalidConfiguration {
-            message: format!("CombinedCBInvJigsaw '{}' requires n_cb >= 1", j.name),
-        });
-    }
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-    let parent_p = store.four_vector(parent_sid);
-    let inv = parent_p;
-    let mut vis = FourVector::ZERO;
-
-    let mut pvis0 = Vec::with_capacity(n_cb);
-    let mut pvis1 = Vec::with_capacity(n_cb);
-    for i in 0..n_cb {
-        let v0 = store.sum_four_vectors(&j.dep_states[2 * i]);
-        let v1 = store.sum_four_vectors(&j.dep_states[2 * i + 1]);
-        vis += v0 + v1;
-        pvis0.push(v0);
-        pvis1.push(v1);
-    }
-
-    let boost = (vis + inv).boost_vector();
-    let valid_boost = is_valid_boost(boost);
-    if valid_boost {
-        for i in 0..n_cb {
-            pvis0[i].boost_in_place(-boost);
-            pvis1[i].boost_in_place(-boost);
-        }
-    }
-
-    let mut c0 = vec![1.0_f64; n_cb];
-    let mut c1 = vec![1.0_f64; n_cb];
-    let mut e0 = Vec::with_capacity(n_cb);
-    let mut e1 = Vec::with_capacity(n_cb);
-    let mut minv0 = Vec::with_capacity(n_cb);
-    let mut minv1 = Vec::with_capacity(n_cb);
-
-    for i in 0..n_cb {
-        let ei0 = pvis0[i].e;
-        let ei1 = pvis1[i].e;
-        let m1 = clamp_nonneg(pvis0[i].m());
-        let m2 = clamp_nonneg(pvis1[i].m());
-        let mi0 = state_minimum_mass(j.child_states[2 * i], frames, jigsaws, store);
-        let mi1 = state_minimum_mass(j.child_states[2 * i + 1], frames, jigsaws, store);
-        let cb_min = cb_pair_minimum_mass(
-            mi0,
-            mi1,
-            store.sum_four_vectors(&j.dep_states[2 * i]),
-            store.sum_four_vectors(&j.dep_states[2 * i + 1]),
-        );
-        let cb_min2 = cb_min * cb_min;
-
-        e0.push(ei0);
-        e1.push(ei1);
-        minv0.push(mi0);
-        minv1.push(mi1);
-
-        let minvmax = clamp_nonneg(mi0.max(mi1));
-        let mvismin = m1.min(m2);
-        if minvmax < mvismin {
-            let mc2 = 2.0 * (ei0 * ei1 + pvis0[i].vect().dot(pvis1[i].vect()));
-            let k1 = (m1 + m2) * (m1 - m2) * (1.0 - minvmax / mvismin) + mc2 - 2.0 * m1 * m2
-                + (m1 + m2) * (m1 - m2).abs() * minvmax / mvismin;
-            let k2 = -(m1 + m2) * (m1 - m2) * (1.0 - minvmax / mvismin) + mc2 - 2.0 * m1 * m2
-                + (m1 + m2) * (m1 - m2).abs() * minvmax / mvismin;
-            let denom = k1 * k1 * m1 * m1 + k2 * k2 * m2 * m2 + k1 * k2 * mc2;
-            if denom > 0.0 {
-                let xbar = clamp_nonneg(
-                    (k1 + k2) * (k1 + k2) * (mc2 * mc2 - 4.0 * m1 * m1 * m2 * m2)
-                        + 16.0 * minvmax * minvmax * denom,
-                )
-                .sqrt();
-                let k_val = ((k1 * m1 * m1 - k2 * m2 * m2).abs() - 0.5 * (k2 - k1).abs() * mc2
-                    + 0.5 * xbar)
-                    / denom;
-                c0[i] = 0.5 * (1.0 + k_val * k1);
-                c1[i] = 0.5 * (1.0 + k_val * k2);
+    /// Multiplicity, charge and tag constraints of the child states.
+    fn child_constraints_hold(&self, store: &StateStore) -> bool {
+        for (i, &sid) in self.child_states.iter().enumerate() {
+            let (count, min) = (store.get(sid).elements.len(), self.min_for_child[i]);
+            if count < min || (self.excl_for_child[i] && count != min) {
+                return false;
+            }
+            if self.charge_for_child[i].is_some_and(|q| store.charge(sid) != q) {
+                return false;
+            }
+            let required = self.required_tags_for_child[i];
+            let forbidden = self.forbidden_tags_for_child[i];
+            if required != 0 || forbidden != 0 {
+                let tags = store.tags_union(sid);
+                if (tags & required) != required || (tags & forbidden) != 0 {
+                    return false;
+                }
             }
         }
-
-        let sum_e = ei0 + ei1;
-        let sum_ce = c0[i] * ei0 + c1[i] * ei1;
-        let n_i = if sum_ce > 0.0 {
-            (clamp_nonneg(sum_e * sum_e + cb_min2 - (pvis0[i] + pvis1[i]).m2()).sqrt() + sum_e)
-                / sum_ce
-                / 2.0
-        } else {
-            0.0
-        };
-        c0[i] *= n_i;
-        c1[i] *= n_i;
+        true
     }
 
-    let mut sum_e = 0.0;
-    let mut sum_ce = 0.0;
-    for i in 0..n_cb {
-        sum_e += e0[i] + e1[i];
-        sum_ce += c0[i] * e0[i] + c1[i] * e1[i];
-    }
-
-    let n_tot = if sum_ce > 0.0 {
-        (clamp_nonneg(sum_e * sum_e + inv.m2() - vis.m2()).sqrt() + sum_e) / sum_ce / 2.0
-    } else {
-        0.0
-    };
-
-    for i in 0..n_cb {
-        c0[i] *= n_tot;
-        c1[i] *= n_tot;
-
-        let e_inv1 = (c0[i] - 1.0) * e0[i] + c1[i] * e1[i];
-        let e_inv2 = (c1[i] - 1.0) * e1[i] + c0[i] * e0[i];
-        let p_inv1 = pvis0[i].vect().scale(c0[i] - 1.0) - pvis1[i].vect().scale(c1[i]);
-        let p_inv2 = pvis1[i].vect().scale(c1[i] - 1.0) - pvis0[i].vect().scale(c0[i]);
-
-        let mut inv1 = FourVector::new(p_inv1.x, p_inv1.y, p_inv1.z, e_inv1);
-        let mut inv2 = FourVector::new(p_inv2.x, p_inv2.y, p_inv2.z, e_inv2);
-
-        if minv0[i] >= 0.0 && inv1.m() < minv0[i] {
-            inv1 = FourVector::from_vect_m(p_inv1, minv0[i]);
-        }
-        if minv1[i] >= 0.0 && inv2.m() < minv1[i] {
-            inv2 = FourVector::from_vect_m(p_inv2, minv1[i]);
-        }
-
-        if valid_boost {
-            inv1.boost_in_place(boost);
-            inv2.boost_in_place(boost);
-        }
-
-        store.set_four_vector(j.child_states[2 * i], inv1);
-        store.set_four_vector(j.child_states[2 * i + 1], inv2);
-    }
-
-    if record_this {
-        if let Some(sink) = trace {
-            sink.invisible_traces.push(InvisibleJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                branch: InvisibleSplitBranch::CombinedContraBoost,
-                parent_p,
-                minimum_mass: Some(jigsaw_minimum_mass(j.id, frames, jigsaws, store)),
-                child_outputs: j
-                    .child_states
-                    .iter()
-                    .map(|&s| store.four_vector(s))
-                    .collect(),
-                outer_trial_code,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Helper computing the 3D or transverse-projected four-vector for object slot `slot`.
-#[inline]
-fn slot_four_vector(
-    j: &Jigsaw,
-    slot: usize,
-    transverse: bool,
-    transverse_axis: Vec3,
-    store: &StateStore,
-) -> FourVector {
-    if !transverse {
-        store.sum_four_vectors(&j.dep_states[slot])
-    } else {
-        let mut cm = FourVector::ZERO;
-        for &sid in &j.dep_states[slot] {
-            cm += store.four_vector(sid).transverse_projected(transverse_axis);
-        }
-        cm
+    /// Charge constraints of the object slots.
+    fn object_constraints_hold(&self, store: &StateStore) -> bool {
+        self.charge_for_object
+            .iter()
+            .zip(&self.dep_states)
+            .all(|(charge, slot)| charge.is_none_or(|q| store.sum_charges(slot) == q))
     }
 }
 
 /// Evaluates a combinatoric jigsaw's objective metric (`None` rejects the trial).
-fn evaluate_combinatoric_metric(j: &Jigsaw, store: &StateStore) -> Option<f64> {
-    match &j.kind {
-        JigsawKind::CustomComb { rule, .. } => {
-            let val = rule.0.evaluate(&CombinatoricRuleContext { j, store })?;
-            if val.is_finite() {
-                Some(val)
-            } else {
-                None
-            }
+fn combinatoric_metric(j: &Jigsaw, store: &StateStore) -> Option<f64> {
+    let (transverse, axis) = (j.is_transverse(), j.transverse_axis());
+    // Four-vector of an object slot, projected state by state in transverse mode.
+    let object = |slot: usize| {
+        if !transverse {
+            return store.sum_four_vectors(&j.dep_states[slot]);
         }
-        JigsawKind::MinMassesSqComb {
-            n_mass,
-            transverse,
-            transverse_axis,
-            ..
-        } => {
+        let mut sum = FourVector::ZERO;
+        for &sid in &j.dep_states[slot] {
+            sum += store.four_vector(sid).transverse_projected(axis);
+        }
+        sum
+    };
+    let n_objects = j.n_dep_slots();
+
+    match &j.kind {
+        JigsawKind::CustomComb { rule, .. } => rule
+            .0
+            .evaluate(&CombinatoricRuleContext { j, store })
+            .filter(|metric| metric.is_finite()),
+        JigsawKind::MinMassesSqComb { .. } => {
             let mut sum = 0.0;
-            for i in 0..*n_mass {
-                sum += slot_four_vector(j, i, *transverse, *transverse_axis, store).m2();
+            for i in 0..n_objects {
+                sum += object(i).m2();
             }
             Some(sum)
         }
-        JigsawKind::MinMassesComb {
-            transverse,
-            transverse_axis,
-        } => {
-            let p1 = slot_four_vector(j, 0, *transverse, *transverse_axis, store);
-            let p2 = slot_four_vector(j, 1, *transverse, *transverse_axis, store);
+        JigsawKind::MinMassesComb { .. } => {
+            let (p1, p2) = (object(0), object(1));
             let p = get_p((p1 + p2).m(), p1.m(), p2.m());
-            if p <= 0.0 {
-                Some(-1.0)
-            } else {
-                Some(1.0 / p)
-            }
+            Some(if p <= 0.0 { -1.0 } else { 1.0 / p })
         }
         JigsawKind::MinMassChi2Comb {
-            n_mass,
             pole_masses,
             sigmas,
-            transverse,
-            transverse_axis,
             ..
         } => {
             let mut chi2 = 0.0;
-            for i in 0..*n_mass {
-                let m = slot_four_vector(j, i, *transverse, *transverse_axis, store).m();
-                let d = (m - pole_masses[i]) / sigmas[i];
+            for i in 0..n_objects {
+                let d = (object(i).m() - pole_masses[i]) / sigmas[i];
                 chi2 += d * d;
             }
             Some(chi2)
         }
-        JigsawKind::MinMassDiffComb {
-            n_mass,
-            transverse,
-            transverse_axis,
-            ..
-        } => {
+        JigsawKind::MinMassDiffComb { .. } => {
             // Implements the intended pairwise squared mass difference sum_{i<j} (M_i - M_j)^2
             // (fixing upstream MinMassDiffCombJigsaw.cc's inverted transverse check and loop bug).
             let mut masses = [0.0_f64; MAX_JIGSAW_SLOTS];
-            for (i, slot_m) in masses.iter_mut().enumerate().take(*n_mass) {
-                *slot_m = slot_four_vector(j, i, *transverse, *transverse_axis, store).m();
+            for (i, mass) in masses[..n_objects].iter_mut().enumerate() {
+                *mass = object(i).m();
             }
-            let mut diff = 0.0;
-            for i in 0..n_mass.saturating_sub(1) {
-                for k in (i + 1)..*n_mass {
-                    let d = masses[i] - masses[k];
-                    diff += d * d;
-                }
-            }
-            Some(diff)
+            Some(sum_squared_differences(&masses[..n_objects]))
         }
         JigsawKind::MaxProbBreitWignerComb {
-            n_mass,
             pole_masses,
             widths,
-            transverse,
-            transverse_axis,
             ..
         } => {
             // Minimizes sum_i ln((M_i^2 - m0_i^2)^2 + m0_i^2 * Gamma_i^2),
             // equivalently maximizing prod_i BW(M_i) without overflow/underflow.
             let mut neg_log_prob = 0.0;
-            for i in 0..*n_mass {
-                let m2 = slot_four_vector(j, i, *transverse, *transverse_axis, store).m2();
-                let m0 = pole_masses[i];
-                let w = widths[i];
-                let dm2 = m2 - m0 * m0;
-                let den = dm2 * dm2 + (m0 * w) * (m0 * w);
+            for i in 0..n_objects {
+                let den = breit_wigner_denominator(object(i).m2(), pole_masses[i], widths[i]);
                 if den <= 0.0 || !den.is_finite() {
                     return None;
                 }
@@ -1538,871 +1509,38 @@ fn evaluate_combinatoric_metric(j: &Jigsaw, store: &StateStore) -> Option<f64> {
             }
             Some(neg_log_prob)
         }
-        _ => Some(0.0),
+        _ => unreachable!("invisible jigsaw '{}' has no metric", j.name),
     }
 }
 
-/// Executes a combinatoric jigsaw, reusing per-depth scratch buffers so nested
-/// combinatoric loops perform zero heap allocations.
-#[allow(clippy::too_many_arguments)]
-fn exec_combinatoric(
-    j: &Jigsaw,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    overrides: &[JigsawOverride],
-    trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    allow_n3: bool,
-    max_trials: usize,
-    scratch: &mut JigsawExecScratch,
-    depth: usize,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let parent_sid = j
-        .parent_state
-        .ok_or_else(|| RjrError::InvalidConfiguration {
-            message: format!("jigsaw '{}' has no parent state", j.name),
-        })?;
-
-    if depth >= scratch.input_states_stack.len() {
-        scratch.input_states_stack.resize_with(depth + 1, Vec::new);
-    }
-    let mut input_states = core::mem::take(&mut scratch.input_states_stack[depth]);
-    input_states.clear();
-    input_states.extend_from_slice(&store.get(parent_sid).elements);
-
-    let res = exec_combinatoric_with_inputs(
-        j,
-        &input_states,
-        frames,
-        jigsaws,
-        store,
-        overrides,
-        trace,
-        record_this,
-        allow_n3,
-        max_trials,
-        scratch,
-        depth,
-        outer_trial_code,
-    );
-
-    scratch.input_states_stack[depth] = input_states;
-    res
+/// Two hemispheres of input indices, probes first, and `|p_0| + |p_1|`.
+pub(crate) struct HemisphereSplit {
+    pub members: [Vec<usize>; 2],
+    pub metric: f64,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec_combinatoric_with_inputs(
-    j: &Jigsaw,
-    input_states: &[StateId],
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    overrides: &[JigsawOverride],
-    mut trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    allow_n3: bool,
-    max_trials: usize,
-    scratch: &mut JigsawExecScratch,
-    depth: usize,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let n_input = input_states.len();
-    let n_comb = j.n_children();
+/// Splits `ps` (at least two, in their rest frame) into the two hemispheres of
+/// largest summed momenta, by trying the plane through every pair of probes
+/// (`MinMassesCombJigsaw.cc:106-195`, `SelfAssemblingRecoFrame.cc:200-271`).
+/// Returns `None` if no split has a valid metric.
+pub(crate) fn hemisphere_split(ps: &[FourVector]) -> Option<HemisphereSplit> {
+    let mut metric = -1.0_f64;
+    let mut probes = [0usize; 2];
+    let mut probe_sides = [0usize; 2];
+    let side_of = |p: FourVector, normal: Vec3| usize::from(p.vect().dot(normal) > 0.0);
 
-    if n_input < j.min_input_total {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "jigsaw '{}' requires at least {} input objects, got {n_input}",
-                j.name, j.min_input_total
-            ),
-        });
-    }
-    if j.excl_input_total && n_input != j.min_input_total {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "jigsaw '{}' requires exactly {} input objects, got {n_input}",
-                j.name, j.min_input_total
-            ),
-        });
-    }
-
-    let override_code = overrides
-        .iter()
-        .find(|ov| ov.jigsaw == j.id)
-        .map(|ov| ov.code);
-
-    // 1. Check custom CombinatoricRule::solve override when no explicit JigsawOverride is set.
-    if override_code.is_none() {
-        if let JigsawKind::CustomComb { ref rule, .. } = j.kind {
-            let mut solve_ctx = CombinatoricSolveContext {
-                j,
-                input_states,
-                frames,
-                jigsaws,
-                store,
-                overrides,
-                max_trials,
-                scratch,
-                depth,
-                last_nested_error: None,
-            };
-            if let Some(winner_assignments) = rule.0.solve(&mut solve_ctx)? {
-                let n_in = input_states.len();
-                if winner_assignments.len() != n_in {
-                    return Err(RjrError::InvalidInput {
-                        message: format!(
-                            "custom combinatoric solver '{}' returned {} assignments for {} inputs",
-                            j.name,
-                            winner_assignments.len(),
-                            n_in
-                        ),
-                    });
-                }
-                for (idx, &part) in winner_assignments.iter().enumerate() {
-                    if part >= n_comb {
-                        return Err(RjrError::InvalidInput {
-                            message: format!(
-                                "custom combinatoric solver '{}' returned invalid partition {part} at index {idx} (n_partitions={n_comb})",
-                                j.name
-                            ),
-                        });
-                    }
-                }
-                apply_assignments(j, input_states, &winner_assignments, store);
-                if !validate_child_constraints(j, store) {
-                    return Err(RjrError::InvalidInput {
-                        message: format!(
-                            "custom combinatoric solver '{}' returned an assignment violating child constraints",
-                            j.name
-                        ),
-                    });
-                }
-                let winner_code = encode_assignments(&winner_assignments, n_comb);
-                for &nested in &j.execute_jigsaws {
-                    execute_jigsaw(
-                        nested,
-                        frames,
-                        jigsaws,
-                        store,
-                        overrides,
-                        if record_this {
-                            trace.as_deref_mut()
-                        } else {
-                            None
-                        },
-                        record_this,
-                        max_trials,
-                        scratch,
-                        depth + 1,
-                        Some(winner_code),
-                    )?;
-                }
-                if !validate_object_constraints(j, store) {
-                    return Err(RjrError::InvalidInput {
-                        message: format!(
-                            "custom combinatoric solver '{}' returned an assignment violating object constraints",
-                            j.name
-                        ),
-                    });
-                }
-                let winner_metric = evaluate_combinatoric_metric(j, store).unwrap_or(0.0);
-                if record_this {
-                    if let Some(sink) = trace {
-                        let input_element_indices = collect_input_indices(input_states, store);
-                        sink.combinatoric_traces.push(CombinatoricJigsawTrace {
-                            jigsaw: j.id,
-                            name: j.name.clone(),
-                            input_element_indices,
-                            n_partitions: n_comb,
-                            candidates: vec![CombinatoricCandidateTrace {
-                                code: winner_code,
-                                assignments: winner_assignments.clone(),
-                                metric: winner_metric,
-                                is_winner: true,
-                                delta_from_winner: 0.0,
-                            }],
-                            winner_code,
-                            winner_assignments,
-                            winner_metric,
-                            overridden: false,
-                            used_n3_hemisphere: false,
-                            outer_trial_code,
-                        });
-                    }
-                }
-                return Ok(());
-            }
-        }
-    }
-
-    // 2. Check O(N^3) hemisphere eligibility for MinMassesCombJigsaw (MinMassesCombJigsaw.cc:83-96).
-    let do_n3 = allow_n3
-        && override_code.is_none()
-        && n_input >= 2
-        && frame_set_equal(&j.dep_frames[0], &j.child_frames[0])
-        && frame_set_equal(&j.dep_frames[1], &j.child_frames[1])
-        && j.min_for_child[0] <= 1
-        && j.min_for_child[1] <= 1
-        && !j.excl_for_child[0]
-        && !j.excl_for_child[1]
-        && j.charge_for_child.iter().all(Option::is_none)
-        && j.charge_for_object.iter().all(Option::is_none)
-        && j.required_tags_for_child.iter().all(|&t| t == 0)
-        && j.forbidden_tags_for_child.iter().all(|&t| t == 0);
-
-    if do_n3 {
-        return exec_min_masses_comb_n3(
-            j,
-            input_states,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            trace,
-            record_this,
-            max_trials,
-            scratch,
-            depth,
-            outer_trial_code,
-        );
-    }
-
-    // 3. Handle explicit override.
-    if let Some(code) = override_code {
-        let n_total_comb =
-            checked_pow_usize(n_comb, n_input).ok_or_else(|| RjrError::InvalidInput {
-                message: format!(
-                    "jigsaw '{}' combinatoric space {}^{} overflows usize",
-                    j.name, n_comb, n_input
-                ),
-            })?;
-        if code >= n_total_comb {
-            return Err(RjrError::InvalidOverride {
-                message: format!(
-                    "override code {code} for jigsaw '{}' exceeds max {}",
-                    j.name,
-                    n_total_comb.saturating_sub(1)
-                ),
-            });
-        }
-        apply_code_into(j, input_states, code, store, &mut scratch.assignments_buf);
-        let assignments = scratch.assignments_buf.clone();
-        if !validate_child_constraints(j, store) {
-            return Err(RjrError::InvalidOverride {
-                message: format!(
-                    "override code {code} for jigsaw '{}' violates multiplicity/charge/tag constraints",
-                    j.name
-                ),
-            });
-        }
-        for &nested in &j.execute_jigsaws {
-            execute_jigsaw(
-                nested,
-                frames,
-                jigsaws,
-                store,
-                overrides,
-                if record_this {
-                    trace.as_deref_mut()
-                } else {
-                    None
-                },
-                record_this,
-                max_trials,
-                scratch,
-                depth + 1,
-                Some(code),
-            )?;
-        }
-        if !validate_object_constraints(j, store) {
-            return Err(RjrError::InvalidOverride {
-                message: format!(
-                    "override code {code} for jigsaw '{}' violates object charge constraints",
-                    j.name
-                ),
-            });
-        }
-        let metric =
-            evaluate_combinatoric_metric(j, store).ok_or_else(|| RjrError::InvalidOverride {
-                message: format!(
-                    "override code {code} for jigsaw '{}' was rejected by its metric",
-                    j.name
-                ),
-            })?;
-        if record_this {
-            if let Some(sink) = trace {
-                let input_element_indices = collect_input_indices(input_states, store);
-                sink.combinatoric_traces.push(CombinatoricJigsawTrace {
-                    jigsaw: j.id,
-                    name: j.name.clone(),
-                    input_element_indices,
-                    n_partitions: n_comb,
-                    candidates: vec![CombinatoricCandidateTrace {
-                        code,
-                        assignments: assignments.clone(),
-                        metric,
-                        is_winner: true,
-                        delta_from_winner: 0.0,
-                    }],
-                    winner_code: code,
-                    winner_assignments: assignments,
-                    winner_metric: metric,
-                    overridden: true,
-                    used_n3_hemisphere: false,
-                    outer_trial_code,
-                });
-            }
-        }
-        return Ok(());
-    }
-
-    // 4. Beam-search mode when configured.
-    if let CombinatoricSearchMode::Beam { width } = j.search_mode {
-        return exec_combinatoric_beam(
-            j,
-            input_states,
-            width,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            trace,
-            record_this,
-            max_trials,
-            scratch,
-            depth,
-            outer_trial_code,
-        );
-    }
-
-    // 5. Standard exhaustive base-k LSB-first enumeration with strict `<` tie-breaking.
-    let n_total_comb =
-        checked_pow_usize(n_comb, n_input).ok_or_else(|| RjrError::InvalidInput {
-            message: format!(
-                "jigsaw '{}' combinatoric space {}^{} overflows usize",
-                j.name, n_comb, n_input
-            ),
-        })?;
-    if n_total_comb > max_trials {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "jigsaw '{}' combinatoric space {}^{} = {n_total_comb} exceeds limit {max_trials}",
-                j.name, n_comb, n_input
-            ),
-        });
-    }
-
-    let mut best_code: Option<usize> = None;
-    let mut best_metric = 0.0_f64;
-    let mut last_nested_error: Option<RjrError> = None;
-    let record_candidates = record_this && trace.is_some();
-    let record_nested_trials =
-        record_this && trace.as_deref().is_some_and(|s| s.include_nested_trials);
-    let mut recorded_candidates: Vec<(usize, Vec<usize>, f64)> = Vec::new();
-
-    for c in 0..n_total_comb {
-        apply_code_fast(j, input_states, c, store);
-        if !validate_child_constraints(j, store) {
-            continue;
-        }
-        let mut nested_ok = true;
-        for &nested in &j.execute_jigsaws {
-            match execute_jigsaw(
-                nested,
-                frames,
-                jigsaws,
-                store,
-                overrides,
-                if record_nested_trials {
-                    trace.as_deref_mut()
-                } else {
-                    None
-                },
-                record_nested_trials,
-                max_trials,
-                scratch,
-                depth + 1,
-                Some(c),
-            ) {
-                Ok(()) => {}
-                // Nested jigsaw cannot resolve this trial -> trial is not viable.
-                Err(e @ (RjrError::InvalidInput { .. } | RjrError::InvalidOverride { .. })) => {
-                    last_nested_error = Some(e);
-                    nested_ok = false;
-                    break;
-                }
-                // Configuration / unknown-id errors are structural -> propagate immediately!
-                Err(e) => return Err(e),
-            }
-        }
-        if !nested_ok {
-            continue;
-        }
-        if !validate_object_constraints(j, store) {
-            continue;
-        }
-
-        let Some(metric) = evaluate_combinatoric_metric(j, store) else {
-            continue;
-        };
-        if record_candidates {
-            decode_code_into(c, n_comb, n_input, &mut scratch.assignments_buf);
-            recorded_candidates.push((c, scratch.assignments_buf.clone(), metric));
-        }
-
-        // Exact C++ CombinatoricJigsaw.cc:450-458 strict `<` tie-breaking.
-        if best_code.is_none() || metric < best_metric {
-            best_metric = metric;
-            best_code = Some(c);
-        }
-    }
-
-    let winner_code = match best_code {
-        Some(c) => c,
-        None => {
-            return Err(last_nested_error.unwrap_or_else(|| RjrError::InvalidInput {
-                message: format!(
-                    "jigsaw '{}' found no combinatoric assignment satisfying constraints",
-                    j.name
-                ),
-            }));
-        }
-    };
-
-    // Re-apply winning assignment and execute nested dependency jigsaws.
-    apply_code_fast(j, input_states, winner_code, store);
-    let record_winning_nested = record_this && !record_nested_trials;
-    for &nested in &j.execute_jigsaws {
-        execute_jigsaw(
-            nested,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            if record_winning_nested {
-                trace.as_deref_mut()
-            } else {
-                None
-            },
-            record_winning_nested,
-            max_trials,
-            scratch,
-            depth + 1,
-            Some(winner_code),
-        )?;
-    }
-
-    if record_this {
-        if let Some(sink) = trace {
-            decode_code_into(winner_code, n_comb, n_input, &mut scratch.assignments_buf);
-            let winner_assignments = scratch.assignments_buf.clone();
-            let input_element_indices = collect_input_indices(input_states, store);
-            let candidates = recorded_candidates
-                .into_iter()
-                .map(|(code, assignments, metric)| CombinatoricCandidateTrace {
-                    code,
-                    assignments,
-                    metric,
-                    is_winner: code == winner_code,
-                    delta_from_winner: metric - best_metric,
-                })
-                .collect();
-            sink.combinatoric_traces.push(CombinatoricJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                input_element_indices,
-                n_partitions: n_comb,
-                candidates,
-                winner_code,
-                winner_assignments,
-                winner_metric: best_metric,
-                overridden: false,
-                used_n3_hemisphere: false,
-                outer_trial_code,
-            });
-        }
-    }
-
-    Ok(())
-}
-
-/// Beam-search + greedy single-object refinement combinatoric solver for high-multiplicity events.
-#[allow(clippy::too_many_arguments)]
-fn exec_combinatoric_beam(
-    j: &Jigsaw,
-    input_states: &[StateId],
-    width: usize,
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    overrides: &[JigsawOverride],
-    mut trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    max_trials: usize,
-    scratch: &mut JigsawExecScratch,
-    depth: usize,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let n_input = input_states.len();
-    let n_comb = j.n_children();
-    let beam_width = width.max(1);
-
-    // Order input objects by descending energy (deterministic tie-break by index).
-    let mut order: Vec<usize> = (0..n_input).collect();
-    order.sort_by(|&a, &b| {
-        let ea = store.four_vector(input_states[a]).e;
-        let eb = store.four_vector(input_states[b]).e;
-        eb.partial_cmp(&ea)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then_with(|| a.cmp(&b))
-    });
-
-    // Each beam state: (partial assignment vector in `order`, per-partition counts).
-    let mut beam: Vec<(Vec<usize>, Vec<usize>)> =
-        vec![(Vec::with_capacity(n_input), vec![0; n_comb])];
-
-    for (step, &obj_idx) in order.iter().enumerate() {
-        let remaining_after = n_input - 1 - step;
-        let obj_sid = input_states[obj_idx];
-        let obj_tags = store.get(obj_sid).tags;
-
-        let mut next_candidates: Vec<(f64, Vec<usize>, Vec<usize>)> =
-            Vec::with_capacity(beam.len() * n_comb);
-
-        for (partial, counts) in &beam {
-            for part in 0..n_comb {
-                // Prune exclusive upper bound.
-                if j.excl_for_child[part] && counts[part] + 1 > j.min_for_child[part] {
-                    continue;
-                }
-                // Prune forbidden tag bitmask immediately.
-                if (obj_tags & j.forbidden_tags_for_child[part]) != 0 {
-                    continue;
-                }
-                // Prune if remaining objects cannot satisfy all minimum counts.
-                let mut needed = 0usize;
-                for (p, (&cnt, &min_c)) in
-                    counts.iter().zip(&j.min_for_child).enumerate().take(n_comb)
-                {
-                    let c = cnt + usize::from(p == part);
-                    if c < min_c {
-                        needed += min_c - c;
-                    }
-                }
-                if needed > remaining_after {
-                    continue;
-                }
-
-                let mut next_partial = partial.clone();
-                next_partial.push(part);
-                let mut next_counts = counts.clone();
-                next_counts[part] += 1;
-
-                // Score partial assignment on intermediate steps (final step scored with full validation below).
-                let score = if remaining_after > 0 {
-                    for &csid in &j.child_states {
-                        store.get_mut(csid).clear_elements();
-                    }
-                    for (&ord_i, &p) in order.iter().zip(&next_partial) {
-                        store
-                            .get_mut(j.child_states[p])
-                            .push_element_unchecked(input_states[ord_i]);
-                    }
-                    if j.execute_jigsaws.is_empty() {
-                        evaluate_combinatoric_metric(j, store).unwrap_or_else(|| {
-                            j.child_states
-                                .iter()
-                                .map(|&csid| store.four_vector(csid).m2())
-                                .sum()
-                        })
-                    } else {
-                        j.child_states
-                            .iter()
-                            .map(|&csid| store.four_vector(csid).m2())
-                            .sum()
-                    }
-                } else {
-                    0.0
-                };
-                next_candidates.push((score, next_partial, next_counts));
-            }
-        }
-
-        if next_candidates.is_empty() {
-            return Err(RjrError::InvalidInput {
-                message: format!(
-                    "beam search for jigsaw '{}' found no feasible partial assignment at step {step}",
-                    j.name
-                ),
-            });
-        }
-
-        if remaining_after > 0 {
-            next_candidates.sort_by(|a, b| {
-                a.0.partial_cmp(&b.0)
-                    .unwrap_or(core::cmp::Ordering::Equal)
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            next_candidates.truncate(beam_width);
-        }
-
-        beam = next_candidates
-            .into_iter()
-            .map(|(_, p, c)| (p, c))
-            .collect();
-    }
-
-    // Evaluate all full beam completions with exact constraints, nested jigsaws, and exact metric.
-    let mut best_assignments: Option<Vec<usize>> = None;
-    let mut best_metric = 0.0_f64;
-    let mut last_nested_error: Option<RjrError> = None;
-    let record_candidates = record_this && trace.is_some();
-    let mut recorded_candidates: Vec<(usize, Vec<usize>, f64)> = Vec::new();
-
-    for (partial_ord, _) in beam {
-        let mut assignments = vec![0usize; n_input];
-        for (&ord_i, &p) in order.iter().zip(&partial_ord) {
-            assignments[ord_i] = p;
-        }
-        apply_assignments(j, input_states, &assignments, store);
-        if !validate_child_constraints(j, store) {
-            continue;
-        }
-        let mut nested_ok = true;
-        let cand_code = encode_assignments(&assignments, n_comb);
-        for &nested in &j.execute_jigsaws {
-            match execute_jigsaw(
-                nested,
-                frames,
-                jigsaws,
-                store,
-                overrides,
-                None,
-                false,
-                max_trials,
-                scratch,
-                depth + 1,
-                Some(cand_code),
-            ) {
-                Ok(()) => {}
-                Err(e @ (RjrError::InvalidInput { .. } | RjrError::InvalidOverride { .. })) => {
-                    last_nested_error = Some(e);
-                    nested_ok = false;
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if !nested_ok || !validate_object_constraints(j, store) {
-            continue;
-        }
-        let Some(metric) = evaluate_combinatoric_metric(j, store) else {
-            continue;
-        };
-        if record_candidates {
-            recorded_candidates.push((cand_code, assignments.clone(), metric));
-        }
-        if best_assignments.is_none() || metric < best_metric {
-            best_metric = metric;
-            best_assignments = Some(assignments);
-        }
-    }
-
-    let mut winner_assignments = match best_assignments {
-        Some(a) => a,
-        None => {
-            return Err(last_nested_error.unwrap_or_else(|| RjrError::InvalidInput {
-                message: format!(
-                    "beam search for jigsaw '{}' found no valid combinatoric assignment",
-                    j.name
-                ),
-            }));
-        }
-    };
-
-    // Greedy single-object local refinement (up to 4 passes).
-    for _pass in 0..4 {
-        let mut improved = false;
-        for idx in 0..n_input {
-            let orig_part = winner_assignments[idx];
-            for alt_part in 0..n_comb {
-                if alt_part == orig_part {
-                    continue;
-                }
-                winner_assignments[idx] = alt_part;
-                apply_assignments(j, input_states, &winner_assignments, store);
-                if !validate_child_constraints(j, store) {
-                    winner_assignments[idx] = orig_part;
-                    continue;
-                }
-                let mut nested_ok = true;
-                for &nested in &j.execute_jigsaws {
-                    match execute_jigsaw(
-                        nested,
-                        frames,
-                        jigsaws,
-                        store,
-                        overrides,
-                        None,
-                        false,
-                        max_trials,
-                        scratch,
-                        depth + 1,
-                        None,
-                    ) {
-                        Ok(()) => {}
-                        Err(RjrError::InvalidInput { .. } | RjrError::InvalidOverride { .. }) => {
-                            nested_ok = false;
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                if !nested_ok || !validate_object_constraints(j, store) {
-                    winner_assignments[idx] = orig_part;
-                    continue;
-                }
-                if let Some(metric) = evaluate_combinatoric_metric(j, store) {
-                    if metric < best_metric {
-                        best_metric = metric;
-                        improved = true;
-                        let code = encode_assignments(&winner_assignments, n_comb);
-                        if record_candidates {
-                            recorded_candidates.push((code, winner_assignments.clone(), metric));
-                        }
-                        break;
-                    }
-                }
-                winner_assignments[idx] = orig_part;
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-
-    // Re-apply winning assignment and execute nested dependency jigsaws.
-    let winner_code = encode_assignments(&winner_assignments, n_comb);
-    apply_assignments(j, input_states, &winner_assignments, store);
-    for &nested in &j.execute_jigsaws {
-        execute_jigsaw(
-            nested,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            if record_this {
-                trace.as_deref_mut()
-            } else {
-                None
-            },
-            record_this,
-            max_trials,
-            scratch,
-            depth + 1,
-            Some(winner_code),
-        )?;
-    }
-
-    if record_this {
-        if let Some(sink) = trace {
-            let input_element_indices = collect_input_indices(input_states, store);
-            let candidates = recorded_candidates
-                .into_iter()
-                .map(|(code, assignments, metric)| CombinatoricCandidateTrace {
-                    code,
-                    is_winner: assignments == winner_assignments,
-                    assignments,
-                    metric,
-                    delta_from_winner: metric - best_metric,
-                })
-                .collect();
-            sink.combinatoric_traces.push(CombinatoricJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                input_element_indices,
-                n_partitions: n_comb,
-                candidates,
-                winner_code,
-                winner_assignments,
-                winner_metric: best_metric,
-                overridden: false,
-                used_n3_hemisphere: false,
-                outer_trial_code,
-            });
-        }
-    }
-
-    Ok(())
-}
-
-/// `O(N^3)` probe-pair hemisphere split for `MinMassesCombJigsaw`
-/// (`MinMassesCombJigsaw.cc:106-195`).
-#[allow(clippy::too_many_arguments)]
-fn exec_min_masses_comb_n3(
-    j: &Jigsaw,
-    input_states: &[StateId],
-    frames: &[FrameSpec],
-    jigsaws: &[Jigsaw],
-    store: &mut StateStore,
-    overrides: &[JigsawOverride],
-    mut trace: Option<&mut JigsawTraceSink>,
-    record_this: bool,
-    max_trials: usize,
-    scratch: &mut JigsawExecScratch,
-    depth: usize,
-    outer_trial_code: Option<usize>,
-) -> Result<(), RjrError> {
-    let n_input = input_states.len();
-    let mut inputs: Vec<FourVector> = Vec::with_capacity(n_input);
-    for &sid in input_states {
-        let mut v = store.four_vector(sid);
-        if v.m() < 0.0 {
-            v = FourVector::from_vect_m(v.vect(), 0.0);
-        }
-        inputs.push(v);
-    }
-
-    if j.is_transverse() {
-        let axis = j.transverse_axis();
-        for v in &mut inputs {
-            *v = v.transverse_projected(axis);
-        }
-    }
-
-    let mut tot = FourVector::ZERO;
-    for &v in &inputs {
-        tot += v;
-    }
-    let mut boost = tot.boost_vector();
-    let bmag = boost.mag();
-    if !bmag.is_finite() {
-        boost = Vec3::ZERO;
-    } else if bmag >= 1.0 {
-        boost = boost.scale((1.0 - 1.0e-8) / bmag);
-    }
-    for v in &mut inputs {
-        v.boost_in_place(-boost);
-    }
-
-    let mut ip_max = [0usize; 2];
-    let mut jp_max = [0usize; 2];
-    let mut metric_max = -1.0_f64;
-
-    for ip0 in 0..(n_input - 1) {
-        for ip1 in (ip0 + 1)..n_input {
-            let n_ref = inputs[ip0].vect().cross(inputs[ip1].vect());
+    for ip0 in 0..(ps.len() - 1) {
+        for ip1 in (ip0 + 1)..ps.len() {
+            let normal = ps[ip0].vect().cross(ps[ip1].vect());
             let mut n_hem = [0usize; 2];
             let mut hem = [FourVector::ZERO; 2];
-            for (i, &inp) in inputs.iter().enumerate() {
+            for (i, &p) in ps.iter().enumerate() {
                 if i == ip0 || i == ip1 {
                     continue;
                 }
-                let ihem = usize::from(inp.vect().dot(n_ref) > 0.0);
-                n_hem[ihem] += 1;
-                hem[ihem] += inp;
+                let side = side_of(p, normal);
+                n_hem[side] += 1;
+                hem[side] += p;
             }
             for jp0 in 0..2 {
                 for jp1 in 0..2 {
@@ -2410,234 +1548,31 @@ fn exec_min_masses_comb_n3(
                         continue;
                     }
                     let mut hem_probes = hem;
-                    hem_probes[jp0] += inputs[ip0];
-                    hem_probes[jp1] += inputs[ip1];
-                    let metric = hem_probes[0].p() + hem_probes[1].p();
-                    if metric > metric_max {
-                        metric_max = metric;
-                        ip_max = [ip0, ip1];
-                        jp_max = [jp0, jp1];
+                    hem_probes[jp0] += ps[ip0];
+                    hem_probes[jp1] += ps[ip1];
+                    let trial = hem_probes[0].p() + hem_probes[1].p();
+                    if trial > metric {
+                        metric = trial;
+                        probes = [ip0, ip1];
+                        probe_sides = [jp0, jp1];
                     }
                 }
             }
         }
     }
-
-    if metric_max < 0.0 {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "MinMassesCombJigsaw '{}' found no valid hemisphere split",
-                j.name
-            ),
-        });
+    if metric < 0.0 {
+        return None;
     }
 
-    store.get_mut(j.child_states[0]).clear_elements();
-    store.get_mut(j.child_states[1]).clear_elements();
-    let mut assignments = vec![0usize; n_input];
-
-    for k in 0..2 {
-        store
-            .get_mut(j.child_states[jp_max[k]])
-            .push_element_unchecked(input_states[ip_max[k]]);
-        assignments[ip_max[k]] = jp_max[k];
+    let mut members = [Vec::new(), Vec::new()];
+    for (probe, side) in probes.into_iter().zip(probe_sides) {
+        members[side].push(probe);
     }
-    let n_ref = inputs[ip_max[0]].vect().cross(inputs[ip_max[1]].vect());
-    for (i, &inp) in inputs.iter().enumerate() {
-        if i == ip_max[0] || i == ip_max[1] {
-            continue;
-        }
-        let ihem = usize::from(inp.vect().dot(n_ref) > 0.0);
-        store
-            .get_mut(j.child_states[ihem])
-            .push_element_unchecked(input_states[i]);
-        assignments[i] = ihem;
-    }
-
-    // Note: RestFrames MinMassesCombJigsaw.cc:185 compares child 1 to itself,
-    // so no post-hoc hemisphere swap occurs in C++ RestFrames.
-    let winner_code = encode_assignments(&assignments, 2);
-
-    for &nested in &j.execute_jigsaws {
-        execute_jigsaw(
-            nested,
-            frames,
-            jigsaws,
-            store,
-            overrides,
-            if record_this {
-                trace.as_deref_mut()
-            } else {
-                None
-            },
-            record_this,
-            max_trials,
-            scratch,
-            depth + 1,
-            Some(winner_code),
-        )?;
-    }
-
-    if record_this {
-        if let Some(sink) = trace {
-            let input_element_indices = collect_input_indices(input_states, store);
-            sink.combinatoric_traces.push(CombinatoricJigsawTrace {
-                jigsaw: j.id,
-                name: j.name.clone(),
-                input_element_indices,
-                n_partitions: 2,
-                candidates: vec![CombinatoricCandidateTrace {
-                    code: winner_code,
-                    assignments: assignments.clone(),
-                    metric: metric_max,
-                    is_winner: true,
-                    delta_from_winner: 0.0,
-                }],
-                winner_code,
-                winner_assignments: assignments,
-                winner_metric: metric_max,
-                overridden: false,
-                used_n3_hemisphere: true,
-                outer_trial_code,
-            });
+    let normal = ps[probes[0]].vect().cross(ps[probes[1]].vect());
+    for (i, &p) in ps.iter().enumerate() {
+        if !probes.contains(&i) {
+            members[side_of(p, normal)].push(i);
         }
     }
-
-    Ok(())
-}
-
-#[inline]
-fn apply_code_fast(j: &Jigsaw, input_states: &[StateId], code: usize, store: &mut StateStore) {
-    let n_comb = j.n_children();
-    for &csid in &j.child_states {
-        store.get_mut(csid).clear_elements();
-    }
-    let mut key = code;
-    for &elem in input_states {
-        let ihem = key % n_comb;
-        key /= n_comb;
-        store
-            .get_mut(j.child_states[ihem])
-            .push_element_unchecked(elem);
-    }
-}
-
-fn apply_code_into(
-    j: &Jigsaw,
-    input_states: &[StateId],
-    code: usize,
-    store: &mut StateStore,
-    assignments: &mut Vec<usize>,
-) {
-    let n_comb = j.n_children();
-    for &csid in &j.child_states {
-        store.get_mut(csid).clear_elements();
-    }
-    assignments.clear();
-    let mut key = code;
-    for &elem in input_states {
-        let ihem = key % n_comb;
-        key /= n_comb;
-        store
-            .get_mut(j.child_states[ihem])
-            .push_element_unchecked(elem);
-        assignments.push(ihem);
-    }
-}
-
-fn decode_code_into(code: usize, n_comb: usize, n_input: usize, out: &mut Vec<usize>) {
-    out.clear();
-    let mut key = code;
-    for _ in 0..n_input {
-        out.push(key % n_comb);
-        key /= n_comb;
-    }
-}
-
-pub(crate) fn apply_assignments(
-    j: &Jigsaw,
-    input_states: &[StateId],
-    assignments: &[usize],
-    store: &mut StateStore,
-) {
-    for &csid in &j.child_states {
-        store.get_mut(csid).clear_elements();
-    }
-    for (&elem, &part) in input_states.iter().zip(assignments) {
-        store
-            .get_mut(j.child_states[part])
-            .push_element_unchecked(elem);
-    }
-}
-
-fn encode_assignments(assignments: &[usize], n_comb: usize) -> usize {
-    let mut code = 0usize;
-    let mut mult = 1usize;
-    for &part in assignments {
-        if let Some(term) = part.checked_mul(mult) {
-            if let Some(next) = code.checked_add(term) {
-                code = next;
-            }
-        }
-        mult = mult.saturating_mul(n_comb);
-    }
-    code
-}
-
-fn collect_input_indices(input_states: &[StateId], store: &StateStore) -> Vec<usize> {
-    input_states
-        .iter()
-        .enumerate()
-        .map(|(i, &sid)| store.get(sid).source_index.unwrap_or(i))
-        .collect()
-}
-
-pub(crate) fn validate_child_constraints(j: &Jigsaw, store: &StateStore) -> bool {
-    for i in 0..j.n_children() {
-        let csid = j.child_states[i];
-        let n_el = store.get(csid).elements.len();
-        if j.excl_for_child[i] {
-            if n_el != j.min_for_child[i] {
-                return false;
-            }
-        } else if n_el < j.min_for_child[i] {
-            return false;
-        }
-        if let Some(req_q) = j.charge_for_child[i] {
-            if store.charge(csid) != req_q {
-                return false;
-            }
-        }
-        let req_tags = j.required_tags_for_child[i];
-        let forb_tags = j.forbidden_tags_for_child[i];
-        if req_tags != 0 || forb_tags != 0 {
-            let union = store.tags_union(csid);
-            if (union & req_tags) != req_tags {
-                return false;
-            }
-            if (union & forb_tags) != 0 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-pub(crate) fn validate_object_constraints(j: &Jigsaw, store: &StateStore) -> bool {
-    for (i, req_opt) in j.charge_for_object.iter().enumerate() {
-        if let Some(req_q) = *req_opt {
-            if store.sum_charges(&j.dep_states[i]) != req_q {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn checked_pow_usize(base: usize, exp: usize) -> Option<usize> {
-    let mut acc = 1usize;
-    for _ in 0..exp {
-        acc = acc.checked_mul(base)?;
-    }
-    Some(acc)
+    Some(HemisphereSplit { members, metric })
 }

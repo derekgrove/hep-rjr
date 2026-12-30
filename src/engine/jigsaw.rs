@@ -11,10 +11,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::engine::execute::{
-    apply_assignments, execute_jigsaw, state_minimum_mass, validate_child_constraints,
-    validate_object_constraints, JigsawExecScratch,
-};
+use crate::engine::errors::{invalid_config, invalid_input};
+use crate::engine::execute::{apply_assignments, Executor};
 use crate::engine::frame::{FrameId, FrameSpec};
 use crate::engine::group::{frame_set_equal, ElementConstraint, GroupId};
 use crate::engine::state::{Charge, StateId, StateStore};
@@ -305,213 +303,79 @@ pub(crate) enum JigsawKindWire {
     },
 }
 
+/// Converts a built-in kind between [`JigsawKind`] and [`JigsawKindWire`]: both
+/// enums have these variants with these fields.
+#[cfg(feature = "serde")]
+macro_rules! convert_built_in_kind {
+    ($kind:expr, $From:ident => $To:ident) => {
+        convert_built_in_kind!($kind, $From => $To {
+            SetMassInv {}
+            SetRapidityInv { axis }
+            MinMassesSqInv { n_pairs }
+            ContraBoostInv {}
+            CombinedCBInv { n_cb }
+            MinMassDiffInv { n_pairs }
+            MaxProbBreitWignerInv { pole_masses, widths }
+            MinMassesSqComb { n_comb, n_mass, transverse, transverse_axis }
+            MinMassesComb { transverse, transverse_axis }
+            MinMassChi2Comb { n_comb, n_mass, pole_masses, sigmas, transverse, transverse_axis }
+            MinMassDiffComb { n_comb, n_mass, transverse, transverse_axis }
+            MaxProbBreitWignerComb { n_comb, n_mass, pole_masses, widths, transverse, transverse_axis }
+        })
+    };
+    ($kind:expr, $From:ident => $To:ident { $($variant:ident { $($field:ident),* })* }) => {
+        match $kind {
+            $($From::$variant { $($field),* } => $To::$variant { $($field),* },)*
+            custom => unreachable!("custom kind {custom:?} is converted separately"),
+        }
+    };
+}
+
 #[cfg(feature = "serde")]
 impl JigsawKindWire {
     pub(crate) fn from_kind(kind: &JigsawKind) -> Result<Self, String> {
+        let require_name = |rule_name: &Option<String>, label: &str| {
+            rule_name.clone().ok_or_else(|| {
+                format!("cannot serialize anonymous custom {label} rule; provide a rule_name or register it in a RuleRegistry")
+            })
+        };
         Ok(match kind {
-            JigsawKind::SetMassInv => Self::SetMassInv,
-            JigsawKind::SetRapidityInv { axis } => Self::SetRapidityInv { axis: *axis },
-            JigsawKind::MinMassesSqInv { n_pairs } => Self::MinMassesSqInv { n_pairs: *n_pairs },
-            JigsawKind::ContraBoostInv => Self::ContraBoostInv,
-            JigsawKind::CombinedCBInv { n_cb } => Self::CombinedCBInv { n_cb: *n_cb },
-            JigsawKind::MinMassDiffInv { n_pairs } => Self::MinMassDiffInv { n_pairs: *n_pairs },
-            JigsawKind::MaxProbBreitWignerInv {
-                pole_masses,
-                widths,
-            } => Self::MaxProbBreitWignerInv {
-                pole_masses: pole_masses.clone(),
-                widths: widths.clone(),
+            JigsawKind::CustomInv { rule_name, rule } => Self::CustomInvNamed {
+                rule_name: require_name(rule_name, "invisible")?,
+                n_invisible: rule.0.n_invisible(),
+                n_visible: rule.0.n_visible(),
             },
-            JigsawKind::MinMassesSqComb {
-                n_comb,
-                n_mass,
-                transverse,
-                transverse_axis,
-            } => Self::MinMassesSqComb {
-                n_comb: *n_comb,
-                n_mass: *n_mass,
-                transverse: *transverse,
-                transverse_axis: *transverse_axis,
-            },
-            JigsawKind::MinMassesComb {
-                transverse,
-                transverse_axis,
-            } => Self::MinMassesComb {
-                transverse: *transverse,
-                transverse_axis: *transverse_axis,
-            },
-            JigsawKind::MinMassChi2Comb {
-                n_comb,
-                n_mass,
-                pole_masses,
-                sigmas,
-                transverse,
-                transverse_axis,
-            } => Self::MinMassChi2Comb {
-                n_comb: *n_comb,
-                n_mass: *n_mass,
-                pole_masses: pole_masses.clone(),
-                sigmas: sigmas.clone(),
-                transverse: *transverse,
-                transverse_axis: *transverse_axis,
-            },
-            JigsawKind::MinMassDiffComb {
-                n_comb,
-                n_mass,
-                transverse,
-                transverse_axis,
-            } => Self::MinMassDiffComb {
-                n_comb: *n_comb,
-                n_mass: *n_mass,
-                transverse: *transverse,
-                transverse_axis: *transverse_axis,
-            },
-            JigsawKind::MaxProbBreitWignerComb {
-                n_comb,
-                n_mass,
-                pole_masses,
-                widths,
-                transverse,
-                transverse_axis,
-            } => Self::MaxProbBreitWignerComb {
-                n_comb: *n_comb,
-                n_mass: *n_mass,
-                pole_masses: pole_masses.clone(),
-                widths: widths.clone(),
-                transverse: *transverse,
-                transverse_axis: *transverse_axis,
-            },
-            JigsawKind::CustomInv { rule_name, rule } => {
-                let name = rule_name.as_deref().ok_or_else(|| {
-                    "cannot serialize anonymous custom invisible rule; provide a rule_name or register it in a RuleRegistry".to_owned()
-                })?;
-                Self::CustomInvNamed {
-                    rule_name: name.to_owned(),
-                    n_invisible: rule.0.n_invisible(),
-                    n_visible: rule.0.n_visible(),
-                }
-            }
             JigsawKind::CustomComb {
                 rule_name,
                 rule,
                 transverse,
                 transverse_axis,
-            } => {
-                let name = rule_name.as_deref().ok_or_else(|| {
-                    "cannot serialize anonymous custom combinatoric rule; provide a rule_name or register it in a RuleRegistry".to_owned()
-                })?;
-                Self::CustomCombNamed {
-                    rule_name: name.to_owned(),
-                    n_partitions: rule.0.n_partitions(),
-                    n_objects: rule.0.n_objects(),
-                    transverse: *transverse,
-                    transverse_axis: *transverse_axis,
-                }
-            }
+            } => Self::CustomCombNamed {
+                rule_name: require_name(rule_name, "combinatoric")?,
+                n_partitions: rule.0.n_partitions(),
+                n_objects: rule.0.n_objects(),
+                transverse: *transverse,
+                transverse_axis: *transverse_axis,
+            },
+            built_in => convert_built_in_kind!(built_in.clone(), JigsawKind => JigsawKindWire),
         })
     }
 
+    /// Resolves named custom rules through `registry`.
     pub(crate) fn into_kind(self, registry: Option<&RuleRegistry>) -> Result<JigsawKind, RjrError> {
         Ok(match self {
-            Self::SetMassInv => JigsawKind::SetMassInv,
-            Self::SetRapidityInv { axis } => JigsawKind::SetRapidityInv { axis },
-            Self::MinMassesSqInv { n_pairs } => JigsawKind::MinMassesSqInv { n_pairs },
-            Self::ContraBoostInv => JigsawKind::ContraBoostInv,
-            Self::CombinedCBInv { n_cb } => JigsawKind::CombinedCBInv { n_cb },
-            Self::MinMassDiffInv { n_pairs } => JigsawKind::MinMassDiffInv { n_pairs },
-            Self::MaxProbBreitWignerInv {
-                pole_masses,
-                widths,
-            } => JigsawKind::MaxProbBreitWignerInv {
-                pole_masses,
-                widths,
-            },
-            Self::MinMassesSqComb {
-                n_comb,
-                n_mass,
-                transverse,
-                transverse_axis,
-            } => JigsawKind::MinMassesSqComb {
-                n_comb,
-                n_mass,
-                transverse,
-                transverse_axis,
-            },
-            Self::MinMassesComb {
-                transverse,
-                transverse_axis,
-            } => JigsawKind::MinMassesComb {
-                transverse,
-                transverse_axis,
-            },
-            Self::MinMassChi2Comb {
-                n_comb,
-                n_mass,
-                pole_masses,
-                sigmas,
-                transverse,
-                transverse_axis,
-            } => JigsawKind::MinMassChi2Comb {
-                n_comb,
-                n_mass,
-                pole_masses,
-                sigmas,
-                transverse,
-                transverse_axis,
-            },
-            Self::MinMassDiffComb {
-                n_comb,
-                n_mass,
-                transverse,
-                transverse_axis,
-            } => JigsawKind::MinMassDiffComb {
-                n_comb,
-                n_mass,
-                transverse,
-                transverse_axis,
-            },
-            Self::MaxProbBreitWignerComb {
-                n_comb,
-                n_mass,
-                pole_masses,
-                widths,
-                transverse,
-                transverse_axis,
-            } => JigsawKind::MaxProbBreitWignerComb {
-                n_comb,
-                n_mass,
-                pole_masses,
-                widths,
-                transverse,
-                transverse_axis,
-            },
             Self::CustomInvNamed {
                 rule_name,
                 n_invisible,
                 n_visible,
             } => {
-                let reg = registry.ok_or_else(|| RjrError::InvalidConfiguration {
-                    message: format!(
-                        "custom invisible rule '{rule_name}' requires a RuleRegistry; use LabTree::from_json_str_with_registry"
-                    ),
-                })?;
-                let rule = reg
-                    .get_invisible(&rule_name)
-                    .ok_or_else(|| RjrError::InvalidConfiguration {
-                        message: format!(
-                            "custom invisible rule '{rule_name}' is not registered in RuleRegistry"
-                        ),
-                    })?
-                    .clone();
-                if rule.0.n_invisible() != n_invisible || rule.0.n_visible() != n_visible {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "registered invisible rule '{rule_name}' has slots ({}, {}), expected ({n_invisible}, {n_visible})",
-                            rule.0.n_invisible(),
-                            rule.0.n_visible()
-                        ),
-                    });
-                }
+                let rule = registered_rule("invisible", &rule_name, registry, |r| &r.invisible)?;
+                check_registered_slots(
+                    "invisible",
+                    &rule_name,
+                    (rule.0.n_invisible(), rule.0.n_visible()),
+                    (n_invisible, n_visible),
+                )?;
                 JigsawKind::CustomInv {
                     rule_name: Some(rule_name),
                     rule,
@@ -524,28 +388,14 @@ impl JigsawKindWire {
                 transverse,
                 transverse_axis,
             } => {
-                let reg = registry.ok_or_else(|| RjrError::InvalidConfiguration {
-                    message: format!(
-                        "custom combinatoric rule '{rule_name}' requires a RuleRegistry; use LabTree::from_json_str_with_registry"
-                    ),
-                })?;
-                let rule = reg
-                    .get_combinatoric(&rule_name)
-                    .ok_or_else(|| RjrError::InvalidConfiguration {
-                        message: format!(
-                            "custom combinatoric rule '{rule_name}' is not registered in RuleRegistry"
-                        ),
-                    })?
-                    .clone();
-                if rule.0.n_partitions() != n_partitions || rule.0.n_objects() != n_objects {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "registered combinatoric rule '{rule_name}' has slots ({}, {}), expected ({n_partitions}, {n_objects})",
-                            rule.0.n_partitions(),
-                            rule.0.n_objects()
-                        ),
-                    });
-                }
+                let rule =
+                    registered_rule("combinatoric", &rule_name, registry, |r| &r.combinatoric)?;
+                check_registered_slots(
+                    "combinatoric",
+                    &rule_name,
+                    (rule.0.n_partitions(), rule.0.n_objects()),
+                    (n_partitions, n_objects),
+                )?;
                 JigsawKind::CustomComb {
                     rule_name: Some(rule_name),
                     rule,
@@ -553,8 +403,43 @@ impl JigsawKindWire {
                     transverse_axis,
                 }
             }
+            built_in => convert_built_in_kind!(built_in, JigsawKindWire => JigsawKind),
         })
     }
+}
+
+#[cfg(feature = "serde")]
+fn registered_rule<R: Clone>(
+    label: &str,
+    rule_name: &str,
+    registry: Option<&RuleRegistry>,
+    rules: impl Fn(&RuleRegistry) -> &BTreeMap<String, R>,
+) -> Result<R, RjrError> {
+    let registry = registry.ok_or_else(|| {
+        invalid_config(format!(
+            "custom {label} rule '{rule_name}' requires a RuleRegistry; use LabTree::from_json_str_with_registry"
+        ))
+    })?;
+    rules(registry).get(rule_name).cloned().ok_or_else(|| {
+        invalid_config(format!(
+            "custom {label} rule '{rule_name}' is not registered in RuleRegistry"
+        ))
+    })
+}
+
+#[cfg(feature = "serde")]
+fn check_registered_slots(
+    label: &str,
+    rule_name: &str,
+    found: (usize, usize),
+    expected: (usize, usize),
+) -> Result<(), RjrError> {
+    if found != expected {
+        return Err(invalid_config(format!(
+            "registered {label} rule '{rule_name}' has slots {found:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "serde")]
@@ -793,9 +678,7 @@ impl InvisibleRuleContext<'_> {
     /// Parent invisible state four-vector (`GetParentState().GetFourVector()`).
     #[inline]
     pub fn parent(&self) -> FourVector {
-        self.j
-            .parent_state
-            .map_or(FourVector::ZERO, |s| self.store.four_vector(s))
+        self.store.four_vector(self.j.parent())
     }
 
     /// Number of invisible child states produced by this jigsaw.
@@ -814,63 +697,51 @@ impl InvisibleRuleContext<'_> {
     /// (`GetDependancyStates(slot).GetFourVector()`), or `None` if `slot >= n_visible()`.
     #[inline]
     pub fn visible(&self, slot: usize) -> Option<FourVector> {
-        if slot >= self.j.n_vis_slots() {
-            return None;
-        }
-        Some(self.store.sum_four_vectors(&self.j.dep_states[slot]))
+        let states = self.visible_states(slot)?;
+        Some(self.store.sum_four_vectors(states))
     }
 
     /// Individual dependency state four-vectors making up visible slot `slot`,
     /// or `None` if `slot >= n_visible()`.
     #[inline]
     pub fn visible_parts(&self, slot: usize) -> Option<impl Iterator<Item = FourVector> + '_> {
-        if slot >= self.j.n_vis_slots() {
-            return None;
-        }
-        Some(
-            self.j.dep_states[slot]
-                .iter()
-                .map(|&sid| self.store.four_vector(sid)),
-        )
+        let states = self.visible_states(slot)?;
+        Some(states.iter().map(|&sid| self.store.four_vector(sid)))
     }
 
     /// Summed four-vector of mass-frame slot `slot`
     /// (`GetDependancyStates(Nvis + slot).GetFourVector()`), or `None` if `slot >= n_visible()`.
     #[inline]
     pub fn mass_frames(&self, slot: usize) -> Option<FourVector> {
-        let n_vis = self.j.n_vis_slots();
-        if slot >= n_vis {
-            return None;
-        }
-        Some(
-            self.store
-                .sum_four_vectors(&self.j.dep_states[n_vis + slot]),
-        )
+        let states = self.mass_frame_states(slot)?;
+        Some(self.store.sum_four_vectors(states))
     }
 
     /// Individual dependency state four-vectors making up mass-frame slot `slot`,
     /// or `None` if `slot >= n_visible()`.
     #[inline]
     pub fn mass_frame_parts(&self, slot: usize) -> Option<impl Iterator<Item = FourVector> + '_> {
-        let n_vis = self.j.n_vis_slots();
-        if slot >= n_vis {
-            return None;
-        }
-        Some(
-            self.j.dep_states[n_vis + slot]
-                .iter()
-                .map(|&sid| self.store.four_vector(sid)),
-        )
+        let states = self.mass_frame_states(slot)?;
+        Some(states.iter().map(|&sid| self.store.four_vector(sid)))
     }
 
     /// Downstream minimum mass of invisible child `i` (`GetChildState(i).GetMinimumMass()`),
     /// or `None` if `i >= n_children()`.
     #[inline]
     pub fn child_minimum_mass(&self, i: usize) -> Option<f64> {
-        self.j
-            .child_states
-            .get(i)
-            .map(|&csid| state_minimum_mass(csid, self.frames, self.jigsaws, self.store))
+        (i < self.n_children()).then(|| self.child_state_minimum_mass(i))
+    }
+
+    /// The first `n_visible()` dependency slots hold the visible states...
+    fn visible_states(&self, slot: usize) -> Option<&[StateId]> {
+        let (visible, _) = self.j.dep_states.split_at(self.n_visible());
+        visible.get(slot).map(Vec::as_slice)
+    }
+
+    /// ... and the second half the mass-frame states.
+    fn mass_frame_states(&self, slot: usize) -> Option<&[StateId]> {
+        let (_, mass_frames) = self.j.dep_states.split_at(self.n_visible());
+        mass_frames.get(slot).map(Vec::as_slice)
     }
 }
 
@@ -1006,14 +877,7 @@ impl CombinatoricRuleContext<'_> {
 pub struct CombinatoricSolveContext<'a> {
     pub(super) j: &'a Jigsaw,
     pub(super) input_states: &'a [StateId],
-    pub(super) frames: &'a [FrameSpec],
-    pub(super) jigsaws: &'a [Jigsaw],
-    pub(super) store: &'a mut StateStore,
-    pub(super) overrides: &'a [JigsawOverride],
-    pub(super) max_trials: usize,
-    pub(super) scratch: &'a mut JigsawExecScratch,
-    pub(super) depth: usize,
-    pub(super) last_nested_error: Option<RjrError>,
+    pub(super) exec: Executor<'a>,
 }
 
 impl CombinatoricSolveContext<'_> {
@@ -1039,7 +903,7 @@ impl CombinatoricSolveContext<'_> {
     #[inline]
     pub fn input_elements(&self) -> impl ExactSizeIterator<Item = CombinatoricObject> + '_ {
         self.input_states.iter().map(|&sid| {
-            let st = self.store.get(sid);
+            let st = self.exec.store.get(sid);
             CombinatoricObject {
                 p: st.p,
                 charge: st.charge,
@@ -1053,7 +917,7 @@ impl CombinatoricSolveContext<'_> {
     pub fn input_four_vector(&self, idx: usize) -> Option<FourVector> {
         self.input_states
             .get(idx)
-            .map(|&sid| self.store.four_vector(sid))
+            .map(|&sid| self.exec.store.four_vector(sid))
     }
 
     /// Charge of input object `idx`, or `None` if out of range.
@@ -1061,7 +925,7 @@ impl CombinatoricSolveContext<'_> {
     pub fn input_charge(&self, idx: usize) -> Option<Charge> {
         self.input_states
             .get(idx)
-            .map(|&sid| self.store.charge(sid))
+            .map(|&sid| self.exec.store.charge(sid))
     }
 
     /// Tag bitmask of input object `idx`, or `None` if out of range.
@@ -1069,7 +933,7 @@ impl CombinatoricSolveContext<'_> {
     pub fn input_tags(&self, idx: usize) -> Option<u64> {
         self.input_states
             .get(idx)
-            .map(|&sid| self.store.get(sid).tags)
+            .map(|&sid| self.exec.store.get(sid).tags)
     }
 
     /// Multiplicity constraints per output partition.
@@ -1132,52 +996,22 @@ impl CombinatoricSolveContext<'_> {
     pub fn try_assignment(&mut self, assignments: &[usize]) -> Result<bool, RjrError> {
         let n_comb = self.j.n_children();
         if assignments.len() != self.input_states.len() {
-            return Err(RjrError::InvalidInput {
-                message: format!(
-                    "jigsaw '{}' custom assignment length {} != input count {}",
-                    self.j.name,
-                    assignments.len(),
-                    self.input_states.len()
-                ),
-            });
+            return Err(invalid_input(format!(
+                "jigsaw '{}' custom assignment length {} != input count {}",
+                self.j.name,
+                assignments.len(),
+                self.input_states.len()
+            )));
         }
-        for (idx, &part) in assignments.iter().enumerate() {
-            if part >= n_comb {
-                return Err(RjrError::InvalidInput {
-                    message: format!(
-                        "jigsaw '{}' custom assignment[{idx}] = {part} >= n_partitions ({n_comb})",
-                        self.j.name
-                    ),
-                });
-            }
+        if let Some(idx) = assignments.iter().position(|&part| part >= n_comb) {
+            return Err(invalid_input(format!(
+                "jigsaw '{}' custom assignment[{idx}] = {} >= n_partitions ({n_comb})",
+                self.j.name, assignments[idx]
+            )));
         }
-        apply_assignments(self.j, self.input_states, assignments, self.store);
-        if !validate_child_constraints(self.j, self.store) {
-            return Ok(false);
-        }
-        for &nested in &self.j.execute_jigsaws {
-            match execute_jigsaw(
-                nested,
-                self.frames,
-                self.jigsaws,
-                self.store,
-                self.overrides,
-                None,
-                false,
-                self.max_trials,
-                self.scratch,
-                self.depth + 1,
-                None,
-            ) {
-                Ok(()) => {}
-                Err(e @ (RjrError::InvalidInput { .. } | RjrError::InvalidOverride { .. })) => {
-                    self.last_nested_error = Some(e);
-                    return Ok(false);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(validate_object_constraints(self.j, self.store))
+        let parts = assignments.iter().copied();
+        apply_assignments(self.j, self.input_states, parts, self.exec.store);
+        self.exec.trial_is_viable(self.j, 0, &mut None)
     }
 
     /// Returns a read-only [`CombinatoricRuleContext`] reflecting the most recent
@@ -1186,7 +1020,7 @@ impl CombinatoricSolveContext<'_> {
     pub fn rule_context(&self) -> CombinatoricRuleContext<'_> {
         CombinatoricRuleContext {
             j: self.j,
-            store: self.store,
+            store: self.exec.store,
         }
     }
 
@@ -1383,8 +1217,8 @@ impl Jigsaw {
     pub fn new(id: JigsawId, name: impl Into<String>, group: GroupId, kind: JigsawKind) -> Self {
         let name = name.into();
         let title = name.clone();
-        let n_child = kind_n_children(&kind);
-        let n_deps = kind_n_dep_slots(&kind);
+        let n_child = kind.n_children();
+        let n_deps = kind.n_dep_slots();
         Self {
             id,
             name,
@@ -1412,12 +1246,19 @@ impl Jigsaw {
 
     #[inline]
     pub fn is_invisible(&self) -> bool {
-        kind_is_invisible(&self.kind)
+        !self.is_combinatoric()
     }
 
     #[inline]
     pub fn is_combinatoric(&self) -> bool {
-        !self.is_invisible()
+        self.kind.transverse_mode().is_some()
+    }
+
+    /// State split by this jigsaw, wired by `TreeBuilder::build`.
+    #[inline]
+    pub fn parent(&self) -> StateId {
+        self.parent_state
+            .expect("every jigsaw of a built tree has a parent state")
     }
 
     #[inline]
@@ -1439,19 +1280,14 @@ impl Jigsaw {
         }
     }
 
+    /// Whether the minimum mass reads the mass-frame slots
+    /// (`InvisibleJigsaw::m_InvMassDependancy`).
     #[inline]
     pub fn has_inv_mass_dependency(&self) -> bool {
         match &self.kind {
+            JigsawKind::SetMassInv => false,
             JigsawKind::CustomInv { rule, .. } => rule.0.uses_mass_frames(),
-            kind => matches!(
-                kind,
-                JigsawKind::SetRapidityInv { .. }
-                    | JigsawKind::MinMassesSqInv { .. }
-                    | JigsawKind::ContraBoostInv
-                    | JigsawKind::CombinedCBInv { .. }
-                    | JigsawKind::MinMassDiffInv { .. }
-                    | JigsawKind::MaxProbBreitWignerInv { .. }
-            ),
+            _ => self.is_invisible(),
         }
     }
 
@@ -1497,352 +1333,301 @@ impl Jigsaw {
         out
     }
 
+    /// Whether all required slots are filled and the child slots are disjoint.
     pub fn is_sound_body(&self) -> bool {
-        let n_child = self.child_frames.len();
-        if n_child == 0 {
-            return false;
-        }
-        for i in 0..n_child {
-            if self.child_frames[i].is_empty() {
-                return false;
-            }
-            for j in (i + 1)..n_child {
-                if self.child_frames[i]
-                    .iter()
-                    .any(|f| self.child_frames[j].contains(f))
-                {
-                    return false;
-                }
-            }
-        }
-        if self.is_invisible() {
-            let n_vis = self.n_vis_slots();
-            for slot in self.dep_frames.iter().take(n_vis) {
-                if slot.is_empty() {
-                    return false;
-                }
-            }
-        } else {
-            for slot in &self.dep_frames {
-                if slot.is_empty() {
-                    return false;
-                }
-            }
-        }
-        true
+        let n_child_frames: usize = self.child_frames.iter().map(Vec::len).sum();
+        !self.child_frames.is_empty()
+            && self.child_frames.iter().all(|slot| !slot.is_empty())
+            && n_child_frames == self.parent_frames().len()
+            && self.dep_frames[..self.n_vis_slots()]
+                .iter()
+                .all(|slot| !slot.is_empty())
     }
 
     pub fn can_resolve(&self, target_frames: &[FrameId]) -> bool {
-        if !self.is_sound_body() {
-            return false;
-        }
-        frame_set_equal(&self.parent_frames(), target_frames)
+        self.is_sound_body() && frame_set_equal(&self.parent_frames(), target_frames)
     }
 
     #[inline]
     pub fn is_transverse(&self) -> bool {
-        match self.kind {
-            JigsawKind::MinMassesSqComb { transverse, .. }
-            | JigsawKind::MinMassesComb { transverse, .. }
-            | JigsawKind::MinMassChi2Comb { transverse, .. }
-            | JigsawKind::MinMassDiffComb { transverse, .. }
-            | JigsawKind::MaxProbBreitWignerComb { transverse, .. }
-            | JigsawKind::CustomComb { transverse, .. } => transverse,
-            _ => false,
-        }
+        self.kind
+            .transverse_mode()
+            .is_some_and(|(transverse, _)| transverse)
     }
 
     #[inline]
     pub fn transverse_axis(&self) -> Vec3 {
-        match self.kind {
-            JigsawKind::MinMassesSqComb {
-                transverse_axis, ..
-            }
-            | JigsawKind::MinMassesComb {
-                transverse_axis, ..
-            }
-            | JigsawKind::MinMassChi2Comb {
-                transverse_axis, ..
-            }
-            | JigsawKind::MinMassDiffComb {
-                transverse_axis, ..
-            }
-            | JigsawKind::MaxProbBreitWignerComb {
-                transverse_axis, ..
-            }
-            | JigsawKind::CustomComb {
-                transverse_axis, ..
-            } => transverse_axis,
-            _ => Vec3::Z_AXIS,
-        }
+        self.kind
+            .transverse_mode()
+            .map_or(Vec3::Z_AXIS, |(_, axis)| axis)
     }
 }
 
-pub(crate) fn kind_is_invisible(kind: &JigsawKind) -> bool {
-    matches!(
-        kind,
-        JigsawKind::SetMassInv
-            | JigsawKind::SetRapidityInv { .. }
-            | JigsawKind::MinMassesSqInv { .. }
-            | JigsawKind::ContraBoostInv
-            | JigsawKind::CombinedCBInv { .. }
-            | JigsawKind::MinMassDiffInv { .. }
-            | JigsawKind::MaxProbBreitWignerInv { .. }
-            | JigsawKind::CustomInv { .. }
-    )
-}
-
-pub(crate) fn kind_n_children(kind: &JigsawKind) -> usize {
-    match kind {
-        JigsawKind::SetMassInv | JigsawKind::SetRapidityInv { .. } => 1,
-        JigsawKind::MinMassesSqInv { n_pairs } | JigsawKind::MinMassDiffInv { n_pairs } => *n_pairs,
-        JigsawKind::MaxProbBreitWignerInv { pole_masses, .. } => pole_masses.len(),
-        JigsawKind::ContraBoostInv | JigsawKind::MinMassesComb { .. } => 2,
-        JigsawKind::CombinedCBInv { n_cb } => 2 * n_cb,
-        JigsawKind::MinMassesSqComb { n_comb, .. }
-        | JigsawKind::MinMassChi2Comb { n_comb, .. }
-        | JigsawKind::MinMassDiffComb { n_comb, .. }
-        | JigsawKind::MaxProbBreitWignerComb { n_comb, .. } => *n_comb,
-        JigsawKind::CustomInv { rule, .. } => rule.0.n_invisible(),
-        JigsawKind::CustomComb { rule, .. } => rule.0.n_partitions(),
+impl JigsawKind {
+    /// `(transverse, transverse_axis)` of the combinatoric kinds, `None` for the
+    /// invisible ones.
+    pub(crate) fn transverse_mode(&self) -> Option<(bool, Vec3)> {
+        match self {
+            Self::MinMassesSqComb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::MinMassesComb {
+                transverse,
+                transverse_axis,
+            }
+            | Self::MinMassChi2Comb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::MinMassDiffComb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::MaxProbBreitWignerComb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::CustomComb {
+                transverse,
+                transverse_axis,
+                ..
+            } => Some((*transverse, *transverse_axis)),
+            _ => None,
+        }
     }
-}
 
-pub(crate) fn kind_n_dep_slots(kind: &JigsawKind) -> usize {
-    match kind {
-        JigsawKind::SetMassInv => 0,
-        JigsawKind::SetRapidityInv { .. } => 2,
-        JigsawKind::MinMassesSqInv { n_pairs } | JigsawKind::MinMassDiffInv { n_pairs } => {
-            2 * n_pairs
+    /// Mutable counterpart of [`Self::transverse_mode`].
+    pub(crate) fn transverse_mode_mut(&mut self) -> Option<(&mut bool, &mut Vec3)> {
+        match self {
+            Self::MinMassesSqComb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::MinMassesComb {
+                transverse,
+                transverse_axis,
+            }
+            | Self::MinMassChi2Comb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::MinMassDiffComb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::MaxProbBreitWignerComb {
+                transverse,
+                transverse_axis,
+                ..
+            }
+            | Self::CustomComb {
+                transverse,
+                transverse_axis,
+                ..
+            } => Some((transverse, transverse_axis)),
+            _ => None,
         }
-        JigsawKind::MaxProbBreitWignerInv { pole_masses, .. } => 2 * pole_masses.len(),
-        JigsawKind::ContraBoostInv => 4,
-        JigsawKind::CombinedCBInv { n_cb } => 4 * n_cb,
-        JigsawKind::MinMassesSqComb { n_mass, .. }
-        | JigsawKind::MinMassChi2Comb { n_mass, .. }
-        | JigsawKind::MinMassDiffComb { n_mass, .. }
-        | JigsawKind::MaxProbBreitWignerComb { n_mass, .. } => *n_mass,
-        JigsawKind::MinMassesComb { .. } => 2,
-        JigsawKind::CustomInv { rule, .. } => 2 * rule.0.n_visible(),
-        JigsawKind::CustomComb { rule, .. } => rule.0.n_objects(),
     }
-}
 
-/// Validates internal parameters of a [`JigsawKind`] (slot bounds, positive sigmas/widths,
-/// finite non-zero axes).
-pub(crate) fn validate_jigsaw_kind(kind: &JigsawKind) -> Result<(), RjrError> {
-    match kind {
-        JigsawKind::SetMassInv | JigsawKind::ContraBoostInv => Ok(()),
-        JigsawKind::SetRapidityInv { axis } => {
-            let mag = axis.mag();
-            if !(mag.is_finite() && mag > 0.0) {
-                return Err(RjrError::InvalidConfiguration {
-                    message: "rapidity axis must be finite and non-zero".to_owned(),
-                });
-            }
-            Ok(())
+    /// Number of child states.
+    pub(crate) fn n_children(&self) -> usize {
+        match self {
+            Self::SetMassInv | Self::SetRapidityInv { .. } => 1,
+            Self::MinMassesSqInv { n_pairs } | Self::MinMassDiffInv { n_pairs } => *n_pairs,
+            Self::MaxProbBreitWignerInv { pole_masses, .. } => pole_masses.len(),
+            Self::ContraBoostInv | Self::MinMassesComb { .. } => 2,
+            Self::CombinedCBInv { n_cb } => 2 * n_cb,
+            Self::MinMassesSqComb { n_comb, .. }
+            | Self::MinMassChi2Comb { n_comb, .. }
+            | Self::MinMassDiffComb { n_comb, .. }
+            | Self::MaxProbBreitWignerComb { n_comb, .. } => *n_comb,
+            Self::CustomInv { rule, .. } => rule.0.n_invisible(),
+            Self::CustomComb { rule, .. } => rule.0.n_partitions(),
         }
-        JigsawKind::MinMassesSqInv { n_pairs } | JigsawKind::MinMassDiffInv { n_pairs } => {
-            if !(2..=MAX_JIGSAW_SLOTS).contains(n_pairs) {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!("n_pairs must be in 2..={MAX_JIGSAW_SLOTS}, got {n_pairs}"),
-                });
-            }
-            Ok(())
+    }
+
+    /// Number of dependency slots: the objects of a combinatoric kind, or the
+    /// visible slots followed by as many mass-frame slots of an invisible kind.
+    pub(crate) fn n_dep_slots(&self) -> usize {
+        match self {
+            Self::SetMassInv => 0,
+            Self::SetRapidityInv { .. } | Self::MinMassesComb { .. } => 2,
+            Self::MinMassesSqInv { .. }
+            | Self::MinMassDiffInv { .. }
+            | Self::MaxProbBreitWignerInv { .. }
+            | Self::ContraBoostInv
+            | Self::CombinedCBInv { .. } => 2 * self.n_children(),
+            Self::MinMassesSqComb { n_mass, .. }
+            | Self::MinMassChi2Comb { n_mass, .. }
+            | Self::MinMassDiffComb { n_mass, .. }
+            | Self::MaxProbBreitWignerComb { n_mass, .. } => *n_mass,
+            Self::CustomInv { rule, .. } => 2 * rule.0.n_visible(),
+            Self::CustomComb { rule, .. } => rule.0.n_objects(),
         }
-        JigsawKind::CombinedCBInv { n_cb } => {
-            let max_cb = MAX_JIGSAW_SLOTS / 2;
-            if !(1..=max_cb).contains(n_cb) {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!("CombinedCBInv n_cb must be in 1..={max_cb}, got {n_cb}"),
-                });
+    }
+
+    /// Validates slot counts, pole masses, resolutions and axes.
+    pub(crate) fn validate(&self) -> Result<(), RjrError> {
+        match self {
+            Self::SetMassInv | Self::ContraBoostInv => {}
+            Self::SetRapidityInv { axis } => check_axis("rapidity", *axis)?,
+            Self::MinMassesSqInv { n_pairs } | Self::MinMassDiffInv { n_pairs } => {
+                if !(2..=MAX_JIGSAW_SLOTS).contains(n_pairs) {
+                    return Err(invalid_config(format!(
+                        "n_pairs must be in 2..={MAX_JIGSAW_SLOTS}, got {n_pairs}"
+                    )));
+                }
             }
-            Ok(())
-        }
-        JigsawKind::MaxProbBreitWignerInv {
-            pole_masses,
-            widths,
-        } => {
-            let n = pole_masses.len();
-            if !(2..=MAX_JIGSAW_SLOTS).contains(&n) {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!(
+            Self::CombinedCBInv { n_cb } => {
+                let max_cb = MAX_JIGSAW_SLOTS / 2;
+                if !(1..=max_cb).contains(n_cb) {
+                    return Err(invalid_config(format!(
+                        "CombinedCBInv n_cb must be in 1..={max_cb}, got {n_cb}"
+                    )));
+                }
+            }
+            Self::MaxProbBreitWignerInv {
+                pole_masses,
+                widths,
+            } => {
+                let n = pole_masses.len();
+                if !(2..=MAX_JIGSAW_SLOTS).contains(&n) {
+                    return Err(invalid_config(format!(
                         "MaxProbBreitWignerInv requires 2..={MAX_JIGSAW_SLOTS} slots, got {n}"
-                    ),
-                });
-            }
-            if widths.len() != n {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!(
+                    )));
+                }
+                if widths.len() != n {
+                    return Err(invalid_config(format!(
                         "MaxProbBreitWignerInv pole_masses len ({n}) != widths len ({})",
                         widths.len()
-                    ),
-                });
-            }
-            for (i, (&m, &w)) in pole_masses.iter().zip(widths).enumerate() {
-                if !m.is_finite() || m < 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "MaxProbBreitWignerInv pole_masses[{i}] must be finite and >= 0, got {m}"
-                        ),
-                    });
+                    )));
                 }
-                if !w.is_finite() || w <= 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "MaxProbBreitWignerInv widths[{i}] must be finite and > 0, got {w}"
-                        ),
-                    });
-                }
+                check_targets("MaxProbBreitWignerInv", pole_masses, "widths", widths)?;
             }
-            Ok(())
-        }
-        JigsawKind::MinMassesSqComb {
-            n_comb,
-            n_mass,
-            transverse,
-            transverse_axis,
-        } => {
-            validate_comb_slots(*n_comb, *n_mass, 1, "MinMassesSqComb")?;
-            validate_transverse_axis(*transverse, *transverse_axis)
-        }
-        JigsawKind::MinMassesComb {
-            transverse,
-            transverse_axis,
-        } => validate_transverse_axis(*transverse, *transverse_axis),
-        JigsawKind::MinMassChi2Comb {
-            n_comb,
-            n_mass,
-            pole_masses,
-            sigmas,
-            transverse,
-            transverse_axis,
-        } => {
-            validate_comb_slots(*n_comb, *n_mass, 1, "MinMassChi2Comb")?;
-            if pole_masses.len() != *n_mass || sigmas.len() != *n_mass {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!(
-                        "MinMassChi2Comb pole_masses ({}) and sigmas ({}) must match n_mass ({n_mass})",
-                        pole_masses.len(),
-                        sigmas.len()
-                    ),
-                });
+            Self::MinMassesSqComb { n_comb, n_mass, .. } => {
+                check_comb_slots("MinMassesSqComb", *n_comb, *n_mass, 1)?;
             }
-            for (i, (&m, &s)) in pole_masses.iter().zip(sigmas).enumerate() {
-                if !m.is_finite() || m < 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "MinMassChi2Comb pole_masses[{i}] must be finite and >= 0, got {m}"
-                        ),
-                    });
-                }
-                if !s.is_finite() || s <= 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "MinMassChi2Comb sigmas[{i}] must be finite and > 0, got {s}"
-                        ),
-                    });
-                }
+            Self::MinMassesComb { .. } => {}
+            Self::MinMassChi2Comb {
+                n_comb,
+                n_mass,
+                pole_masses,
+                sigmas,
+                ..
+            } => {
+                check_comb_slots("MinMassChi2Comb", *n_comb, *n_mass, 1)?;
+                check_target_counts("MinMassChi2Comb", *n_mass, pole_masses, "sigmas", sigmas)?;
+                check_targets("MinMassChi2Comb", pole_masses, "sigmas", sigmas)?;
             }
-            validate_transverse_axis(*transverse, *transverse_axis)
-        }
-        JigsawKind::MinMassDiffComb {
-            n_comb,
-            n_mass,
-            transverse,
-            transverse_axis,
-        } => {
-            validate_comb_slots(*n_comb, *n_mass, 2, "MinMassDiffComb")?;
-            validate_transverse_axis(*transverse, *transverse_axis)
-        }
-        JigsawKind::MaxProbBreitWignerComb {
-            n_comb,
-            n_mass,
-            pole_masses,
-            widths,
-            transverse,
-            transverse_axis,
-        } => {
-            validate_comb_slots(*n_comb, *n_mass, 1, "MaxProbBreitWignerComb")?;
-            if pole_masses.len() != *n_mass || widths.len() != *n_mass {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!(
-                        "MaxProbBreitWignerComb pole_masses ({}) and widths ({}) must match n_mass ({n_mass})",
-                        pole_masses.len(),
-                        widths.len()
-                    ),
-                });
+            Self::MinMassDiffComb { n_comb, n_mass, .. } => {
+                check_comb_slots("MinMassDiffComb", *n_comb, *n_mass, 2)?;
             }
-            for (i, (&m, &w)) in pole_masses.iter().zip(widths).enumerate() {
-                if !m.is_finite() || m < 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "MaxProbBreitWignerComb pole_masses[{i}] must be finite and >= 0, got {m}"
-                        ),
-                    });
-                }
-                if !w.is_finite() || w <= 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "MaxProbBreitWignerComb widths[{i}] must be finite and > 0, got {w}"
-                        ),
-                    });
-                }
+            Self::MaxProbBreitWignerComb {
+                n_comb,
+                n_mass,
+                pole_masses,
+                widths,
+                ..
+            } => {
+                let label = "MaxProbBreitWignerComb";
+                check_comb_slots(label, *n_comb, *n_mass, 1)?;
+                check_target_counts(label, *n_mass, pole_masses, "widths", widths)?;
+                check_targets(label, pole_masses, "widths", widths)?;
             }
-            validate_transverse_axis(*transverse, *transverse_axis)
-        }
-        JigsawKind::CustomInv { rule, .. } => {
-            let n_inv = rule.0.n_invisible();
-            let n_vis = rule.0.n_visible();
-            if n_inv == 0 || n_inv > MAX_JIGSAW_SLOTS || n_vis > MAX_JIGSAW_SLOTS {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!(
+            Self::CustomInv { rule, .. } => {
+                let n_inv = rule.0.n_invisible();
+                let n_vis = rule.0.n_visible();
+                if !(1..=MAX_JIGSAW_SLOTS).contains(&n_inv) || n_vis > MAX_JIGSAW_SLOTS {
+                    return Err(invalid_config(format!(
                         "custom invisible rule slots (n_invisible={n_inv}, n_visible={n_vis}) out of range (1..={MAX_JIGSAW_SLOTS}, 0..={MAX_JIGSAW_SLOTS})"
-                    ),
-                });
+                    )));
+                }
             }
-            Ok(())
+            Self::CustomComb { rule, .. } => {
+                check_comb_slots("CustomComb", rule.0.n_partitions(), rule.0.n_objects(), 1)?;
+            }
         }
-        JigsawKind::CustomComb {
-            rule,
-            transverse,
-            transverse_axis,
-            ..
-        } => {
-            validate_comb_slots(rule.0.n_partitions(), rule.0.n_objects(), 1, "CustomComb")?;
-            validate_transverse_axis(*transverse, *transverse_axis)
+        if let Some((true, axis)) = self.transverse_mode() {
+            check_axis("transverse projection", axis)?;
         }
+        Ok(())
     }
 }
 
-fn validate_comb_slots(
-    n_comb: usize,
-    n_mass: usize,
-    min_mass: usize,
-    label: &str,
-) -> Result<(), RjrError> {
-    if !(2..=MAX_JIGSAW_SLOTS).contains(&n_comb) {
-        return Err(RjrError::InvalidConfiguration {
-            message: format!("{label} requires n_comb in 2..={MAX_JIGSAW_SLOTS}, got {n_comb}"),
-        });
-    }
-    if !(min_mass..=MAX_JIGSAW_SLOTS).contains(&n_mass) {
-        return Err(RjrError::InvalidConfiguration {
-            message: format!(
-                "{label} requires n_mass in {min_mass}..={MAX_JIGSAW_SLOTS}, got {n_mass}"
-            ),
-        });
+/// Checks that `axis` defines a direction.
+pub(crate) fn check_axis(label: &str, axis: Vec3) -> Result<(), RjrError> {
+    let mag = axis.mag();
+    if !(mag.is_finite() && mag > 0.0) {
+        return Err(invalid_config(format!(
+            "{label} axis must be finite and non-zero"
+        )));
     }
     Ok(())
 }
 
-fn validate_transverse_axis(transverse: bool, axis: Vec3) -> Result<(), RjrError> {
-    if transverse {
-        let mag = axis.mag();
-        if !(mag.is_finite() && mag > 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: "transverse projection axis must be finite and non-zero".to_owned(),
-            });
+fn check_comb_slots(
+    label: &str,
+    n_comb: usize,
+    n_mass: usize,
+    min_mass: usize,
+) -> Result<(), RjrError> {
+    if !(2..=MAX_JIGSAW_SLOTS).contains(&n_comb) {
+        return Err(invalid_config(format!(
+            "{label} requires n_comb in 2..={MAX_JIGSAW_SLOTS}, got {n_comb}"
+        )));
+    }
+    if !(min_mass..=MAX_JIGSAW_SLOTS).contains(&n_mass) {
+        return Err(invalid_config(format!(
+            "{label} requires n_mass in {min_mass}..={MAX_JIGSAW_SLOTS}, got {n_mass}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that a combinatoric kind has one pole mass and one resolution
+/// (`widths` or `sigmas`) per mass slot.
+fn check_target_counts(
+    label: &str,
+    n_mass: usize,
+    pole_masses: &[f64],
+    resolution_name: &str,
+    resolutions: &[f64],
+) -> Result<(), RjrError> {
+    if pole_masses.len() != n_mass || resolutions.len() != n_mass {
+        return Err(invalid_config(format!(
+            "{label} pole_masses ({}) and {resolution_name} ({}) must match n_mass ({n_mass})",
+            pole_masses.len(),
+            resolutions.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the values of all pole masses (`>= 0`) and resolutions (`> 0`).
+fn check_targets(
+    label: &str,
+    pole_masses: &[f64],
+    resolution_name: &str,
+    resolutions: &[f64],
+) -> Result<(), RjrError> {
+    for (i, (&m, &r)) in pole_masses.iter().zip(resolutions).enumerate() {
+        if !m.is_finite() || m < 0.0 {
+            return Err(invalid_config(format!(
+                "{label} pole_masses[{i}] must be finite and >= 0, got {m}"
+            )));
+        }
+        if !r.is_finite() || r <= 0.0 {
+            return Err(invalid_config(format!(
+                "{label} {resolution_name}[{i}] must be finite and > 0, got {r}"
+            )));
         }
     }
     Ok(())
