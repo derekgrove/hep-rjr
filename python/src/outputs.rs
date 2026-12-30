@@ -25,6 +25,8 @@ trait Column: Sized {
     fn push(&mut self, field: &Self::Field);
     /// Appends the entry of an event without a solution.
     fn push_invalid(&mut self);
+    /// Appends the entries of the events that follow.
+    fn append(&mut self, later: Self);
     fn into_py(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>>;
 }
 
@@ -81,6 +83,10 @@ impl<T: Scalar> Column for Vec<T> {
         self.push(T::INVALID);
     }
 
+    fn append(&mut self, later: Self) {
+        self.extend(later);
+    }
+
     fn into_py(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         Ok(self.into_pyarray(py).into_any())
     }
@@ -113,6 +119,13 @@ impl Column for JaggedIndices {
     #[inline]
     fn push_invalid(&mut self) {
         self.offsets.push(self.values.len() as i64);
+    }
+
+    fn append(&mut self, later: Self) {
+        let start = self.values.len() as i64;
+        self.offsets
+            .extend(later.offsets[1..].iter().map(|offset| start + offset));
+        self.values.extend(later.values);
     }
 
     fn into_py(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
@@ -218,6 +231,11 @@ macro_rules! isr_output {
             fn push_invalid(&mut self) {
                 self.valid.push(false);
                 $($( self.$field.push_invalid(); )+)+
+            }
+
+            fn append(&mut self, later: Self) {
+                Column::append(&mut self.valid, later.valid);
+                $($( Column::append(&mut self.$field, later.$field); )+)+
             }
         }
     };

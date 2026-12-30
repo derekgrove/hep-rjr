@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use hep_rjr::isr::jets_leps_isr::{EventInputRef, JetsLepsIsrSolver, DEFAULT_MAX_TRIALS};
 use hep_rjr::isr::leps_isr::LepsIsrSolver;
 use hep_rjr::RjrError;
@@ -25,14 +27,16 @@ pub fn parse_on_error(on_error: &str) -> PyResult<bool> {
 /// Struct-of-arrays output of a batch, filled event by event.
 pub trait EventColumns: Send {
     /// Values of one solved event.
-    type Row: Clone + Default + Send;
+    type Row: Default;
 
     fn push(&mut self, row: &Self::Row);
     /// Appends the row of an event without a solution (`valid = False`).
     fn push_invalid(&mut self);
+    /// Appends the rows of the events that follow.
+    fn append(&mut self, later: Self);
 }
 
-/// Solves events `0..n_events` into `columns`, on all Rayon threads if `parallel`.
+/// Solves events `0..n_events`, on all Rayon threads if `parallel`.
 ///
 /// `solve(worker, event, row)` fills `row` and returns `true`, or returns `false` for an event
 /// without a solution. Failing events become invalid rows if `lenient`; otherwise the error of
@@ -41,40 +45,40 @@ pub fn run_batch<W, C: EventColumns>(
     n_events: usize,
     parallel: bool,
     lenient: bool,
-    mut columns: C,
     new_worker: impl Fn() -> W + Sync,
+    new_columns: impl Fn(usize) -> C + Sync,
     solve: impl Fn(&mut W, usize, &mut C::Row) -> Result<bool, RjrError> + Sync,
 ) -> Result<C, RjrError> {
-    let mut push = |event: usize, solved: Result<Option<&C::Row>, RjrError>| {
-        match solved {
-            Ok(Some(row)) => columns.push(row),
-            Err(error) if !lenient => return Err(error.in_event(event)),
-            Ok(None) | Err(_) => columns.push_invalid(),
-        }
-        Ok(())
-    };
-
     let new_state = || (new_worker(), C::Row::default());
-    if parallel {
-        let rows: Vec<Result<Option<C::Row>, RjrError>> = (0..n_events)
-            .into_par_iter()
-            .map_init(new_state, |(worker, row), event| {
-                let solved = solve(worker, event, row)?;
-                Ok(solved.then(|| row.clone()))
-            })
-            .collect();
-        for (event, solved) in rows.into_iter().enumerate() {
-            match solved {
-                Ok(row) => push(event, Ok(row.as_ref()))?,
-                Err(error) => push(event, Err(error))?,
+    let solve_run = |(worker, row): &mut (W, C::Row), events: Range<usize>| {
+        let mut columns = new_columns(events.len());
+        for event in events {
+            match solve(worker, event, row) {
+                Ok(true) => columns.push(row),
+                Err(error) if !lenient => return Err(error.in_event(event)),
+                Ok(false) | Err(_) => columns.push_invalid(),
             }
         }
-    } else {
-        let (mut worker, mut row) = new_state();
-        for event in 0..n_events {
-            let solved = solve(&mut worker, event, &mut row);
-            push(event, solved.map(|solved| solved.then_some(&row)))?;
-        }
+        Ok(columns)
+    };
+    if !parallel {
+        return solve_run(&mut new_state(), 0..n_events);
+    }
+
+    // Solve short runs of events in parallel and join them in event order. Each run stops at its
+    // first error, so the first failing run holds the lowest failing event. Longer runs gain
+    // little for the ISR trees and slow down `LabTree.analyze_batch`.
+    let run_len = (n_events / (4 * rayon::current_num_threads())).clamp(1, 16);
+    let runs: Vec<Result<C, RjrError>> = (0..n_events.div_ceil(run_len))
+        .into_par_iter()
+        .map_init(new_state, |state, run| {
+            let first = run * run_len;
+            solve_run(state, first..(first + run_len).min(n_events))
+        })
+        .collect();
+    let mut columns = new_columns(n_events);
+    for run in runs {
+        columns.append(run?);
     }
     Ok(columns)
 }
@@ -231,8 +235,15 @@ fn solve_isr_batch<'py, S: IsrSolver>(
         };
     let columns = py
         .detach(|| {
-            let columns = S::Columns::with_capacity(n_events);
-            run_batch(n_events, args.parallel, lenient, columns, new_worker, solve)
+            let new_columns = S::Columns::with_capacity;
+            run_batch(
+                n_events,
+                args.parallel,
+                lenient,
+                new_worker,
+                new_columns,
+                solve,
+            )
         })
         .map_err(rjr_err_to_py)?;
     columns.into_py_dict(py)

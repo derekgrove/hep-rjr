@@ -112,6 +112,13 @@ impl EventColumns for ObservableColumns {
             column.push(f64::NAN);
         }
     }
+
+    fn append(&mut self, later: Self) {
+        self.valid.extend(later.valid);
+        for (column, later) in self.values.iter_mut().zip(later.values) {
+            column.extend(later);
+        }
+    }
 }
 
 /// Events of a batch, readable without the GIL.
@@ -452,13 +459,12 @@ impl PyLabTree {
     ) -> PyResult<ObservableColumns> {
         let new_worker = || (self.inner.new_workspace(), EventData::new());
         py.detach(|| {
-            let columns = ObservableColumns::with_capacity(observables.len(), events.n_events());
             run_batch(
                 events.n_events(),
                 parallel,
                 lenient,
-                columns,
                 new_worker,
+                |n_events| ObservableColumns::with_capacity(observables.len(), n_events),
                 |(workspace, buffer), index, row| {
                     let event = events.event(index, buffer);
                     let solved = self.inner.analyze_with(workspace, event)?;
