@@ -3,8 +3,9 @@
 //! JSON, batch error reporting and workspace reuse.
 
 use hep_rjr::engine::{
-    CombinatoricSearchMode, EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext,
-    JigsawId, LabTree, SolvedTree, TreeBuilder,
+    CombinatoricJigsawTrace, CombinatoricObject, CombinatoricSearchMode, EngineTraceOptions,
+    EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext, JigsawId, JigsawOverride,
+    LabTree, SolvedTree, TreeBuilder,
 };
 use hep_rjr::gen::{GenTree, GenTreeBuilder, MomentumSpec, SeededRng};
 use hep_rjr::{FourVector, RjrError, Vec3};
@@ -13,6 +14,7 @@ use hep_rjr::{FourVector, RjrError, Vec3};
 struct TwoBins {
     tree: LabTree,
     group: GroupId,
+    split: JigsawId,
     a: FrameId,
     b: FrameId,
 }
@@ -22,6 +24,16 @@ struct TwoBins {
 fn two_bins(
     constraints: [(usize, bool); 2],
     search_mode: CombinatoricSearchMode,
+) -> Result<TwoBins, RjrError> {
+    two_bins_with(constraints, |builder, split| {
+        builder.set_comb_search_mode(split, search_mode).map(drop)
+    })
+}
+
+/// [`two_bins`] with further settings of the builder and its jigsaw.
+fn two_bins_with(
+    constraints: [(usize, bool); 2],
+    configure: impl FnOnce(&mut TreeBuilder, JigsawId) -> Result<(), RjrError>,
 ) -> Result<TwoBins, RjrError> {
     let mut builder = TreeBuilder::new("LAB");
     let x = builder.add_decay_frame("X", builder.lab_frame())?;
@@ -37,9 +49,15 @@ fn two_bins(
         builder.add_comb_frame(split, frame, slot)?;
         builder.add_object_frame(split, frame, slot)?;
     }
-    builder.set_comb_search_mode(split, search_mode)?;
+    configure(&mut builder, split)?;
     let tree = builder.build()?;
-    Ok(TwoBins { tree, group, a, b })
+    Ok(TwoBins {
+        tree,
+        group,
+        split,
+        a,
+        b,
+    })
 }
 
 impl TwoBins {
@@ -53,6 +71,33 @@ impl TwoBins {
     fn assignment(&self, solved: &SolvedTree) -> [Vec<usize>; 2] {
         [self.a, self.b].map(|frame| solved.frame_elements(self.group, frame).unwrap())
     }
+
+    /// Solves `objects` and returns the trace of the only combinatoric jigsaw too.
+    fn trace(&self, objects: &[FourVector]) -> (SolvedTree, CombinatoricJigsawTrace) {
+        let options = EngineTraceOptions::default();
+        let (solved, mut trace) = self
+            .tree
+            .analyze_traced(&self.event(objects), options)
+            .unwrap();
+        (solved, trace.combinatoric_jigsaws.remove(0))
+    }
+}
+
+const EXHAUSTIVE: CombinatoricSearchMode = CombinatoricSearchMode::Exhaustive;
+
+/// Everything a solved event contains, to the last bit of every number.
+fn fingerprint(solved: &SolvedTree) -> String {
+    format!("{solved:?}")
+}
+
+#[track_caller]
+fn assert_close(a: FourVector, b: FourVector, tolerance: f64) {
+    let d = a - b;
+    let largest = [d.px, d.py, d.pz, d.e]
+        .map(f64::abs)
+        .into_iter()
+        .fold(0.0, f64::max);
+    assert!(largest <= tolerance, "{a:?} != {b:?}");
 }
 
 /// `n` objects of energies up to about `scale`, in random directions.
@@ -213,6 +258,362 @@ fn huge_minimum_counts_cannot_be_met_by_any_event() {
     event.set_combinatoric(group, &objects);
     let message = invalid_input(tree.analyze(&event));
     assert!(message.contains("requires at least"), "{message}");
+}
+
+/// `n` objects can be shared out if they reach the sum of the minimum counts, and
+/// match it exactly if both counts are exclusive.
+#[test]
+fn minimum_counts_decide_which_multiplicities_are_solvable() {
+    let mut rng = SeededRng::new(11);
+    let objects = random_objects(&mut rng, 6, 80.0);
+    let constraints = [
+        [(0, false), (0, false)],
+        [(1, false), (1, false)],
+        [(2, true), (1, false)],
+        [(0, true), (3, false)],
+        [(2, true), (1, true)],
+        [(0, true), (0, true)],
+    ];
+    for [(min_a, exact_a), (min_b, exact_b)] in constraints {
+        for mode in [EXHAUSTIVE, CombinatoricSearchMode::Beam { width: 8 }] {
+            let bins = two_bins([(min_a, exact_a), (min_b, exact_b)], mode).unwrap();
+            let required = min_a + min_b;
+            for n in 0..=objects.len() {
+                let result = bins.tree.analyze(&bins.event(&objects[..n]));
+                if n < required {
+                    let message = invalid_input(result);
+                    let expected = format!("requires at least {required} input objects, got {n}");
+                    assert!(message.contains(&expected), "{message}");
+                    continue;
+                }
+                if exact_a && exact_b && n > required {
+                    let message = invalid_input(result);
+                    let expected = format!("requires exactly {required} input objects, got {n}");
+                    assert!(message.contains(&expected), "{message}");
+                    continue;
+                }
+
+                let solved = result.unwrap();
+                let [in_a, in_b] = bins.assignment(&solved);
+                for (count, min, exact) in
+                    [(in_a.len(), min_a, exact_a), (in_b.len(), min_b, exact_b)]
+                {
+                    assert!(count == min || (count > min && !exact), "{count} for {min}");
+                }
+                let mut assigned = [in_a.clone(), in_b.clone()].concat();
+                assigned.sort_unstable();
+                assert_eq!(assigned, Vec::from_iter(0..n), "each object once");
+                for (frame, members) in [(bins.a, in_a), (bins.b, in_b)] {
+                    let mut sum = FourVector::ZERO;
+                    for &i in &members {
+                        sum += objects[i];
+                        assert_eq!(solved.element_frame(bins.group, i).unwrap(), Some(frame));
+                    }
+                    assert_close(solved.four_vector(frame).unwrap(), sum, 1e-9);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_event_without_objects_leaves_every_frame_empty() {
+    let bins = two_bins([(0, false); 2], EXHAUSTIVE).unwrap();
+    let solved = bins.tree.analyze(&bins.event(&[])).unwrap();
+    for frame in solved.frames() {
+        assert_eq!(solved.four_vector(frame.id).unwrap(), FourVector::ZERO);
+        assert_eq!(solved.mass(frame.id).unwrap(), 0.0);
+    }
+    assert_eq!(bins.assignment(&solved), [Vec::<usize>::new(), Vec::new()]);
+    assert_eq!(solved.element_frame(bins.group, 0).unwrap(), None);
+
+    // Not mentioning the group is the same as an empty list.
+    let unmentioned = bins.tree.analyze(&EventData::new()).unwrap();
+    assert_eq!(fingerprint(&unmentioned), fingerprint(&solved));
+}
+
+#[test]
+fn a_single_object_goes_to_the_first_frame_that_may_take_it() {
+    let object = FourVector::new(3.0, -4.0, 12.0, 20.0);
+    // Both partitions have the same metric; the lowest code, all in A, wins.
+    let bins = two_bins([(0, false); 2], EXHAUSTIVE).unwrap();
+    let (solved, trace) = bins.trace(&[object]);
+    assert_eq!(bins.assignment(&solved), [vec![0], vec![]]);
+    assert_eq!((trace.winner_code, trace.candidates.len()), (0, 2));
+    assert_eq!(trace.candidates[0].metric, trace.candidates[1].metric);
+    assert_eq!(solved.four_vector(bins.b).unwrap(), FourVector::ZERO);
+
+    let bins = two_bins([(0, false), (1, false)], EXHAUSTIVE).unwrap();
+    let (solved, trace) = bins.trace(&[object]);
+    assert_eq!(bins.assignment(&solved), [vec![], vec![0]]);
+    assert_eq!((trace.winner_code, trace.candidates.len()), (1, 1));
+
+    // Two groups, one object: jets are required, leptons are not.
+    let (tree, h) = LabTree::jets_leps_isr();
+    let mut event = EventData::new();
+    event.set_combinatoric(h.comb_l, &[object]);
+    let message = invalid_input(tree.analyze(&event));
+    assert!(
+        message.contains("at least 1 input objects, got 0"),
+        "{message}"
+    );
+    event.set_combinatoric(h.comb_j, &[object]);
+    event.set_combinatoric(h.comb_l, &[]);
+    let solved = tree.analyze(&event).unwrap();
+    assert_eq!(solved.element_frame(h.comb_j, 0).unwrap(), Some(h.isr));
+    assert_close(solved.four_vector(h.isr).unwrap(), object, 1e-12);
+    assert_eq!(solved.four_vector(h.s).unwrap(), FourVector::ZERO);
+}
+
+/// Compares the search with all partitions, enumerated and scored here.
+#[test]
+fn exhaustive_search_finds_the_best_viable_partition() {
+    let mut rng = SeededRng::new(23);
+    for (constraints, n) in [
+        ([(0, false), (0, false)], 7),
+        ([(2, false), (1, false)], 6),
+        ([(2, true), (1, false)], 7),
+        ([(3, true), (3, true)], 6),
+    ] {
+        let bins = two_bins(constraints, EXHAUSTIVE).unwrap();
+        for _ in 0..20 {
+            let objects = random_objects(&mut rng, n, 100.0);
+            let score = |in_b: usize| {
+                let mut sums = [FourVector::ZERO; 2];
+                for (i, &p) in objects.iter().enumerate() {
+                    sums[in_b >> i & 1] += p;
+                }
+                sums[0].m2() + sums[1].m2()
+            };
+            let viable: Vec<usize> = (0..1usize << n)
+                .filter(|in_b| {
+                    let n_b = in_b.count_ones() as usize;
+                    [n - n_b, n_b]
+                        .into_iter()
+                        .zip(constraints)
+                        .all(|(count, (min, exact))| count == min || (count > min && !exact))
+                })
+                .collect();
+            let best = viable
+                .iter()
+                .map(|&code| score(code))
+                .fold(f64::INFINITY, f64::min);
+
+            let (solved, trace) = bins.trace(&objects);
+            let tried: Vec<usize> = trace.candidates.iter().map(|c| c.code).collect();
+            assert_eq!(tried, viable);
+            assert!((score(trace.winner_code) - best).abs() <= 1e-9 * best);
+            assert!(trace
+                .candidates
+                .iter()
+                .all(|c| c.metric >= trace.winner_metric));
+            let in_b = (0..n).filter(|i| trace.winner_code >> i & 1 == 1);
+            assert_eq!(bins.assignment(&solved)[1], Vec::from_iter(in_b));
+        }
+    }
+}
+
+#[test]
+fn a_wide_beam_equals_exhaustive_search_and_a_narrow_one_respects_constraints() {
+    let mut rng = SeededRng::new(31);
+    let constraints = [(2, false), (1, false)];
+    let beam = |width| two_bins(constraints, CombinatoricSearchMode::Beam { width }).unwrap();
+    let exhaustive = two_bins(constraints, EXHAUSTIVE).unwrap();
+    let (complete, huge, greedy) = (beam(1 << 7), beam(usize::MAX), beam(1));
+    for n in 3..=8 {
+        for _ in 0..10 {
+            let objects = random_objects(&mut rng, n, 100.0);
+            let (best, best_trace) = exhaustive.trace(&objects);
+            for wide in [&complete, &huge] {
+                let (solved, trace) = wide.trace(&objects);
+                // Exchanging A and B gives the same metric if both have enough
+                // objects; the two searches may then choose either.
+                if trace.winner_code == best_trace.winner_code {
+                    assert_eq!(fingerprint(&solved), fingerprint(&best));
+                } else {
+                    let [in_a, in_b] = wide.assignment(&solved);
+                    assert_eq!([in_b, in_a], exhaustive.assignment(&best));
+                }
+                assert_eq!(
+                    trace.winner_metric.to_bits(),
+                    best_trace.winner_metric.to_bits()
+                );
+            }
+            let (solved, trace) = greedy.trace(&objects);
+            assert!(trace.winner_metric >= best_trace.winner_metric);
+            let [in_a, in_b] = greedy.assignment(&solved);
+            assert!(in_a.len() >= 2 && !in_b.is_empty() && in_a.len() + in_b.len() == n);
+        }
+    }
+    assert!(two_bins(constraints, CombinatoricSearchMode::Beam { width: 0 }).is_err());
+}
+
+#[test]
+fn the_trial_limit_is_inclusive_and_only_binds_enumeration() {
+    let with_limit = |limit: usize, mode| {
+        two_bins_with([(0, false); 2], |b, split| {
+            b.set_max_combinatoric_trials(limit)?;
+            b.set_comb_search_mode(split, mode).map(drop)
+        })
+    };
+    let mut rng = SeededRng::new(41);
+    let objects = random_objects(&mut rng, 70, 100.0);
+
+    let exact = with_limit(1 << 10, EXHAUSTIVE).unwrap();
+    let (_, trace) = exact.trace(&objects[..10]);
+    assert_eq!(trace.candidates.len(), 1 << 10);
+    let message = invalid_input(exact.tree.analyze(&exact.event(&objects[..11])));
+    assert!(
+        message.contains("2^11 = 2048 exceeds limit 1024"),
+        "{message}"
+    );
+    let short = with_limit((1 << 10) - 1, EXHAUSTIVE).unwrap();
+    let message = invalid_input(short.tree.analyze(&short.event(&objects[..10])));
+    assert!(
+        message.contains("2^10 = 1024 exceeds limit 1023"),
+        "{message}"
+    );
+    assert!(with_limit(0, EXHAUSTIVE).is_err());
+
+    // More than 20 objects: refused before any trial, also when 2^n overflows.
+    let unlimited = with_limit(usize::MAX, EXHAUSTIVE).unwrap();
+    for (n, bins) in [
+        (21, &exact),
+        (40, &exact),
+        (64, &unlimited),
+        (70, &unlimited),
+    ] {
+        let message = invalid_input(bins.tree.analyze(&bins.event(&objects[..n])));
+        let reason = if n < 64 {
+            "exceeds limit"
+        } else {
+            "overflows usize"
+        };
+        assert!(message.contains(reason), "{n}: {message}");
+    }
+
+    // A beam is not limited, even where the assignment codes no longer fit.
+    let beam = with_limit(1, CombinatoricSearchMode::Beam { width: 4 }).unwrap();
+    for n in [21, 40, 64, 70] {
+        let (solved, trace) = beam.trace(&objects[..n]);
+        let mut assigned = beam.assignment(&solved).concat();
+        assigned.sort_unstable();
+        assert_eq!(assigned, Vec::from_iter(0..n));
+        let in_b = (0..n).filter(|&i| trace.winner_assignments[i] == 1);
+        assert_eq!(beam.assignment(&solved)[1], Vec::from_iter(in_b));
+    }
+}
+
+#[test]
+fn unsatisfiable_charges_and_tags_are_input_errors() {
+    let p = FourVector::new(10.0, 20.0, -5.0, 30.0);
+    let q = FourVector::new(5.0, -10.0, 15.0, 30.0);
+    let objects = [
+        CombinatoricObject::with_charge_and_tags(p, 1, 0b01),
+        CombinatoricObject::with_charge_and_tags(q, 1, 0b10),
+        CombinatoricObject::with_charge_and_tags(p + q, -1, 0b01),
+    ];
+    type Configure = fn(&mut TreeBuilder, JigsawId) -> Result<&mut TreeBuilder, RjrError>;
+    let cases: [(Configure, Option<[&[usize]; 2]>); 6] = [
+        // Charges: A has 1 only without 2 (or with all), never 3.
+        (|b, j| b.set_comb_charge(j, 0, 3), None),
+        (|b, j| b.set_comb_charge(j, 0, -1), Some([&[2], &[0, 1]])),
+        // Tag 0b10 is only on object 1, and tag 0b100 on none.
+        (|b, j| b.set_comb_required_tags(j, 0, 0b100), None),
+        (
+            |b, j| b.set_comb_forbidden_tags(j, 0, 0b01),
+            Some([&[1], &[0, 2]]),
+        ),
+        (
+            |b, j| {
+                b.set_comb_forbidden_tags(j, 0, 0b10)?;
+                b.set_comb_forbidden_tags(j, 1, 0b10)
+            },
+            None,
+        ),
+        (
+            |b, j| {
+                b.set_comb_required_tags(j, 1, 0b10)?;
+                b.set_comb_forbidden_tags(j, 1, 0b10)
+            },
+            None,
+        ),
+    ];
+    for (i, (configure, expected)) in cases.into_iter().enumerate() {
+        for mode in [EXHAUSTIVE, CombinatoricSearchMode::Beam { width: 8 }] {
+            let bins = two_bins_with([(1, false); 2], |b, split| {
+                configure(b, split)?;
+                b.set_comb_search_mode(split, mode).map(drop)
+            })
+            .unwrap();
+            let mut event = EventData::new();
+            event.set_combinatoric_objects(bins.group, &objects);
+            let result = bins.tree.analyze(&event);
+            match expected {
+                Some([in_a, in_b]) => {
+                    assert_eq!(bins.assignment(&result.unwrap()), [in_a, in_b], "case {i}");
+                }
+                None => {
+                    let message = invalid_input(result);
+                    assert!(message.contains("found no"), "case {i}: {message}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overrides_take_every_valid_code_and_no_other() {
+    let bins = two_bins([(1, false), (0, false)], EXHAUSTIVE).unwrap();
+    let mut rng = SeededRng::new(53);
+    let objects = random_objects(&mut rng, 4, 60.0);
+    let event = bins.event(&objects);
+    let solve = |overrides: &[JigsawOverride]| {
+        bins.tree
+            .analyze_with_override(&event, overrides, EngineTraceOptions::default())
+    };
+    let (best, best_trace) = bins.trace(&objects);
+
+    for code in 0..1 << 4 {
+        let result = solve(&[JigsawOverride::new(bins.split, code)]);
+        if code == 0b1111 {
+            let err = result.unwrap_err();
+            assert!(
+                matches!(err, RjrError::InvalidOverride { .. }),
+                "A is empty: {err}"
+            );
+            continue;
+        }
+        let (solved, trace) = result.unwrap();
+        let in_b = (0..4).filter(|i| code >> i & 1 == 1);
+        assert_eq!(bins.assignment(&solved)[1], Vec::from_iter(in_b));
+        let trace = &trace.combinatoric_jigsaws[0];
+        assert!(trace.overridden && trace.winner_code == code);
+        assert!(trace.winner_metric >= best_trace.winner_metric);
+        if code == best_trace.winner_code {
+            assert_eq!(fingerprint(&solved), fingerprint(&best));
+        }
+    }
+
+    for code in [1 << 4, usize::MAX] {
+        let err = solve(&[JigsawOverride::new(bins.split, code)]).unwrap_err();
+        assert!(
+            matches!(&err, RjrError::InvalidOverride { message }
+                if message.contains("exceeds max 15")),
+            "{err}"
+        );
+    }
+    let unknown = solve(&[JigsawOverride::new(JigsawId(7), 0)]).unwrap_err();
+    assert_eq!(unknown, RjrError::UnknownJigsaw { id: 7 });
+
+    let (tree, h) = LabTree::leps_isr();
+    let overrides = [JigsawOverride::new(h.inv_split, 0)];
+    let options = EngineTraceOptions::default();
+    let err = tree.analyze_with_override(&EventData::new(), &overrides, options);
+    assert!(
+        matches!(err, Err(RjrError::InvalidOverride { .. })),
+        "not combinatoric"
+    );
 }
 
 // ----------------------------------------------------------------------
