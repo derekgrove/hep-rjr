@@ -288,10 +288,7 @@ class TestNonFiniteInputs(AdversarialTestCase):
             clean = solve_batch(*self.jets, *self.leptons, *self.met)
             arguments = [*self.jets, *self.leptons, *self.met]
             for position in (*range(1, 5), *range(6, 12)):
-                # Like ROOT's SetPtEtaPhiM, the core turns a NaN or -inf mass into E = 0 instead of
-                # a non-finite vector, so those go undetected.
-                is_mass = position in (4, 9)
-                for value in (np.inf,) if is_mass else (np.nan, np.inf, -np.inf):
+                for value in (np.nan, np.inf, -np.inf):
                     corrupted = [column.copy() for column in arguments]
                     for event in bad_events:
                         is_met = position >= 10

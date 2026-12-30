@@ -347,6 +347,9 @@ impl FourVector {
     }
 
     /// Constructs a four-vector from `(pt, eta, phi, m)` matching ROOT `TLorentzVector::SetPtEtaPhiM`.
+    ///
+    /// Unlike in ROOT, where a mass of NaN or minus infinity gives a finite vector with `e = 0`,
+    /// the energy is NaN for these masses, so that the solvers reject them as non-finite input.
     #[inline]
     pub fn from_pt_eta_phi_m(pt: f64, eta: f64, phi: f64, m: f64) -> Self {
         let pt = pt.abs();
@@ -355,7 +358,11 @@ impl FourVector {
             pt * math::sin(phi),
             pt * math::sinh(eta),
         );
-        Self::from_vect_m(p, m)
+        let mut v = Self::from_vect_m(p, m);
+        if m.is_nan() || m == f64::NEG_INFINITY {
+            v.e = f64::NAN;
+        }
+        v
     }
 
     /// Constructs a four-vector from `(pt, eta, phi, e)` matching ROOT `TLorentzVector::SetPtEtaPhiE`.

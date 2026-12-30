@@ -265,6 +265,30 @@ fn non_finite_values_are_rejected_in_every_component() {
     }
 }
 
+/// ROOT gives such objects `E = 0`, which would solve the event with a wrong vector.
+#[test]
+fn non_finite_polar_components_are_rejected() {
+    let polar = [100.0, 0.3, -1.2, 5.0];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for component in 0..4 {
+            let mut components = polar;
+            components[component] = bad;
+            let [pt, eta, phi, m] = components;
+            let broken = FourVector::from_pt_eta_phi_m(pt, eta, phi, m);
+
+            let mut event = EventInput::new(jets(3), leptons(2), met());
+            event.jets[1] = broken;
+            assert!(is_invalid_input(jets_leps_isr::solve(&event)));
+            assert!(is_invalid_input(leps_isr::solve(&event)));
+
+            let mut event = EventInput::new(jets(3), leptons(2), met());
+            event.leptons[0] = broken;
+            assert!(is_invalid_input(jets_leps_isr::solve(&event)));
+            assert!(is_invalid_input(leps_isr::solve(&event)));
+        }
+    }
+}
+
 #[test]
 fn observables_do_not_depend_on_object_order_or_azimuth() {
     let event = EventInput::new(jets(5), leptons(3), met());
