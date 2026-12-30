@@ -705,10 +705,11 @@ def _get_field(source: Any, name: str) -> Any:
 
 
 def _valid_flags(source: Any) -> np.ndarray | None:
-    """Return the ``valid`` column of *source* as booleans, or ``None`` without one."""
+    """Return the ``valid`` column of *source* with missing entries counted as invalid, or ``None`` without one."""
     if _is_event_sequence(source) or not _has_field(source, "valid"):
         return None
-    return np.asarray(_unwrap_column(_get_field(source, "valid"))).astype(np.bool_).ravel()
+    flags, present = _to_1d_flags(_get_field(source, "valid"))
+    return flags & present
 
 
 def _valid_columns(source: Any, *names: str) -> list[np.ndarray]:

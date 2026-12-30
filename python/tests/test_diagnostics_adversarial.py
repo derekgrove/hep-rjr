@@ -163,6 +163,30 @@ class RegressionTests(_FigureTestCase):
         with self.assertRaisesRegex(ValueError, "Unknown overview bins keys"):
             diag.overview({"pt_isr": [200.0], "r_isr": [0.7]}, bins={1: 2, "zz": 3})
 
+    def test_missing_valid_flags_are_invalid(self) -> None:
+        """Masked and NaN flags used to count as valid, and Awkward ones raised an obscure ``ValueError``."""
+        flags = [True, None, False, True, None, True]
+        is_missing = np.array([flag is None for flag in flags])
+        filled = np.array([flag is not False for flag in flags])
+        columns = {"pt_isr": np.linspace(100.0, 600.0, 6), "r_isr": np.array([0.7, 0.1, 5.0, 0.8, 9.0, 0.9])}
+        variants = {
+            "object": np.array(flags, dtype=object),
+            "masked": np.ma.array(filled, mask=is_missing),
+            "masked float": np.ma.array(filled.astype(np.float64), mask=is_missing),
+            "nan": np.where(is_missing, np.nan, filled),
+        }
+        if ak is not None:
+            variants["awkward"] = ak.Array(flags)
+        if pa is not None:
+            variants["arrow bool"] = pa.array(flags)
+            variants["arrow int"] = pa.array([None if flag is None else int(flag) for flag in flags])
+        expected = filled & ~is_missing
+        for builder in (diag.isr_plateau, diag.overview, diag.correlation_matrix):
+            reference = self.assert_draws(builder, {**columns, "valid": expected}).to_svg()
+            for name, valid in variants.items():
+                with self.subTest(builder=builder.__name__, valid=name):
+                    self.assertEqual(self.assert_draws(builder, {**columns, "valid": valid}).to_svg(), reference)
+
 
 if __name__ == "__main__":
     unittest.main()
