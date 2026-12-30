@@ -1542,7 +1542,13 @@ pub(crate) fn hemisphere_split(ps: &[FourVector]) -> Option<HemisphereSplit> {
                 }
                 let side = side_of(p, normal);
                 n_hem[side] += 1;
-                hem[side] += p;
+                // Adding zero to the other side needs no branch and changes no bits.
+                let parts = match side {
+                    0 => [p, FourVector::ZERO],
+                    _ => [FourVector::ZERO, p],
+                };
+                hem[0] += parts[0];
+                hem[1] += parts[1];
             }
             for jp0 in 0..2 {
                 for jp1 in 0..2 {
@@ -1566,7 +1572,7 @@ pub(crate) fn hemisphere_split(ps: &[FourVector]) -> Option<HemisphereSplit> {
         return None;
     }
 
-    let mut members = [Vec::new(), Vec::new()];
+    let mut members = [Vec::with_capacity(ps.len()), Vec::with_capacity(ps.len())];
     for (probe, side) in probes.into_iter().zip(probe_sides) {
         members[side].push(probe);
     }
