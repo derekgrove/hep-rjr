@@ -36,15 +36,44 @@ pub trait EventColumns: Send {
     fn append(&mut self, later: Self);
 }
 
-/// Solves events `0..n_events`, on all Rayon threads if `parallel`.
+/// Parallel chunking parameters for [`run_batch`].
+#[derive(Clone, Copy)]
+pub struct BatchSchedule {
+    /// Minimum number of events required before dispatching work to Rayon.
+    pub min_parallel_events: usize,
+    /// Minimum number of events processed per Rayon task.
+    pub min_run_len: usize,
+    /// Maximum number of events processed per Rayon task.
+    pub max_run_len: usize,
+}
+
+impl BatchSchedule {
+    /// Schedule for the fast ISR columnar solvers (many output columns per run).
+    pub const ISR: Self = Self {
+        min_parallel_events: 24,
+        min_run_len: 10,
+        max_run_len: 128,
+    };
+
+    /// Schedule for general `LabTree.analyze_batch` calls (potentially heavy per-event solves).
+    pub const ENGINE: Self = Self {
+        min_parallel_events: 2,
+        min_run_len: 1,
+        max_run_len: 16,
+    };
+}
+
+/// Solves events `0..n_events`, using Rayon threads when `parallel` is `true` and
+/// `n_events >= schedule.min_parallel_events`.
 ///
 /// `solve(worker, event, row)` fills `row` and returns `true`, or returns `false` for an event
-/// without a solution. Failing events become invalid rows if `lenient`; otherwise the error of
-/// the lowest failing event is returned, independent of thread scheduling.
+/// without a solution. Failing events become invalid rows when `lenient` is `true`; otherwise
+/// the error of the lowest-index failing event is returned, independent of thread scheduling.
 pub fn run_batch<W, C: EventColumns>(
     n_events: usize,
     parallel: bool,
     lenient: bool,
+    schedule: BatchSchedule,
     new_worker: impl Fn() -> W + Sync,
     new_columns: impl Fn(usize) -> C + Sync,
     solve: impl Fn(&mut W, usize, &mut C::Row) -> Result<bool, RjrError> + Sync,
@@ -61,14 +90,14 @@ pub fn run_batch<W, C: EventColumns>(
         }
         Ok(columns)
     };
-    if !parallel {
+    if !parallel || n_events < schedule.min_parallel_events {
         return solve_run(&mut new_state(), 0..n_events);
     }
 
-    // Solve short runs of events in parallel and join them in event order. Each run stops at its
-    // first error, so the first failing run holds the lowest failing event. Longer runs gain
-    // little for the ISR trees and slow down `LabTree.analyze_batch`.
-    let run_len = (n_events / (2 * rayon::current_num_threads())).clamp(1, 16);
+    // Solve contiguous runs of events in parallel and concatenate them in event order.
+    // Each run stops at its first error, so the first failing run holds the lowest-index failure.
+    let run_len = (n_events / (2 * rayon::current_num_threads()))
+        .clamp(schedule.min_run_len, schedule.max_run_len);
     let runs: Vec<Result<C, RjrError>> = (0..n_events.div_ceil(run_len))
         .into_par_iter()
         .map_init(new_state, |state, run| {
@@ -240,6 +269,7 @@ fn solve_isr_batch<'py, S: IsrSolver>(
                 n_events,
                 args.parallel,
                 lenient,
+                BatchSchedule::ISR,
                 new_worker,
                 new_columns,
                 solve,

@@ -88,7 +88,7 @@ struct EventArgs<'a, 'py> {
 }
 
 impl<'a, 'py> EventArgs<'a, 'py> {
-    /// The argument called `name`.
+    /// Returns a mutable reference to the argument field matching `name`, if any.
     fn by_name(&mut self, name: &str) -> Option<&mut Option<&'a Bound<'py, PyAny>>> {
         match name {
             "visible" => Some(&mut self.visible),

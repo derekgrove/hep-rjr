@@ -998,6 +998,17 @@ class TestPickling(AdversarialTestCase):
         self.assertEqual(copy.to_json(), tree.to_json())
         for a, b in zip(tree.generate_batch(5, seed=3), copy.generate_batch(5, seed=3, parallel=True)):
             self.assertEqual(a.four_vector("V").to_tuple(), b.four_vector("V").to_tuple())
+        # Damaged GenTree JSON (out-of-bounds lab_frame / cyclic children) is rejected cleanly.
+        import json
+
+        damaged = json.loads(tree.to_json())
+        damaged["lab_frame"] = 99
+        with self.assertRaises(RjrValueError):
+            GenTree.from_json(json.dumps(damaged))
+        cyclic = json.loads(tree.to_json())
+        cyclic["frames"][1]["children"] = [1, 2]
+        with self.assertRaises(RjrValueError):
+            GenTree.from_json(json.dumps(cyclic))
 
     def test_results(self):
         for _, solve_batch, _ in SOLVERS.values():

@@ -12,8 +12,8 @@
 mod search;
 mod tree;
 
-/// Declares a per-event output struct written in ordinary struct syntax, adding what every
-/// observable field needs: lossless serde and a term in `all_finite`.
+/// Declares a per-event output struct, adding lossless `serde` attributes and an
+/// `all_finite` method over all fields.
 macro_rules! observables {
     (
         $(#[$struct_meta:meta])*

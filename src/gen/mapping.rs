@@ -4,6 +4,8 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "serde")]
+use crate::engine::errors::ensure_config;
 use crate::engine::{EventData, FrameId, GroupId, SolvedTree};
 use crate::error::RjrError;
 use crate::gen::event::GeneratedEvent;
@@ -80,11 +82,61 @@ struct CombinatoricMapSpec {
 /// and [`InvisibleGroup`](crate::engine::InvisibleGroup)s in a
 /// [`LabTree`](crate::engine::LabTree).
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(try_from = "EventMappingRaw")
+)]
 pub struct EventMapping {
     visible_maps: Vec<(GenFrameId, FrameId)>,
     combinatoric_maps: Vec<CombinatoricMapSpec>,
     invisible_maps: Vec<(GroupId, Vec<GenFrameId>)>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+struct EventMappingRaw {
+    visible_maps: Vec<(GenFrameId, FrameId)>,
+    combinatoric_maps: Vec<CombinatoricMapSpec>,
+    invisible_maps: Vec<(GroupId, Vec<GenFrameId>)>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<EventMappingRaw> for EventMapping {
+    type Error = RjrError;
+
+    fn try_from(raw: EventMappingRaw) -> Result<Self, Self::Error> {
+        for (i, &(_, reco_frame)) in raw.visible_maps.iter().enumerate() {
+            ensure_config(
+                !raw.visible_maps[..i].iter().any(|&(_, r)| r == reco_frame),
+                || format!("EventMapping maps duplicate visible target frame {reco_frame}"),
+            )?;
+        }
+        for (i, spec) in raw.combinatoric_maps.iter().enumerate() {
+            ensure_config(
+                !raw.combinatoric_maps[..i]
+                    .iter()
+                    .any(|m| m.group == spec.group),
+                || {
+                    format!(
+                        "EventMapping maps duplicate combinatoric group {}",
+                        spec.group
+                    )
+                },
+            )?;
+        }
+        for (i, &(group, _)) in raw.invisible_maps.iter().enumerate() {
+            ensure_config(
+                !raw.invisible_maps[..i].iter().any(|&(g, _)| g == group),
+                || format!("EventMapping maps duplicate invisible group {group}"),
+            )?;
+        }
+        Ok(Self {
+            visible_maps: raw.visible_maps,
+            combinatoric_maps: raw.combinatoric_maps,
+            invisible_maps: raw.invisible_maps,
+        })
+    }
 }
 
 impl EventMapping {
@@ -152,7 +204,8 @@ impl EventMapping {
         self
     }
 
-    /// Entry of `group`, starting an empty unsorted one if there is none.
+    /// Returns the combinatoric mapping entry for `group`, inserting an empty
+    /// unsorted entry if none exists yet.
     fn combinatoric_map_mut(&mut self, group: GroupId) -> &mut CombinatoricMapSpec {
         let maps = &mut self.combinatoric_maps;
         let index = maps

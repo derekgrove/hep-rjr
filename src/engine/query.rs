@@ -5,6 +5,8 @@ use core::f64::consts::PI;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "serde")]
+use crate::engine::errors::ensure_topology;
 use crate::engine::errors::invalid_topology;
 use crate::engine::frame::{FrameId, FrameKind, SolvedFrame, MIN_FRAME_ENERGY};
 use crate::engine::group::GroupId;
@@ -17,13 +19,169 @@ use crate::lorentz::{FourVector, Vec3};
 /// LCA four-vector queries, transverse projections, decay angles, per-edge
 /// boosts, and combinatoric element assignments.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(try_from = "SolvedTreeRaw")
+)]
 pub struct SolvedTree {
     pub(crate) lab_frame: FrameId,
     pub(crate) frames: Vec<SolvedFrame>,
     pub(crate) group_element_states: Vec<Vec<StateId>>,
     pub(crate) group_element_frames: Vec<Vec<Option<FrameId>>>,
     pub(crate) group_frame_elements: Vec<Vec<(FrameId, Vec<usize>)>>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+struct SolvedTreeRaw {
+    lab_frame: FrameId,
+    frames: Vec<SolvedFrame>,
+    group_element_states: Vec<Vec<StateId>>,
+    group_element_frames: Vec<Vec<Option<FrameId>>>,
+    group_frame_elements: Vec<Vec<(FrameId, Vec<usize>)>>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<SolvedTreeRaw> for SolvedTree {
+    type Error = RjrError;
+
+    fn try_from(raw: SolvedTreeRaw) -> Result<Self, Self::Error> {
+        let n_frames = raw.frames.len();
+        ensure_topology(n_frames > 0, || "SolvedTree has no frames".to_owned())?;
+        ensure_topology(raw.lab_frame.0 < n_frames, || {
+            format!(
+                "SolvedTree lab_frame {} is out of bounds (n_frames={n_frames})",
+                raw.lab_frame
+            )
+        })?;
+        ensure_topology(raw.frames[raw.lab_frame.0].parent.is_none(), || {
+            "SolvedTree lab_frame must not have a parent".to_owned()
+        })?;
+
+        for (i, frame) in raw.frames.iter().enumerate() {
+            ensure_topology(frame.id == FrameId(i), || {
+                format!(
+                    "SolvedTree frame at index {i} has mismatched id {}",
+                    frame.id
+                )
+            })?;
+            ensure_topology(frame.prod_frame.0 < n_frames, || {
+                format!(
+                    "SolvedTree frame '{}' has out-of-bounds prod_frame {}",
+                    frame.name, frame.prod_frame
+                )
+            })?;
+            ensure_topology(frame.children.len() == frame.child_boosts.len(), || {
+                format!(
+                    "SolvedTree frame '{}' children count ({}) != child_boosts count ({})",
+                    frame.name,
+                    frame.children.len(),
+                    frame.child_boosts.len()
+                )
+            })?;
+            if i != raw.lab_frame.0 {
+                let parent = frame.parent.ok_or_else(|| {
+                    invalid_topology(format!(
+                        "SolvedTree non-lab frame '{}' has no parent",
+                        frame.name
+                    ))
+                })?;
+                ensure_topology(parent.0 < n_frames, || {
+                    format!(
+                        "SolvedTree frame '{}' has out-of-bounds parent {parent}",
+                        frame.name
+                    )
+                })?;
+            }
+            for (pos, &child) in frame.children.iter().enumerate() {
+                ensure_topology(child.0 < n_frames, || {
+                    format!(
+                        "SolvedTree frame '{}' has out-of-bounds child {child}",
+                        frame.name
+                    )
+                })?;
+                ensure_topology(raw.frames[child.0].parent == Some(FrameId(i)), || {
+                    format!(
+                        "SolvedTree child {child} of frame '{}' does not point back to parent {}",
+                        frame.name, frame.id
+                    )
+                })?;
+                ensure_topology(!frame.children[..pos].contains(&child), || {
+                    format!(
+                        "SolvedTree frame '{}' lists duplicate child {child}",
+                        frame.name
+                    )
+                })?;
+            }
+        }
+
+        // Verify every frame's parent chain terminates cleanly at `lab_frame` without cycles.
+        for start in 0..n_frames {
+            let mut cur = start;
+            let mut steps = 0usize;
+            while let Some(parent) = raw.frames[cur].parent {
+                steps += 1;
+                ensure_topology(steps < n_frames, || {
+                    format!(
+                        "SolvedTree parent chain from frame '{}' contains a cycle",
+                        raw.frames[start].name
+                    )
+                })?;
+                cur = parent.0;
+            }
+            ensure_topology(cur == raw.lab_frame.0, || {
+                format!(
+                    "SolvedTree frame '{}' is not rooted at lab_frame {}",
+                    raw.frames[start].name, raw.lab_frame
+                )
+            })?;
+        }
+
+        // Validate group-to-frame lookup tables.
+        let n_groups = raw.group_element_states.len();
+        ensure_topology(
+            raw.group_element_frames.len() == n_groups
+                && raw.group_frame_elements.len() == n_groups,
+            || "SolvedTree group table lengths do not match".to_owned(),
+        )?;
+        for g in 0..n_groups {
+            let n_elements = raw.group_element_states[g].len();
+            ensure_topology(raw.group_element_frames[g].len() == n_elements, || {
+                format!(
+                    "SolvedTree group {g} element frame count ({}) != element count ({n_elements})",
+                    raw.group_element_frames[g].len()
+                )
+            })?;
+            for &assigned in &raw.group_element_frames[g] {
+                if let Some(frame) = assigned {
+                    ensure_topology(frame.0 < n_frames, || {
+                        format!("SolvedTree group {g} references out-of-bounds frame {frame}")
+                    })?;
+                }
+            }
+            for (frame, indices) in &raw.group_frame_elements[g] {
+                ensure_topology(frame.0 < n_frames, || {
+                    format!("SolvedTree group {g} references out-of-bounds frame {frame}")
+                })?;
+                for &idx in indices {
+                    ensure_topology(idx < n_elements, || {
+                        format!(
+                            "SolvedTree group {g} element index {idx} is out of bounds (n_elements={n_elements})"
+                        )
+                    })?;
+                }
+            }
+        }
+
+        Ok(Self {
+            lab_frame: raw.lab_frame,
+            frames: raw.frames,
+            group_element_states: raw.group_element_states,
+            group_element_frames: raw.group_element_frames,
+            group_frame_elements: raw.group_frame_elements,
+        })
+    }
 }
 
 impl SolvedTree {

@@ -274,17 +274,17 @@ impl GenTreeBuilder {
             .ok_or(RjrError::UnknownFrame { id: id.0 })
     }
 
-    /// Frame `id`, or the error "cannot {refused} frame ..." if its kind does not
-    /// satisfy `is_allowed`.
+    /// Returns mutable access to frame `id`, failing with an invalid-configuration
+    /// error (`"cannot {action} frame ..."`) if `is_allowed(frame.kind)` is `false`.
     fn frame_mut_of_kind(
         &mut self,
         id: GenFrameId,
         is_allowed: fn(GenFrameKind) -> bool,
-        refused: &str,
+        action: &str,
     ) -> Result<&mut GenFrameSpec, RjrError> {
         let frame = self.frame_mut(id)?;
         ensure_config(is_allowed(frame.kind), || {
-            format!("cannot {refused} frame '{}' ({:?})", frame.name, frame.kind)
+            format!("cannot {action} frame '{}' ({:?})", frame.name, frame.kind)
         })?;
         Ok(frame)
     }
@@ -543,35 +543,13 @@ impl GenTreeBuilder {
         )?;
         self.frames[self.lab_frame.0].min_possible_mass = root_min;
 
-        if let Some(ecm) = self.pp_sqrt_s {
-            ensure_config(root_min <= ecm + MASS_THRESHOLD_EPS, || {
-                format!(
-                    "PpLabGen sqrt_s ({ecm}) is smaller than minimum root child mass ({root_min})"
-                )
-            })?;
-            if let Some(spec) = self.pp_invariant_mass {
-                let child_min = min_decay_mass(&self.frames, root_child);
-                let overlaps = |min: f64, max: f64| {
-                    max + MASS_THRESHOLD_EPS >= child_min && min <= ecm + MASS_THRESHOLD_EPS
-                };
-                match spec {
-                    MomentumSpec::Fixed(m) => ensure_config(overlaps(m, m), || {
-                        format!(
-                            "pp_invariant_mass Fixed({m}) outside feasible range [{child_min}, {ecm}]"
-                        )
-                    })?,
-                    MomentumSpec::Uniform { min, max } => {
-                        ensure_config(overlaps(min, max), || {
-                            format!(
-                            "pp_invariant_mass Uniform[{min}, {max}] does not intersect feasible range [{child_min}, {ecm}]"
-                        )
-                        })?
-                    }
-                    // Whether these reach the range shows only when sampling.
-                    MomentumSpec::Exponential { .. } | MomentumSpec::Gaussian { .. } => {}
-                }
-            }
-        }
+        validate_pp_feasibility(
+            &self.frames,
+            root_child,
+            root_min,
+            self.pp_sqrt_s,
+            self.pp_invariant_mass,
+        )?;
 
         Ok(GenTree {
             lab_frame: self.lab_frame,
@@ -584,6 +562,40 @@ impl GenTreeBuilder {
             pp_invariant_mass: self.pp_invariant_mass,
         })
     }
+}
+
+fn validate_pp_feasibility(
+    frames: &[GenFrameSpec],
+    root_child: GenFrameId,
+    root_min: f64,
+    pp_sqrt_s: Option<f64>,
+    pp_invariant_mass: Option<MomentumSpec>,
+) -> Result<(), RjrError> {
+    let Some(ecm) = pp_sqrt_s else {
+        return Ok(());
+    };
+    ensure_config(root_min <= ecm + MASS_THRESHOLD_EPS, || {
+        format!("PpLabGen sqrt_s ({ecm}) is smaller than minimum root child mass ({root_min})")
+    })?;
+    if let Some(spec) = pp_invariant_mass {
+        let child_min = min_decay_mass(frames, root_child);
+        let overlaps = |min: f64, max: f64| {
+            max + MASS_THRESHOLD_EPS >= child_min && min <= ecm + MASS_THRESHOLD_EPS
+        };
+        match spec {
+            MomentumSpec::Fixed(m) => ensure_config(overlaps(m, m), || {
+                format!("pp_invariant_mass Fixed({m}) outside feasible range [{child_min}, {ecm}]")
+            })?,
+            MomentumSpec::Uniform { min, max } => ensure_config(overlaps(min, max), || {
+                format!(
+                    "pp_invariant_mass Uniform[{min}, {max}] does not intersect feasible range [{child_min}, {ecm}]"
+                )
+            })?,
+            // Exponential and Gaussian tails are unbounded, so feasibility is checked when sampling.
+            MomentumSpec::Exponential { .. } | MomentumSpec::Gaussian { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_frame_mass(kind: &str, mass: f64) -> Result<(), RjrError> {
@@ -605,9 +617,9 @@ pub(super) fn min_decay_mass(frames: &[GenFrameSpec], node: GenFrameId) -> f64 {
         .sum()
 }
 
-/// Sets the minimum mass of every frame from `node` down, checking that fixed
-/// masses and mass windows allow the decays below them. Returns that of `node`,
-/// whose own fixed mass does not count if `is_mass_overridden`.
+/// Computes and stores `min_possible_mass` bottom-up from `node`, verifying that fixed
+/// masses and resonance mass windows satisfy child mass thresholds. Returns `node`'s
+/// minimum mass (ignoring `node`'s fixed mass when `is_mass_overridden` is `true`).
 fn set_min_possible_masses(
     frames: &mut [GenFrameSpec],
     node: GenFrameId,
@@ -653,7 +665,11 @@ fn set_min_possible_masses(
 /// bit-identical results serially ([`Self::generate_batch`]) and in parallel
 /// ([`Self::generate_batch_par`], under the `rayon` feature).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(try_from = "GenTreeRaw")
+)]
 pub struct GenTree {
     pub(super) lab_frame: GenFrameId,
     pub(super) frames: Vec<GenFrameSpec>,
@@ -663,6 +679,276 @@ pub struct GenTree {
     pub(super) lab_phi: Option<f64>,
     pub(super) pp_longitudinal: PpLongitudinalSpec,
     pub(super) pp_invariant_mass: Option<MomentumSpec>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+struct GenTreeRaw {
+    lab_frame: GenFrameId,
+    frames: Vec<GenFrameSpec>,
+    pp_sqrt_s: Option<f64>,
+    lab_pt: MomentumSpec,
+    lab_pz: MomentumSpec,
+    lab_phi: Option<f64>,
+    pp_longitudinal: PpLongitudinalSpec,
+    pp_invariant_mass: Option<MomentumSpec>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<GenTreeRaw> for GenTree {
+    type Error = RjrError;
+
+    fn try_from(raw: GenTreeRaw) -> Result<Self, Self::Error> {
+        let n_frames = raw.frames.len();
+        ensure_topology(n_frames > 0, || "GenTree has no frames".to_owned())?;
+        ensure_topology(raw.lab_frame.0 < n_frames, || {
+            format!(
+                "GenTree lab_frame {} is out of bounds (n_frames={n_frames})",
+                raw.lab_frame
+            )
+        })?;
+
+        let lab = &raw.frames[raw.lab_frame.0];
+        ensure_topology(lab.kind.is_lab(), || {
+            format!("GenTree root frame '{}' is not a lab frame", lab.name)
+        })?;
+        ensure_topology(lab.parent.is_none(), || {
+            "GenTree lab_frame must not have a parent".to_owned()
+        })?;
+        ensure_topology(lab.children.len() == 1, || {
+            format!(
+                "generator lab frame '{}' must have exactly 1 child, found {}",
+                lab.name,
+                lab.children.len()
+            )
+        })?;
+
+        // Validate collider energy and lab momentum distributions.
+        match (lab.kind, raw.pp_sqrt_s) {
+            (GenFrameKind::PpLabGen, Some(ecm)) => {
+                ensure_config(ecm.is_finite() && ecm > 0.0, || {
+                    format!("PpLabGen sqrt_s must be finite and > 0, got {ecm}")
+                })?;
+                ensure_config((ecm * ecm).is_finite(), || {
+                    format!("PpLabGen sqrt_s ({ecm}) is too large: s overflows")
+                })?;
+            }
+            (GenFrameKind::LabGen, None) => {
+                ensure_config(
+                    raw.pp_longitudinal == PpLongitudinalSpec::PdfDefault
+                        && raw.pp_invariant_mass.is_none(),
+                    || {
+                        "LabGen tree cannot set PpLabGen longitudinal or invariant-mass options"
+                            .to_owned()
+                    },
+                )?;
+            }
+            _ => {
+                return Err(crate::engine::errors::invalid_config(
+                    "GenTree pp_sqrt_s presence must match PpLabGen root frame kind",
+                ));
+            }
+        }
+        raw.lab_pt.validate(true, "lab_pt")?;
+        raw.lab_pz.validate(false, "lab_pz")?;
+        if let Some(phi) = raw.lab_phi {
+            ensure_config(phi.is_finite(), || {
+                format!("lab_phi must be finite, got {phi}")
+            })?;
+        }
+        match raw.pp_longitudinal {
+            PpLongitudinalSpec::PdfDefault => {}
+            PpLongitudinalSpec::Pz(spec) => spec.validate(false, "lab_pz")?,
+            PpLongitudinalSpec::Rapidity(spec) => spec.validate(false, "pp_rapidity")?,
+            PpLongitudinalSpec::FeynmanX(spec) => spec.validate(false, "pp_feynman_x")?,
+        }
+        if let Some(spec) = raw.pp_invariant_mass {
+            spec.validate(true, "pp_invariant_mass")?;
+        }
+
+        // Validate every frame's metadata, links, and kinematic parameters.
+        for (i, frame) in raw.frames.iter().enumerate() {
+            ensure_topology(frame.id == GenFrameId(i), || {
+                format!("GenTree frame at index {i} has mismatched id {}", frame.id)
+            })?;
+            if i != raw.lab_frame.0 {
+                ensure_topology(!frame.kind.is_lab(), || {
+                    format!(
+                        "GenTree non-root frame '{}' cannot be a lab frame",
+                        frame.name
+                    )
+                })?;
+                let parent = frame.parent.ok_or_else(|| {
+                    crate::engine::errors::invalid_topology(format!(
+                        "GenTree non-lab frame '{}' has no parent",
+                        frame.name
+                    ))
+                })?;
+                ensure_topology(parent.0 < n_frames, || {
+                    format!(
+                        "GenTree frame '{}' has out-of-bounds parent {parent}",
+                        frame.name
+                    )
+                })?;
+            }
+            if frame.kind.is_terminal() {
+                ensure_topology(frame.children.is_empty(), || {
+                    format!(
+                        "GenTree terminal frame '{}' cannot have children",
+                        frame.name
+                    )
+                })?;
+            } else if frame.kind.is_decay() {
+                ensure_topology(frame.children.len() >= 2, || {
+                    format!(
+                        "decay/resonance generator frame '{}' must have >= 2 children, found {}",
+                        frame.name,
+                        frame.children.len()
+                    )
+                })?;
+            }
+            for (pos, &child) in frame.children.iter().enumerate() {
+                ensure_topology(child.0 < n_frames, || {
+                    format!(
+                        "GenTree frame '{}' has out-of-bounds child {child}",
+                        frame.name
+                    )
+                })?;
+                ensure_topology(raw.frames[child.0].parent == Some(GenFrameId(i)), || {
+                    format!(
+                        "GenTree child {child} of frame '{}' does not point back to parent {}",
+                        frame.name, frame.id
+                    )
+                })?;
+                ensure_topology(!frame.children[..pos].contains(&child), || {
+                    format!(
+                        "GenTree frame '{}' lists duplicate child {child}",
+                        frame.name
+                    )
+                })?;
+            }
+
+            match frame.kind {
+                GenFrameKind::ResonanceGen => {
+                    ensure_config(frame.mass.is_finite() && frame.mass > 0.0, || {
+                        format!(
+                            "resonance '{}' pole_mass must be finite and > 0, got {}",
+                            frame.name, frame.mass
+                        )
+                    })?;
+                    ensure_config(frame.width.is_finite() && frame.width > 0.0, || {
+                        format!(
+                            "resonance '{}' width must be finite and > 0, got {}",
+                            frame.name, frame.width
+                        )
+                    })?;
+                    if let Some(lo) = frame.mass_min {
+                        ensure_config(lo.is_finite() && lo >= 0.0, || {
+                            format!(
+                                "resonance '{}' mass_min must be finite and >= 0, got {lo}",
+                                frame.name
+                            )
+                        })?;
+                    }
+                    if let Some(hi) = frame.mass_max {
+                        let lo = frame.mass_min.unwrap_or(0.0);
+                        ensure_config(hi.is_finite() && hi >= lo, || {
+                            format!(
+                                "resonance '{}' mass range [{lo}, {hi}] is invalid",
+                                frame.name
+                            )
+                        })?;
+                    }
+                }
+                _ => {
+                    ensure_config(frame.mass.is_finite() && frame.mass >= 0.0, || {
+                        format!(
+                            "frame '{}' mass must be finite and >= 0, got {}",
+                            frame.name, frame.mass
+                        )
+                    })?;
+                    ensure_config(
+                        frame.width == 0.0 && frame.mass_min.is_none() && frame.mass_max.is_none(),
+                        || {
+                            format!(
+                                "non-resonance frame '{}' cannot set resonance width or mass range",
+                                frame.name
+                            )
+                        },
+                    )?;
+                }
+            }
+            if let Some(spec) = frame.cos_theta {
+                ensure_config(frame.kind.is_decay(), || {
+                    format!(
+                        "non-decay frame '{}' cannot set decay cos_theta",
+                        frame.name
+                    )
+                })?;
+                spec.validate(false, "decay_cos_theta")?;
+            }
+            if let Some(spec) = frame.phi {
+                ensure_config(frame.kind.is_decay(), || {
+                    format!("non-decay frame '{}' cannot set decay phi", frame.name)
+                })?;
+                spec.validate(false, "decay_phi")?;
+            }
+        }
+
+        // Verify the frames form a single connected acyclic tree rooted at `lab_frame`.
+        let mut visited = vec![false; n_frames];
+        let mut stack = vec![raw.lab_frame];
+        while let Some(id) = stack.pop() {
+            ensure_topology(!visited[id.0], || {
+                format!(
+                    "GenTree contains a cycle involving frame '{}'",
+                    raw.frames[id.0].name
+                )
+            })?;
+            visited[id.0] = true;
+            stack.extend(&raw.frames[id.0].children);
+        }
+        ensure_topology(visited.iter().all(|&seen| seen), || {
+            "GenTree contains frames unreachable from lab_frame".to_owned()
+        })?;
+
+        // Recompute `min_possible_mass` and verify it matches the stored values.
+        let root_child = raw.frames[raw.lab_frame.0].children[0];
+        let mut recomputed = raw.frames.clone();
+        let root_min =
+            set_min_possible_masses(&mut recomputed, root_child, raw.pp_invariant_mass.is_some())?;
+        recomputed[raw.lab_frame.0].min_possible_mass = root_min;
+        for (stored, expected) in raw.frames.iter().zip(&recomputed) {
+            ensure_config(
+                stored.min_possible_mass.is_finite()
+                    && stored.min_possible_mass == expected.min_possible_mass,
+                || {
+                    format!(
+                        "GenTree frame '{}' stored min_possible_mass ({}) does not match derived value ({})",
+                        stored.name, stored.min_possible_mass, expected.min_possible_mass
+                    )
+                },
+            )?;
+        }
+        validate_pp_feasibility(
+            &recomputed,
+            root_child,
+            root_min,
+            raw.pp_sqrt_s,
+            raw.pp_invariant_mass,
+        )?;
+
+        Ok(Self {
+            lab_frame: raw.lab_frame,
+            frames: raw.frames,
+            pp_sqrt_s: raw.pp_sqrt_s,
+            lab_pt: raw.lab_pt,
+            lab_pz: raw.lab_pz,
+            lab_phi: raw.lab_phi,
+            pp_longitudinal: raw.pp_longitudinal,
+            pp_invariant_mass: raw.pp_invariant_mass,
+        })
+    }
 }
 
 impl GenTree {

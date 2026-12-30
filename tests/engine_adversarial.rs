@@ -1750,16 +1750,25 @@ mod json {
         }
     }
 
-    /// A solved event is stored as plain data without validation. Queries of a
-    /// damaged one may fail or give nonsense, but they end and do not panic.
+    /// Structural corruptions in `SolvedTree` JSON (broken indices, cycles, mismatched
+    /// lengths) are rejected on deserialization; accepted numeric/string edits never panic.
     #[test]
     fn queries_of_a_damaged_solved_event_do_not_panic() {
         let (tree, h) = LabTree::leps_isr();
         let solved = tree.analyze(&leps_event(&h)).unwrap();
         let valid = serde_json::to_value(&solved).unwrap();
+        // Valid round-trip succeeds, including for SelfAssembling multi-jet trees.
+        assert!(serde_json::from_value::<SolvedTree>(valid.clone()).is_ok());
+        let (isr_tree, isr_h) = LabTree::jets_leps_isr();
+        let isr_solved = isr_tree.analyze(&isr_event(&isr_h, |p| p)).unwrap();
+        let isr_json = serde_json::to_string(&isr_solved).unwrap();
+        assert!(serde_json::from_str::<SolvedTree>(&isr_json).is_ok());
+
         let mut loaded = 0;
+        let mut rejected = 0;
         for_each_damage(&valid, |damaged, _| {
             let Ok(solved) = serde_json::from_str::<SolvedTree>(damaged) else {
+                rejected += 1;
                 return;
             };
             loaded += 1;
@@ -1776,5 +1785,123 @@ mod json {
             }
         });
         assert!(loaded > 500, "{loaded}");
+        assert!(rejected > 100, "{rejected}");
+
+        // Explicit structural corruptions must fail cleanly on load.
+        let mut cyclic = valid.clone();
+        cyclic["frames"][1]["parent"] = json!(2);
+        cyclic["frames"][2]["parent"] = json!(1);
+        assert!(serde_json::from_value::<SolvedTree>(cyclic).is_err());
+
+        let mut bad_boosts = valid.clone();
+        bad_boosts["frames"][0]["child_boosts"] = json!([]);
+        assert!(serde_json::from_value::<SolvedTree>(bad_boosts).is_err());
+
+        let mut oob_lab = valid.clone();
+        oob_lab["lab_frame"] = json!(999);
+        assert!(serde_json::from_value::<SolvedTree>(oob_lab).is_err());
+    }
+
+    #[test]
+    fn damaged_gen_tree_event_and_mapping_json_are_rejected_or_safe() {
+        use hep_rjr::engine::{FrameId, GroupId};
+        use hep_rjr::gen::{
+            EventMapping, GenFrameId, GenTree, GenTreeBuilder, GeneratedEvent, MomentumSpec,
+            SeededRng,
+        };
+
+        let mut gb = GenTreeBuilder::new_pp("LAB", 1000.0);
+        let lab = gb.lab_frame();
+        let x = gb.add_decay_frame("X", lab, 400.0).unwrap();
+        let r = gb.add_resonance_frame("R", x, 150.0, 10.0).unwrap();
+        gb.set_resonance_mass_range(r, 80.0, 250.0).unwrap();
+        let v0 = gb.add_visible_frame("V0", r, 10.0).unwrap();
+        let i0 = gb.add_invisible_frame("I0", r, 5.0).unwrap();
+        let v1 = gb.add_visible_frame("V1", x, 15.0).unwrap();
+        gb.set_lab_pt(MomentumSpec::Exponential { mean: 40.0 })
+            .unwrap();
+        let gen_tree = gb.build().unwrap();
+        let gen_event = gen_tree.generate(&mut SeededRng::new(7)).unwrap();
+
+        // Valid round-trips succeed.
+        let tree_val = serde_json::to_value(&gen_tree).unwrap();
+        let event_val = serde_json::to_value(&gen_event).unwrap();
+        assert!(serde_json::from_value::<GenTree>(tree_val.clone()).is_ok());
+        assert!(serde_json::from_value::<GeneratedEvent>(event_val.clone()).is_ok());
+
+        // Systematic single-node damage of GenTree: rejected or generates without panicking.
+        let (mut tree_loaded, mut tree_rejected) = (0, 0);
+        for_each_damage(&tree_val, |damaged, _| {
+            let Ok(tree) = serde_json::from_str::<GenTree>(damaged) else {
+                tree_rejected += 1;
+                return;
+            };
+            tree_loaded += 1;
+            let _ = tree.generate(&mut SeededRng::new(11));
+        });
+        assert!(tree_rejected > 200, "{tree_rejected}");
+        assert!(tree_loaded > 50, "{tree_loaded}");
+
+        // Explicit cyclic / out-of-bounds / invalid sqrt_s GenTree corruptions are rejected.
+        let mut cyclic_tree = tree_val.clone();
+        cyclic_tree["frames"][1]["children"] = json!([1, 2]);
+        assert!(serde_json::from_value::<GenTree>(cyclic_tree).is_err());
+
+        let mut huge_s = tree_val.clone();
+        huge_s["pp_sqrt_s"] = json!(1e200);
+        assert!(serde_json::from_value::<GenTree>(huge_s).is_err());
+
+        let mut bad_min_mass = tree_val.clone();
+        bad_min_mass["frames"][0]["min_possible_mass"] = json!(0.0);
+        assert!(serde_json::from_value::<GenTree>(bad_min_mass).is_err());
+
+        // Systematic single-node damage of GeneratedEvent: rejected or queries never panic/hang.
+        let (mut ev_loaded, mut ev_rejected) = (0, 0);
+        for_each_damage(&event_val, |damaged, _| {
+            let Ok(ev) = serde_json::from_str::<GeneratedEvent>(damaged) else {
+                ev_rejected += 1;
+                return;
+            };
+            ev_loaded += 1;
+            for id in 0..=ev.n_frames() {
+                let f = GenFrameId(id);
+                let _ = ev.four_vector(f);
+                let _ = ev.four_vector_in(f, ev.lab_frame());
+                let _ = ev.charge(f);
+                let _ = ev.cos_decay_angle(f);
+            }
+        });
+        assert!(ev_rejected > 150, "{ev_rejected}");
+        assert!(ev_loaded > 200, "{ev_loaded}");
+
+        // Explicit cyclic child list in GeneratedEvent would previously hang charge(); now rejected.
+        let mut cyclic_event = event_val.clone();
+        cyclic_event["frames"][1]["children"] = json!([1, 2]);
+        assert!(serde_json::from_value::<GeneratedEvent>(cyclic_event).is_err());
+
+        // EventMapping round-trip and duplicate-key rejection.
+        let mut mapping = EventMapping::new();
+        mapping
+            .map_visible(v1, FrameId(3))
+            .map_combinatoric(GroupId(0), &[(v0, FrameId(4))], true)
+            .map_invisible(GroupId(1), &[i0]);
+        let map_val = serde_json::to_value(&mapping).unwrap();
+        assert!(serde_json::from_value::<EventMapping>(map_val.clone()).is_ok());
+
+        let mut dup_vis = map_val.clone();
+        dup_vis["visible_maps"] = json!([[v1.0, 3], [v0.0, 3]]);
+        assert!(serde_json::from_value::<EventMapping>(dup_vis).is_err());
+
+        let mut dup_comb = map_val.clone();
+        let entry = dup_comb["combinatoric_maps"][0].clone();
+        dup_comb["combinatoric_maps"]
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+        assert!(serde_json::from_value::<EventMapping>(dup_comb).is_err());
+
+        let mut dup_inv = map_val.clone();
+        dup_inv["invisible_maps"] = json!([[1, [i0.0]], [1, [i0.0]]]);
+        assert!(serde_json::from_value::<EventMapping>(dup_inv).is_err());
     }
 }

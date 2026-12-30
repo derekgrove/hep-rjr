@@ -88,8 +88,8 @@ impl GenTree {
             .map_err(|e| e.in_event(idx))
     }
 
-    /// Samples the mass of the lab frame's child: from the configured hard-scatter
-    /// distribution if there is one, or else like that of any other frame.
+    /// Samples the mass of the lab frame's child from `pp_invariant_mass` if
+    /// configured, or otherwise using the frame's own mass/resonance definition.
     fn sample_root_mass(&self, root: GenFrameId, rng: &mut SeededRng) -> Result<f64, RjrError> {
         let (Some(ecm), Some(spec)) = (self.pp_sqrt_s, self.pp_invariant_mass) else {
             let upper_bound = self.pp_sqrt_s.unwrap_or(f64::INFINITY);
@@ -321,8 +321,8 @@ fn sample_pdf_rapidity(ratio: f64, y_max: f64, rng: &mut SeededRng) -> f64 {
     0.0
 }
 
-/// Gives `frame` the momentum `p` in its production frame and the matching boost
-/// between the two.
+/// Stores `frame`'s four-momentum `p` in its production frame and computes the
+/// corresponding parent boost vector.
 fn set_production_momentum(frame: &mut GeneratedFrame, p: FourVector) {
     let mut boost = Vec3::ZERO;
     if !frame.kind.is_terminal() && frame.mass > MIN_BOOSTABLE_MASS {

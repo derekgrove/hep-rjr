@@ -203,7 +203,8 @@ impl JigsawGraph<'_> {
         }
     }
 
-    /// Jigsaws read by the minimum masses of `jid` and its downstream jigsaws
+    /// Collects all jigsaws whose output states feed into the minimum-mass
+    /// calculations of `jid` and its downstream jigsaws
     /// (`InvisibleJigsaw::FillInvisibleMassJigsawDependancies`).
     fn collect_mass_dependencies(&self, jid: JigsawId, out: &mut Vec<JigsawId>) {
         let j = &self.jigsaws[jid.0];

@@ -23,9 +23,9 @@ trait Column: Sized {
 
     fn with_capacity(n_events: usize) -> Self;
     fn push(&mut self, field: &Self::Field);
-    /// Appends the entry of an event without a solution.
+    /// Appends the entry for an invalid event (no solution).
     fn push_invalid(&mut self);
-    /// Appends the entries of the events that follow.
+    /// Appends all entries from a subsequent chunk of events.
     fn append(&mut self, later: Self);
     fn into_py(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>>;
 }

@@ -404,8 +404,8 @@ impl StateStore {
         id
     }
 
-    /// Resets this store, a used clone of `template`, without reallocating the state
-    /// arena or per-state vectors.
+    /// Resets this store (previously cloned from `template`) in place without
+    /// reallocating the state arena or per-state element buffers.
     pub fn reset_from_template(&mut self, template: &Self) {
         self.states.truncate(template.states.len());
         for (dst, src) in self.states.iter_mut().zip(&template.states) {

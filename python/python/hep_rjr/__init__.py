@@ -347,8 +347,9 @@ def _regular_offsets(n_events: int, width: int) -> _np.ndarray:
 
 
 def _flatten_table(table: _np.ndarray) -> tuple[_np.ndarray, _np.ndarray]:
-    """Returns the ``(offsets, values)`` of an ``(n_events, width)`` array."""
-    return _regular_offsets(*table.shape), _np.ascontiguousarray(table).reshape(-1)
+    """Return ``(offsets, values)`` for a regular 2D ``(n_events, width)`` array."""
+    n_events, width = table.shape
+    return _regular_offsets(n_events, width), _np.ascontiguousarray(table).reshape(-1)
 
 
 # Awkward Array
@@ -472,7 +473,8 @@ def _as_jagged(x: Any, *, default_empty_dtype=_np.float64, label: str = "input")
             "numpy",
         )
     if _is_awkward(x):
-        return *_awkward_to_jagged(x, default_empty_dtype, label), "awkward"
+        offsets, values = _awkward_to_jagged(x, default_empty_dtype, label)
+        return offsets, values, "awkward"
     if _is_arrow(x):
         if not _is_arrow_list(x):
             raise TypeError(
@@ -485,7 +487,8 @@ def _as_jagged(x: Any, *, default_empty_dtype=_np.float64, label: str = "input")
             )
         return offsets, values.to_numpy(zero_copy_only=False), "arrow"
     if isinstance(x, _np.ndarray) and x.ndim == 2:
-        return *_flatten_table(_reject_masked_numpy(x, label)), "numpy"
+        offsets, values = _flatten_table(_reject_masked_numpy(x, label))
+        return offsets, values, "numpy"
     raise TypeError(
         f"{label}: expected an Awkward Array, PyArrow ListArray/LargeListArray, or (offsets, values) tuple; "
         f"got {type(x).__name__}"
@@ -642,7 +645,8 @@ def _extract_collection(
     if isinstance(obj, tuple):
         if len(obj) == 5:
             labels = [f"{name}.offsets", *(f"{name}[{i}]" for i in range(1, 5))]
-            return tuple(map(_as_numpy_checked, obj, labels)), "numpy"
+            checked = tuple(_as_numpy_checked(col, lbl) for col, lbl in zip(obj, labels))
+            return checked, "numpy"
         if len(obj) == 4:
             return _align_components(obj, [f"{name}[{i}]" for i in range(4)])
         raise TypeError(
@@ -730,7 +734,8 @@ def _extract_met_columns(met_pt: Any, met_phi: Any, *, cartesian: bool = False):
     elif isinstance(met_pt, tuple) and len(met_pt) == 2:
         components, labels = met_pt, ["met[0]", "met[1]"]
     elif isinstance(met_pt, _np.ndarray) and met_pt.ndim == 2 and met_pt.shape[1] == 2:
-        return _split_columns(_reject_masked_numpy(met_pt, "met")), "numpy"
+        c0, c1 = _split_columns(_reject_masked_numpy(met_pt, "met"))
+        return (c0, c1), "numpy"
     else:
         met = _without_record_nulls(met_pt, "met")
         if not (_is_awkward(met) or isinstance(met, Mapping) or _field_names(met)):
@@ -886,12 +891,14 @@ def _extract_lab_tree_columnar(
     if is_structured:
         for key, column in (events.get("visible") or {}).items():
             add_four_vectors(visible, resolve(key, "frame", frames_by_name), str(key), column)
-        for entry in structured_groups("combinatoric", "Combinatoric", "a combinatoric"):
-            add_combinatoric(*entry)
-        for entry in structured_groups("invisible_met", "Invisible", "an invisible"):
-            add_met(*entry)
-        for entry in structured_groups("invisible_four_vector", "Invisible", "an invisible"):
-            add_four_vectors(invisible_four_vector, *entry)
+        for group, label, column in structured_groups("combinatoric", "Combinatoric", "a combinatoric"):
+            add_combinatoric(group, label, column)
+        for group, label, column in structured_groups("invisible_met", "Invisible", "an invisible"):
+            add_met(group, label, column)
+        for group, label, column in structured_groups(
+            "invisible_four_vector", "Invisible", "an invisible"
+        ):
+            add_four_vectors(invisible_four_vector, group, label, column)
         return n_events or 0, visible, combinatoric, invisible_met, invisible_four_vector
 
     for key, column in events.items():
@@ -963,14 +970,19 @@ def _resolve_output_kind(
 
 
 def _pack_result(result_type, raw: dict[str, Any], kind: str):
-    """Wraps the solver's columns as ``kind`` arrays; jagged ones arrive as ``(offsets, values)``."""
-    columns = (raw[name] for name in result_type._fields)
-    return result_type(
-        *(
-            _wrap_jagged(*column, kind) if isinstance(column, tuple) else _wrap_flat(column, kind)
-            for column in columns
-        )
-    )
+    """Wrap raw solver output columns in the requested array format.
+
+    Jagged index columns arrive from the extension as ``(offsets, values)`` tuples.
+    """
+    packed = []
+    for name in result_type._fields:
+        column = raw[name]
+        if isinstance(column, tuple):
+            offsets, values = column
+            packed.append(_wrap_jagged(offsets, values, kind))
+        else:
+            packed.append(_wrap_flat(column, kind))
+    return result_type(*packed)
 
 
 # ---------------------------------------------------------------------------
@@ -993,7 +1005,8 @@ def to_awkward(offsets_or_jagged: Any, values: Any = None):
     _needs("awkward", "to_awkward()")
     if values is None and _is_awkward(offsets_or_jagged):
         return offsets_or_jagged
-    return _wrap_jagged(*_jagged_parts(offsets_or_jagged, values), "awkward")
+    offsets, flat_values = _jagged_parts(offsets_or_jagged, values)
+    return _wrap_jagged(offsets, flat_values, "awkward")
 
 
 def to_arrow(offsets_or_jagged: Any, values: Any = None):
@@ -1001,7 +1014,8 @@ def to_arrow(offsets_or_jagged: Any, values: Any = None):
     _needs("pyarrow", "to_arrow()")
     if values is None and _is_arrow(offsets_or_jagged):
         return offsets_or_jagged
-    return _wrap_jagged(*_jagged_parts(offsets_or_jagged, values), "arrow")
+    offsets, flat_values = _jagged_parts(offsets_or_jagged, values)
+    return _wrap_jagged(offsets, flat_values, "arrow")
 
 
 # ---------------------------------------------------------------------------
@@ -1159,12 +1173,19 @@ def jets_leps_isr(
             btag_offsets, btags, _ = _as_jagged(
                 jet_is_btag, default_empty_dtype=_np.bool_, label="jet_is_btag"
             )
-            jet_offsets, *components = jet_columns
-            jet_offsets, (*components, btags) = _align_jagged(
-                [*((jet_offsets, component) for component in components), (btag_offsets, btags)],
+            jet_offsets, jet_pt, jet_eta, jet_phi, jet_m = jet_columns
+            jet_offsets, aligned = _align_jagged(
+                [
+                    (jet_offsets, jet_pt),
+                    (jet_offsets, jet_eta),
+                    (jet_offsets, jet_phi),
+                    (jet_offsets, jet_m),
+                    (btag_offsets, btags),
+                ],
                 ["jets.pt", "jets.eta", "jets.phi", "jets.m", "jet_is_btag"],
             )
-            jet_columns = (jet_offsets, *components)
+            jet_pt, jet_eta, jet_phi, jet_m, btags = aligned
+            jet_columns = (jet_offsets, jet_pt, jet_eta, jet_phi, jet_m)
         else:
             btags, _ = _as_flat(jet_is_btag, "jet_is_btag")
 

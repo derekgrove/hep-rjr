@@ -532,7 +532,7 @@ impl LabTree {
     }
 }
 
-/// `slots`, or nothing if none of them is configured.
+/// Returns `slots` if any entry differs from `T::default()`, or an empty `Vec` otherwise.
 fn unless_all_default<T: Default + PartialEq>(slots: Vec<T>) -> Vec<T> {
     if slots.iter().all(|slot| *slot == T::default()) {
         Vec::new()
@@ -643,7 +643,7 @@ impl TreeSpec {
         b.build()
     }
 
-    /// Adds the frames once their parents exist, otherwise in input order.
+    /// Adds frames in topological parent-before-child order, preserving input order among peers.
     fn add_frames(&self, b: &mut TreeBuilder) -> Result<BTreeMap<&str, FrameId>, RjrError> {
         let mut names = BTreeSet::from([self.lab.as_str()]);
         for f in &self.frames {

@@ -360,6 +360,8 @@ class BinomialIntervalTests(unittest.TestCase):
                 inner = diag._binomial_interval(7, 19, confidence=confidence, method=method)
                 self.assertTrue(outer[0] < inner[0] < inner[1] < outer[1])
                 outer = inner
+        with self.assertRaises(ValueError):
+            diag._binomial_interval(5, 10, method="unknown")
 
 
 class BinSpecTests(unittest.TestCase):
@@ -447,6 +449,7 @@ class BinnedStatisticsTests(unittest.TestCase):
 class CorrelationTests(unittest.TestCase):
     def test_matches_numpy_and_the_rank_definition(self) -> None:
         rng = np.random.default_rng(9)
+        self.assertEqual(len(diag._rankdata_avg(np.empty(0, dtype=np.float64))), 0)
         for n in (2, 3, 40):
             columns = [rng.normal(size=n), rng.integers(0, 4, n).astype(float), rng.normal(size=n) * 1e-150]
             columns.append(columns[0] * 1e120 + 1e119)

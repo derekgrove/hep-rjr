@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use super::{PyEventData, PyLabTree};
-use crate::batch::{parse_on_error, run_batch, EventColumns};
+use crate::batch::{parse_on_error, run_batch, BatchSchedule, EventColumns};
 use crate::convert::{
     extract_offsets, is_mapping, iter_mapping_items, rjr_err_to_py, rjr_value_err, transverse_met,
     FloatInput, FloatSlice, FourVectorColumns, FourVectorSlices, Slice1,
@@ -463,6 +463,7 @@ impl PyLabTree {
                 events.n_events(),
                 parallel,
                 lenient,
+                BatchSchedule::ENGINE,
                 new_worker,
                 |n_events| ObservableColumns::with_capacity(observables.len(), n_events),
                 |(workspace, buffer), index, row| {

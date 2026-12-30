@@ -847,10 +847,11 @@ impl Executor<'_> {
     }
 
     /// Checks the assignment currently applied to the child states of `j` against
-    /// all constraints, running its nested jigsaws in between.
+    /// all constraints, running nested dependency jigsaws in between.
     ///
-    /// A nested jigsaw that cannot resolve the trial makes it not viable; its
-    /// error is kept in `rejection`. Any other error is structural and propagates.
+    /// If a nested jigsaw rejects the trial with an input or override error, the
+    /// trial is marked non-viable and the error is saved in `rejection`. Structural
+    /// errors propagate immediately.
     pub fn trial_is_viable(
         &mut self,
         j: &Jigsaw,

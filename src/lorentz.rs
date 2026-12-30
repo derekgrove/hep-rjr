@@ -620,8 +620,8 @@ pub fn get_p(mp: f64, mc1: f64, mc2: f64) -> f64 {
 #[inline]
 pub fn phi_mpi_pi(mut x: f64) -> f64 {
     const TWO_PI: f64 = 2.0 * PI;
-    // Stepping by 2 pi, as ROOT does, would take too long from here on, and would never end once
-    // 2 pi is less than the spacing between neighboring numbers.
+    // Stepping by 2*pi, as ROOT does, becomes slow for large angles and never terminates once
+    // 2*pi falls below the ULP spacing between neighboring floating-point values.
     const MAX_STEPPED: f64 = 1e4;
 
     if !x.is_finite() {

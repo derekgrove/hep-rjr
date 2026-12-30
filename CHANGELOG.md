@@ -8,8 +8,8 @@ Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagn
 
 ### Changed
 - **Faster ISR solvers:** `jets_leps_isr` scans each hemisphere assignment and its mirror image once instead of twice (1.2x to 2.5x faster, growing with multiplicity). The parallel columnar runners solve runs of rows per task (about 1.9x faster).
-- **Faster Python bindings:** batches of 100k events take 1.4x to 2x less time, and single events and `LabTree.analyze` several times less. Parallel batches of about 100 events or fewer can cost up to about 25 us more per call.
-- **Stricter `LabTree` JSON:** `LabTree::from_json_str` and unpickling rebuild the tree with `TreeBuilder` and reject JSON whose stored states, dependencies or schedule do not follow from its frames, groups and jigsaws. Damaged files could previously load and give wrong masses.
+- **Faster Python bindings:** batches of 100k events take 1.4x to 2x less time, and single events and `LabTree.analyze` several times less. Small parallel ISR batches (< 24 events) run sequentially to avoid Rayon scheduling overhead.
+- **Stricter JSON deserialization:** `LabTree::from_json_str` and unpickling rebuild the tree with `TreeBuilder` and reject JSON whose stored states, dependencies or schedule do not follow from its frames, groups and jigsaws. `SolvedTree`, `GenTree`, `GeneratedEvent`, and `EventMapping` also validate frame IDs, bounds, acyclicity, kinematic constraints, and unique keys on load instead of allowing corrupt graphs to panic or hang.
 - `NanoAodSelection` ranks an object with NaN `pt` first regardless of the sign of the NaN, so its event is reported as invalid instead of depending on the platform.
 - `GenTreeBuilder::build` rejects a `sqrt_s` whose square overflows (above about 1.3e154). The limits on `pz` and Feynman-x were lost for such values.
 

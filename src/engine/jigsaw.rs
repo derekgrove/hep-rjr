@@ -732,13 +732,13 @@ impl InvisibleRuleContext<'_> {
         (i < self.n_children()).then(|| self.child_state_minimum_mass(i))
     }
 
-    /// The first `n_visible()` dependency slots hold the visible states...
+    /// Returns the visible dependency states (stored in the first half of `dep_states`).
     fn visible_states(&self, slot: usize) -> Option<&[StateId]> {
         let (visible, _) = self.j.dep_states.split_at(self.n_visible());
         visible.get(slot).map(Vec::as_slice)
     }
 
-    /// ... and the second half the mass-frame states.
+    /// Returns the mass-frame dependency states (stored in the second half of `dep_states`).
     fn mass_frame_states(&self, slot: usize) -> Option<&[StateId]> {
         let (_, mass_frames) = self.j.dep_states.split_at(self.n_visible());
         mass_frames.get(slot).map(Vec::as_slice)

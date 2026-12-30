@@ -3,6 +3,8 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "serde")]
+use crate::engine::errors::ensure_topology;
 use crate::engine::errors::invalid_topology;
 use crate::engine::query::boost_along_tree;
 use crate::engine::Charge;
@@ -29,10 +31,111 @@ pub(super) struct GeneratedFrame {
 
 /// Truth-level kinematics of a single generated Monte Carlo event from [`GenTree`](crate::gen::GenTree).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(try_from = "GeneratedEventRaw")
+)]
 pub struct GeneratedEvent {
     pub(super) lab_frame: GenFrameId,
     pub(super) frames: Vec<GeneratedFrame>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+struct GeneratedEventRaw {
+    lab_frame: GenFrameId,
+    frames: Vec<GeneratedFrame>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<GeneratedEventRaw> for GeneratedEvent {
+    type Error = RjrError;
+
+    fn try_from(raw: GeneratedEventRaw) -> Result<Self, Self::Error> {
+        let n_frames = raw.frames.len();
+        ensure_topology(n_frames > 0, || "GeneratedEvent has no frames".to_owned())?;
+        ensure_topology(raw.lab_frame.0 < n_frames, || {
+            format!(
+                "GeneratedEvent lab_frame {} is out of bounds (n_frames={n_frames})",
+                raw.lab_frame
+            )
+        })?;
+        ensure_topology(raw.frames[raw.lab_frame.0].parent.is_none(), || {
+            "GeneratedEvent lab_frame must not have a parent".to_owned()
+        })?;
+
+        for (i, frame) in raw.frames.iter().enumerate() {
+            ensure_topology(frame.id == GenFrameId(i), || {
+                format!(
+                    "GeneratedEvent frame at index {i} has mismatched id {}",
+                    frame.id
+                )
+            })?;
+            ensure_topology(frame.prod_frame.0 < n_frames, || {
+                format!(
+                    "GeneratedEvent frame '{}' has out-of-bounds prod_frame {}",
+                    frame.name, frame.prod_frame
+                )
+            })?;
+            if i != raw.lab_frame.0 {
+                let parent = frame.parent.ok_or_else(|| {
+                    invalid_topology(format!(
+                        "GeneratedEvent non-lab frame '{}' has no parent",
+                        frame.name
+                    ))
+                })?;
+                ensure_topology(parent.0 < n_frames, || {
+                    format!(
+                        "GeneratedEvent frame '{}' has out-of-bounds parent {parent}",
+                        frame.name
+                    )
+                })?;
+            }
+            for (pos, &child) in frame.children.iter().enumerate() {
+                ensure_topology(child.0 < n_frames, || {
+                    format!(
+                        "GeneratedEvent frame '{}' has out-of-bounds child {child}",
+                        frame.name
+                    )
+                })?;
+                ensure_topology(raw.frames[child.0].parent == Some(GenFrameId(i)), || {
+                    format!(
+                        "GeneratedEvent child {child} of frame '{}' does not point back to parent {}",
+                        frame.name, frame.id
+                    )
+                })?;
+                ensure_topology(!frame.children[..pos].contains(&child), || {
+                    format!(
+                        "GeneratedEvent frame '{}' lists duplicate child {child}",
+                        frame.name
+                    )
+                })?;
+            }
+        }
+
+        // Verify the frames form a single connected acyclic tree rooted at `lab_frame`.
+        let mut visited = vec![false; n_frames];
+        let mut stack = vec![raw.lab_frame];
+        while let Some(id) = stack.pop() {
+            ensure_topology(!visited[id.0], || {
+                format!(
+                    "GeneratedEvent contains a cycle involving frame '{}'",
+                    raw.frames[id.0].name
+                )
+            })?;
+            visited[id.0] = true;
+            stack.extend(&raw.frames[id.0].children);
+        }
+        ensure_topology(visited.iter().all(|&seen| seen), || {
+            "GeneratedEvent contains frames unreachable from lab_frame".to_owned()
+        })?;
+
+        Ok(Self {
+            lab_frame: raw.lab_frame,
+            frames: raw.frames,
+        })
+    }
 }
 
 impl GeneratedEvent {

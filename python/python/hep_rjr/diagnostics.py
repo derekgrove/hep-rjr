@@ -54,7 +54,7 @@ _PALETTE: tuple[str, ...] = (
 )
 _LINE_STYLES: tuple[str, ...] = ("solid", "dashed", "dashdot", "dotted", "longdash")
 
-# Text-card looks: neutral under/overflow notes and notes that flag a problem.
+# Styles for annotation boxes: neutral under/overflow notes and warning callouts.
 _NOTE_STYLE: dict[str, Any] = {"color": "#333333", "border": "#CCCCCC", "rx": 3.0}
 _ALERT_STYLE: dict[str, Any] = {"color": "#8B1A00", "border": "#E2B4AC", "rx": 3.0}
 
@@ -98,7 +98,7 @@ def _import_hep_fig() -> Any:
 
 
 def _grid_header(experiment: str, status: str | None) -> str | None:
-    """TLatex header of a multi-panel grid, e.g. ``#bf{CMS} #it{Preliminary}`` (``None`` without experiment)."""
+    """Build the TLatex header for a multi-panel grid (e.g. ``#bf{CMS} #it{Preliminary}``), or ``None`` when ``experiment == "none"``."""
     name = experiment.strip().lower()
     if name == "none":
         return None
@@ -140,7 +140,7 @@ def _maybe_save(fig: Any, out: PathLike | None, dpi: float) -> Any:
 
 
 def _strip_dangling_tlatex(prefix: str, next_char: str = "") -> str:
-    """Strip a trailing ``#``, ``_`` or ``^``, and a ``#command`` cut in the middle (before a letter *next_char*)."""
+    """Strip trailing ``#``, ``_``, or ``^``, and any ``#command`` truncated mid-word before alphabetic *next_char*."""
     out = prefix.rstrip()
     if next_char.isalpha():
         out = re.sub(r"#[A-Za-z]+$", "", out)
@@ -394,7 +394,8 @@ def _fraction_hist(values: Any, edges: np.ndarray, *, clip: bool = True) -> tupl
     v = np.asarray(values, dtype=np.float64).ravel()
     v = v[np.isfinite(v)]
     counts, _ = np.histogram(np.clip(v, edges[0], edges[-1]) if clip else v, bins=edges)
-    return counts / max(len(v), 1), *_count_outside(v, edges)
+    n_under, n_over = _count_outside(v, edges)
+    return counts / max(len(v), 1), n_under, n_over
 
 
 def _iter_bins(x: np.ndarray, edges: np.ndarray) -> Iterator[tuple[float, float, np.ndarray]]:
@@ -471,7 +472,7 @@ def _add_step_overlay(
     fill_alpha: float,
     line_width: float = 2.1,
 ) -> None:
-    """Draw a semi-transparent filled step histogram with a crisp outline in the look of the given *series*."""
+    """Draw a semi-transparent filled step histogram with a crisp outline styled for *series*."""
     series_color, line_style = _series_look(series)
     color = color or series_color
     zorder = 4.0 + 0.2 * series
@@ -530,14 +531,14 @@ def _add_text_box(
 
 
 def _add_center_note(panel: Any, text: str) -> None:
-    """Explain in the middle of the panel why there is nothing to see."""
+    """Place a centered status message inside an empty panel."""
     panel.add_annotation(
         text, 0.5, 0.5, coords="axes", align="center", color="#555555", bg="#FFFFFF", bg_alpha=0.85
     )
 
 
 def _mark_empty(panel: Any, text: str) -> None:
-    """Give a panel without any data a unit y-axis, no legend, and an explanation."""
+    """Configure an empty panel with a [0, 1] y-axis, hidden legend, and centered message."""
     panel.set_y_axis(range=(0.0, 1.0))
     panel.legend(pos="none")
     _add_center_note(panel, text)
@@ -569,7 +570,7 @@ def _add_sidebar_legend(
     width_frac: float = 0.33,
     sizes: tuple[float, float] = (0.023, 0.019),
 ) -> None:
-    """Move the first panel's legend to a right sidebar; *sizes* are the fonts for up to and above 10 rows."""
+    """Move panel 0's legend to a right sidebar, using ``sizes[0]`` for <= 10 rows and ``sizes[1]`` for > 10 rows."""
     fig.sidebar_right(width_frac=width_frac).add_legend(
         title=title, panel=0, ncol=1 if n_rows <= 14 else 2, frame=True, size=sizes[0] if n_rows <= 10 else sizes[1]
     )
@@ -705,7 +706,7 @@ def _get_field(source: Any, name: str) -> Any:
 
 
 def _valid_flags(source: Any) -> np.ndarray | None:
-    """Return the ``valid`` column of *source* with missing entries counted as invalid, or ``None`` without one."""
+    """Return the boolean ``valid`` mask of *source* (treating missing entries as invalid), or ``None`` if absent."""
     if not _has_field(source, "valid"):
         return None
     flags, present = _to_1d_flags(_get_field(source, "valid"))
@@ -763,11 +764,14 @@ def _solve_tree_series(tree: Any, events: Sequence[Any], frame: Any) -> np.ndarr
 
 def _rankdata_avg(a: np.ndarray) -> np.ndarray:
     """Compute average ranks (1-based) in vectorized pure NumPy, matching ``scipy.stats.rankdata``."""
+    n = len(a)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
     order = np.argsort(a)
     ordered = a[order]
     starts = np.flatnonzero(np.append(True, ordered[1:] != ordered[:-1]))
-    stops = np.append(starts[1:], len(a))
-    ranks = np.empty(len(a))
+    stops = np.append(starts[1:], n)
+    ranks = np.empty(n, dtype=np.float64)
     ranks[order] = np.repeat(0.5 * (starts + stops + 1), stops - starts)
     return ranks
 
@@ -1127,7 +1131,8 @@ def _populate_boost_ladder(
     log_y = is_gamma if log_y is None else bool(log_y)
 
     if is_gamma:
-        pooled = np.concatenate([np.empty(0), *(values for _, values in per_frame)])
+        non_empty = [values for _, values in per_frame if len(values) > 0]
+        pooled = np.concatenate(non_empty) if non_empty else np.empty(0)
         gamma_max = float(np.percentile(pooled, 99.5)) * 1.4 if len(pooled) > 0 else 30.0
         default_range = (1.0, max(gamma_max, 10.0 if warn_gamma is None else warn_gamma * 2.0, 5.0))
     else:
@@ -1425,8 +1430,11 @@ def jigsaw_comparison(
     labels: list[str] = []
     samples: list[np.ndarray] = []
     for label, raw in series.items():
-        is_tree_series = isinstance(raw, tuple) and len(raw) == 3 and hasattr(raw[0], "analyze")
-        values = _solve_tree_series(*raw) if is_tree_series else _to_1d_float(raw)
+        if isinstance(raw, tuple) and len(raw) == 3 and hasattr(raw[0], "analyze"):
+            tree, events, frame = raw
+            values = _solve_tree_series(tree, events, frame)
+        else:
+            values = _to_1d_float(raw)
         labels.append(_truncate_label(label, 36))
         samples.append(values[np.isfinite(values)])
     references = [(str(label), float(value)) for label, value in (reference_lines or {}).items()]
@@ -1622,7 +1630,7 @@ def correlation_matrix(
                 f"Observable {label!r} length ({len(column)}) != first observable length ({len(columns[0])})"
             )
 
-    # Reduce the columns (and below the traces) to valid events.
+    # Filter columns (and traces below) to valid events.
     valid = _valid_flags(source)
     if valid is None:
         valid = np.ones(len(columns[0]) if columns else len(traces or ()), dtype=np.bool_)
@@ -1784,7 +1792,8 @@ def _populate_shift_panel(
     values = values[np.isfinite(values)]
     lo, hi = default_range
     if len(values) > 0 and not np.any((values >= lo) & (values <= hi)):
-        default_range = _include_zero(*_auto_range(values, pad_frac=0.08))
+        auto_lo, auto_hi = _auto_range(values, pad_frac=0.08)
+        default_range = _include_zero(auto_lo, auto_hi)
     edges, (x_lo, x_hi) = _resolve_1d_edges(bins, x_range, default_range, range_name=range_name)
 
     panel.set_title(title)
@@ -1941,7 +1950,7 @@ def _populate_mperp_by_gamma(panel: Any, source: Any, bins: Any) -> None:
 
 
 def _populate_scale_fallback(panel: Any, source: Any, bins: Any) -> None:
-    """Draw the first available mass, boost or momentum scale of a result without ``m_perp`` and ``gamma_t``."""
+    """Fallback panel drawing the first available mass, boost, or momentum scale when ``m_perp``/``gamma_t`` are absent."""
     scales = [
         ("m_perp", "M_{#perp} [GeV]", "Transverse Mass Scale", 500.0),
         ("gamma_t", "#gamma_{#perp}", "Transverse Boost Scale", 2.0),
@@ -2103,9 +2112,11 @@ def overview(
     plateau_panel, top_right, angular_panel, bottom_right = fig.grid(2, 2, col_gap=26.0, row_gap=38.0)
 
     plateau_panel.set_title("ISR Recoil Plateau")
+    pt_isr, r_isr = _valid_columns(source, "pt_isr", "r_isr")
     _populate_isr_plateau(
         plateau_panel,
-        *_valid_columns(source, "pt_isr", "r_isr"),
+        pt_isr,
+        r_isr,
         bins=panel_bins["plateau"],
         profile_bins=profile_bins,
         reference_ratio=reference_ratio,
@@ -2136,7 +2147,7 @@ def overview(
 
 
 class _BoxStyle(NamedTuple):
-    """Look of a frame node or group badge; *label* describes it in the frame key."""
+    """Visual styling for a frame node or group badge; *label* appears in the sidebar frame key."""
 
     fill: str
     border: str
@@ -2223,9 +2234,9 @@ def _layout_topology_tree(
 def _frame_conditions(
     groups: Sequence[Mapping[str, Any]], frames_by_id: Mapping[int, Mapping[str, Any]], *, space: str = ""
 ) -> dict[int, str]:
-    """Describe what groups require of their frames: a multiplicity (``#geq1``, ``=2``) or a mass (``m#geq50``).
+    """Format per-frame group constraints as multiplicity (``#geq1``, ``=2``) or mass (``m#geq50``) tags.
 
-    *space* separates relation and number of a multiplicity.
+    *space* is inserted between the relation symbol and the count for multiplicity constraints.
     """
     conditions: dict[int, str] = {}
     for group in groups:
@@ -2601,21 +2612,36 @@ def tree_diagram(
 
 def _betacf(a: float, b: float, x: float) -> float:
     """Evaluate the continued fraction of the regularized incomplete beta function (modified Lentz method)."""
-    tiny = 1.0e-300  # Replaces zero denominators.
+    fpmin = 1.0e-300
     c = 1.0
-    d = 1.0 / ((1.0 - (a + b) * x / (a + 1.0)) or tiny)
+    d = 1.0 - (a + b) * x / (a + 1.0)
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
     h = d
     for m in range(1, 201):
         a_2m = a + 2 * m
         even = m * (b - m) * x / ((a - 1.0 + 2 * m) * a_2m)
-        d = 1.0 / ((1.0 + even * d) or tiny)
-        c = (1.0 + even / c) or tiny
+        d = 1.0 + even * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + even / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
         h *= d * c
+
         odd = -(a + m) * (a + b + m) * x / (a_2m * (a + 1.0 + 2 * m))
-        d = 1.0 / ((1.0 + odd * d) or tiny)
-        c = (1.0 + odd / c) or tiny
-        h *= d * c
-        if abs(d * c - 1.0) < 3.0e-15:
+        d = 1.0 + odd * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + odd / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3.0e-15:
             break
     return h
 
@@ -2647,16 +2673,21 @@ def _invert_cdf(cdf: Callable[[float], float], probability: float, lo: float, hi
 
 
 def _beta_ppf(probability: float, a: float, b: float) -> float:
-    """Inverse of ``I_x(a, b)``."""
-    return 1.0 if probability >= 1.0 else _invert_cdf(lambda x: _betainc(a, b, x), probability, 0.0, 1.0)
+    """Inverse of ``I_x(a, b)`` for ``probability`` in ``[0, 1]``."""
+    if probability <= 0.0:
+        return 0.0
+    if probability >= 1.0:
+        return 1.0
+    return _invert_cdf(lambda x: _betainc(a, b, x), probability, 0.0, 1.0)
 
 
 def _binomial_interval(
     k: int, n: int, *, confidence: float = 0.6826894921370859, method: str = "clopper-pearson"
 ) -> tuple[float, float]:
-    """Compute the exact Clopper-Pearson or the Wilson binomial confidence interval ``(lo, hi)`` of ``k / n``."""
+    """Compute the exact Clopper-Pearson or Wilson binomial confidence interval ``(lo, hi)`` for ``k / n``."""
     if n <= 0:
         return (0.0, 1.0)
+    k = max(0, min(int(k), int(n)))
     tail = 0.5 * (1.0 - confidence)
     if method == "wilson":
         inv_sqrt2 = 1.0 / math.sqrt(2.0)
@@ -2667,11 +2698,11 @@ def _binomial_interval(
         center = (p + 0.5 * z2 / n) / denominator
         half = (z * math.sqrt((p * (1.0 - p) + 0.25 * z2 / n) / n)) / denominator
         return (max(0.0, center - half), min(1.0, center + half))
-    if k == 0:
-        return (0.0, 1.0 - tail ** (1.0 / n))
-    if k == n:
-        return (tail ** (1.0 / n), 1.0)
-    return (_beta_ppf(tail, float(k), float(n - k + 1)), _beta_ppf(1.0 - tail, float(k + 1), float(n - k)))
+    if method == "clopper-pearson":
+        lo = 0.0 if k == 0 else (tail ** (1.0 / n) if k == n else _beta_ppf(tail, float(k), float(n - k + 1)))
+        hi = 1.0 if k == n else (1.0 - tail ** (1.0 / n) if k == 0 else _beta_ppf(1.0 - tail, float(k + 1), float(n - k)))
+        return (max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi)))
+    raise ValueError(f"Unknown binomial interval method {method!r}")
 
 
 # Percentiles of the 68% interval, the IQR and the median.
@@ -2874,7 +2905,8 @@ def resolution_profile(
     panel = fig.panel(id="resolution_profile", title=title)
 
     if x is None:
-        default_range = _include_zero(*_auto_range(residuals, pad_frac=0.10, fallback=(-1.0, 1.0)))
+        auto_lo, auto_hi = _auto_range(residuals, pad_frac=0.10, fallback=(-1.0, 1.0))
+        default_range = _include_zero(auto_lo, auto_hi)
         edges, eff_x_range = _resolve_1d_edges(bins, x_range, default_range)
         _set_axes(panel, residual_title, eff_x_range)
         if len(residuals) == 0:
@@ -2920,12 +2952,13 @@ def resolution_profile(
     if centers:
         _populate_resolution_bands(panel, centers, profiles, show_iqr=show_iqr, show_68=show_68)
         p16, p50, p84 = np.percentile(residuals, [15.865525393145708, 50.0, 84.1344746068543])
+        n_under, n_over = _count_outside(x_values, edges)
         lines = [
             f"n = {len(residuals)}",
             f"global med = {p50:+.4g}",
             f"global #sigma_{{68}} = {0.5 * (p84 - p16):.4g}",
             dropped_note,
-            _under_over_note(*_count_outside(x_values, edges), prefix="x "),
+            _under_over_note(n_under, n_over, prefix="x "),
         ]
         _add_text_box(panel, lines, size=0.025)
     else:
@@ -3075,14 +3108,18 @@ def combinatoric_efficiency(
         overall = n_correct / n_total
         ci_lo, ci_hi = _binomial_interval(n_correct, n_total, confidence=level, method=method)
         # Place the left stats card and right legend independently in the quieter half-corner.
-        middle = max(1, len(efficiencies) // 2)
-        left = np.mean(efficiencies[:middle] or overall)
-        right = np.mean(efficiencies[middle:] or left)
+        if efficiencies:
+            middle = max(1, len(efficiencies) // 2)
+            left = float(np.mean(efficiencies[:middle]))
+            right = float(np.mean(efficiencies[middle:])) if middle < len(efficiencies) else left
+        else:
+            left = right = overall
         legend_pos = "bottom-right" if right >= 0.55 else "top-right"
+        n_under, n_over = _count_outside(x_values, edges)
         lines = [
             f"Overall: {100.0 * overall:.1f}% ({n_correct}/{n_total})",
             f"{level_text} CI: [{100.0 * ci_lo:.1f}%, {100.0 * ci_hi:.1f}%]",
-            _under_over_note(*_count_outside(x_values, edges), prefix="x "),
+            _under_over_note(n_under, n_over, prefix="x "),
         ]
         _add_text_box(panel, lines, "bottom-left" if left >= 0.55 else "top-left", size=0.026)
     if not centers:
