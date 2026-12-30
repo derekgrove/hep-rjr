@@ -152,6 +152,12 @@ class RegressionTests(_FigureTestCase):
             self.assertIn("Underflow: 2", _texts(figure))
             self.assertAlmostEqual(sum(_layers(figure, "hist")[0]["values"]), 1.0)
 
+    def test_angular_edges_without_entries_do_not_warn(self) -> None:
+        """Normalising an empty histogram used to leak ``RuntimeWarning: invalid value encountered in divide``."""
+        result = {"pt_isr": [200.0, 300.0], "r_isr": [0.7, 0.8], "cos_cm": [0.1, 0.2], "cos_s": [0.3, -0.4]}
+        figure = self.assert_draws(diag.overview, result, bins={"angular": [0.5, 0.75, 1.0]})
+        self.assertIn("No valid angular samples", _texts(figure, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2003,15 +2003,14 @@ def _populate_angular_panel(panel: Any, source: Any, bins: Any) -> None:
 
     max_y = 0.0
     for idx, (label, values) in enumerate(distributions):
-        if len(values) == 0:
-            continue
         hist_edges, scale = edges, 1.0
         if has_cos and idx == 2:
             # Delta phi / pi fills only [0, 1]: scale by 0.5 so a uniform distribution there aligns with
             # the density 0.5 of a uniform cos(theta) on [-1, 1].
             hist_edges, scale = np.linspace(0.0, 1.0, max(2, (len(edges) - 1) // 2) + 1), 0.5
-        density = scale * np.histogram(values, bins=hist_edges, density=True)[0]
-        if np.all(np.isfinite(density)):
+        counts, _ = np.histogram(values, bins=hist_edges)
+        if np.any(counts):
+            density = scale * (counts / np.diff(hist_edges) / counts.sum())
             max_y = max(max_y, float(np.max(density)))
             _add_step_overlay(panel, density, hist_edges, label=label, series=idx, fill_alpha=0.14)
 
