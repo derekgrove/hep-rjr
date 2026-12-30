@@ -3,6 +3,7 @@
 
 use core::f64::consts::PI;
 
+use crate::engine::errors::{ensure_input, ensure_topology, invalid_input};
 use crate::error::RjrError;
 use crate::gen::rng::SeededRng;
 use crate::kernels::is_valid_boost;
@@ -48,28 +49,23 @@ pub(crate) fn decay_2body(
     phi: f64,
     z_axis: Vec3,
 ) -> Result<[FourVector; 2], RjrError> {
-    if !(parent_mass.is_finite() && m1.is_finite() && m2.is_finite()) {
-        return Err(RjrError::InvalidInput {
-            message: format!(
+    ensure_input(
+        parent_mass.is_finite() && m1.is_finite() && m2.is_finite(),
+        || {
+            format!(
                 "non-finite masses in 2-body decay: parent={parent_mass}, children=({m1}, {m2})"
-            ),
-        });
-    }
-    if parent_mass < 0.0 || m1 < 0.0 || m2 < 0.0 {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "negative mass in 2-body decay: parent={parent_mass}, children=({m1}, {m2})"
-            ),
-        });
-    }
-    if parent_mass + MASS_THRESHOLD_EPS < m1 + m2 {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "kinematically forbidden 2-body decay: parent mass {parent_mass} < child mass sum {}",
-                m1 + m2
-            ),
-        });
-    }
+            )
+        },
+    )?;
+    ensure_input(parent_mass >= 0.0 && m1 >= 0.0 && m2 >= 0.0, || {
+        format!("negative mass in 2-body decay: parent={parent_mass}, children=({m1}, {m2})")
+    })?;
+    ensure_input(parent_mass + MASS_THRESHOLD_EPS >= m1 + m2, || {
+        format!(
+            "kinematically forbidden 2-body decay: parent mass {parent_mass} < child mass sum {}",
+            m1 + m2
+        )
+    })?;
 
     let p_mag = get_p(parent_mass, m1, m2);
     let cos_t = cos_theta.clamp(-1.0, 1.0);
@@ -86,7 +82,16 @@ pub(crate) fn decay_2body(
     ])
 }
 
-/// Generates an exact unweighted `N`-body (`N >= 2`) Lorentz-invariant
+/// Samples a momentum of magnitude `p_mag` in an isotropic direction.
+fn isotropic_momentum(p_mag: f64, rng: &mut SeededRng) -> Vec3 {
+    let cos_t = rng.uniform(-1.0, 1.0);
+    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+    let phi = rng.uniform(-PI, PI);
+    let (sin_p, cos_p) = math::sincos(phi);
+    Vec3::new(p_mag * sin_t * cos_p, p_mag * sin_t * sin_p, p_mag * cos_t)
+}
+
+/// Generates an exact unweighted `N`-body (`N >= 3`, for two see [`decay_2body`]) Lorentz-invariant
 /// phase-space decay in the parent's rest frame via the **Raubold-Lynch**
 /// algorithm (F. James, CERN 68-15; matching ROOT `TGenPhaseSpace`), using
 /// exclusively [`crate::math`] for transcendentals.
@@ -96,36 +101,28 @@ pub(crate) fn decay_nbody(
     rng: &mut SeededRng,
 ) -> Result<Vec<FourVector>, RjrError> {
     let n = child_masses.len();
-    if n < 2 {
-        return Err(RjrError::InvalidTopology {
-            message: format!("phase-space decay requires >= 2 children, got {n}"),
-        });
-    }
-    if !parent_mass.is_finite() || parent_mass < 0.0 {
-        return Err(RjrError::InvalidInput {
-            message: format!("invalid parent mass {parent_mass} in {n}-body decay"),
-        });
-    }
-
+    // Only a damaged deserialized tree has fewer.
+    ensure_topology(n >= 2, || {
+        format!("phase-space decay requires >= 2 children, got {n}")
+    })?;
+    ensure_input(parent_mass.is_finite() && parent_mass >= 0.0, || {
+        format!("invalid parent mass {parent_mass} in {n}-body decay")
+    })?;
+    // Invariant mass of the first k + 1 children at rest relative to each other.
     let mut cum_min = Vec::with_capacity(n);
     let mut sum_m = 0.0;
     for &m in child_masses {
-        if !m.is_finite() || m < 0.0 {
-            return Err(RjrError::InvalidInput {
-                message: format!("invalid child mass {m} in {n}-body decay"),
-            });
-        }
+        ensure_input(m.is_finite() && m >= 0.0, || {
+            format!("invalid child mass {m} in {n}-body decay")
+        })?;
         sum_m += m;
         cum_min.push(sum_m);
     }
-
-    if parent_mass + MASS_THRESHOLD_EPS < sum_m {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "kinematically forbidden {n}-body decay: parent mass {parent_mass} < child mass sum {sum_m}"
-            ),
-        });
-    }
+    ensure_input(parent_mass + MASS_THRESHOLD_EPS >= sum_m, || {
+        format!(
+            "kinematically forbidden {n}-body decay: parent mass {parent_mass} < child mass sum {sum_m}"
+        )
+    })?;
 
     let excess = (parent_mass - sum_m).max(0.0);
     if excess <= 0.0 {
@@ -133,20 +130,6 @@ pub(crate) fn decay_nbody(
             .iter()
             .map(|&m| FourVector::from_vect_m(Vec3::ZERO, m))
             .collect());
-    }
-
-    if n == 2 {
-        let cos_t = rng.uniform(-1.0, 1.0);
-        let phi = rng.uniform(-PI, PI);
-        let pair = decay_2body(
-            parent_mass,
-            child_masses[0],
-            child_masses[1],
-            cos_t,
-            phi,
-            Vec3::Z_AXIS,
-        )?;
-        return Ok(pair.to_vec());
     }
 
     // Exact Raubold-Lynch upper bound on phase-space weight:
@@ -189,11 +172,9 @@ pub(crate) fn decay_nbody(
     }
 
     if !accepted {
-        return Err(RjrError::InvalidInput {
-            message: format!(
-                "Raubold-Lynch phase-space rejection sampling did not accept within {MAX_RAUBOLD_LYNCH_ATTEMPTS} attempts (n={n}, M={parent_mass})"
-            ),
-        });
+        return Err(invalid_input(format!(
+            "Raubold-Lynch phase-space rejection sampling did not accept within {MAX_RAUBOLD_LYNCH_ATTEMPTS} attempts (n={n}, M={parent_mass})"
+        )));
     }
 
     // Sequential cascade reconstruction from M_1 -> (m_0, m_1) up to M_{n-1} = parent_mass.
@@ -201,27 +182,15 @@ pub(crate) fn decay_nbody(
 
     // Step k = 1: initialize particles 0 and 1 back-to-back in M_1's rest frame
     // (avoids luminal boost when m_0 == 0).
-    {
-        let p1 = p_breakup[1];
-        let cos_t = rng.uniform(-1.0, 1.0);
-        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let phi = rng.uniform(-PI, PI);
-        let (sin_p, cos_p) = math::sincos(phi);
-        let q1 = Vec3::new(p1 * sin_t * cos_p, p1 * sin_t * sin_p, p1 * cos_t);
-        out[0] = FourVector::from_vect_m(-q1, child_masses[0]);
-        out[1] = FourVector::from_vect_m(q1, child_masses[1]);
-    }
+    let q1 = isotropic_momentum(p_breakup[1], rng);
+    out[0] = FourVector::from_vect_m(-q1, child_masses[0]);
+    out[1] = FourVector::from_vect_m(q1, child_masses[1]);
 
     // Steps k = 2..n: emit child k in M_k's rest frame and boost subsystem 0..k
     // from M_{k-1}'s rest frame into M_k's rest frame.
     for k in 2..n {
         let pk = p_breakup[k];
-        let cos_t = rng.uniform(-1.0, 1.0);
-        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let phi = rng.uniform(-PI, PI);
-        let (sin_p, cos_p) = math::sincos(phi);
-        let qk = Vec3::new(pk * sin_t * cos_p, pk * sin_t * sin_p, pk * cos_t);
-
+        let qk = isotropic_momentum(pk, rng);
         out[k] = FourVector::from_vect_m(qk, child_masses[k]);
 
         let e_sub = (pk * pk + inv_mass[k - 1] * inv_mass[k - 1]).sqrt();

@@ -6,7 +6,9 @@ use core::f64::consts::{FRAC_PI_2, PI};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::engine::errors::{ensure_config, ensure_input};
 use crate::error::RjrError;
+use crate::lorentz::clamp_nonneg;
 use crate::math;
 
 /// 2^-53 exact IEEE-754 factor mapping 53-bit integers to `[0.0, 1.0)`.
@@ -144,27 +146,19 @@ impl SeededRng {
         m_min: f64,
         m_max: Option<f64>,
     ) -> Result<f64, RjrError> {
-        if !(pole_mass.is_finite() && pole_mass > 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("Breit-Wigner pole_mass must be finite and > 0, got {pole_mass}"),
-            });
-        }
-        if !(width.is_finite() && width > 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("Breit-Wigner width must be finite and > 0, got {width}"),
-            });
-        }
-        if !(m_min.is_finite() && m_min >= 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("Breit-Wigner m_min must be finite and >= 0, got {m_min}"),
-            });
-        }
+        ensure_config(pole_mass.is_finite() && pole_mass > 0.0, || {
+            format!("Breit-Wigner pole_mass must be finite and > 0, got {pole_mass}")
+        })?;
+        ensure_config(width.is_finite() && width > 0.0, || {
+            format!("Breit-Wigner width must be finite and > 0, got {width}")
+        })?;
+        ensure_config(m_min.is_finite() && m_min >= 0.0, || {
+            format!("Breit-Wigner m_min must be finite and >= 0, got {m_min}")
+        })?;
         if let Some(hi) = m_max {
-            if hi.is_nan() || hi < m_min {
-                return Err(RjrError::InvalidInput {
-                    message: format!("Breit-Wigner mass range [{m_min}, {hi}] is empty or invalid"),
-                });
-            }
+            ensure_input(hi >= m_min, || {
+                format!("Breit-Wigner mass range [{m_min}, {hi}] is empty or invalid")
+            })?;
             if hi == m_min {
                 return Ok(m_min);
             }
@@ -173,12 +167,13 @@ impl SeededRng {
         let m0_sq = pole_mass * pole_mass;
         let mg = pole_mass * width;
         let s_min = m_min * m_min;
+        // An infinite upper limit is the same as none.
+        let s_max = m_max.filter(|hi| hi.is_finite()).map(|hi| hi * hi);
         let theta_lo = math::atan2(s_min - m0_sq, mg);
-        let theta_hi = match m_max {
-            Some(hi) if hi.is_finite() => math::atan2(hi * hi - m0_sq, mg),
-            _ => FRAC_PI_2,
+        let theta_hi = match s_max {
+            Some(s_max) => math::atan2(s_max - m0_sq, mg),
+            None => FRAC_PI_2,
         };
-
         if theta_hi <= theta_lo {
             return Ok(m_min);
         }
@@ -186,20 +181,16 @@ impl SeededRng {
         let u = self.uniform_open01();
         let theta = theta_lo + u * (theta_hi - theta_lo);
         let (sin_t, cos_t) = math::sincos(theta);
-        let s_raw = if cos_t > 1e-15 {
+        let s = if cos_t > 1e-15 {
             m0_sq + mg * (sin_t / cos_t)
         } else {
-            match m_max {
-                Some(hi) if hi.is_finite() => hi * hi,
-                _ => m0_sq + mg * 1e15,
-            }
+            s_max.unwrap_or(m0_sq + mg * 1e15)
         };
-
-        let s_clamped = match m_max {
-            Some(hi) if hi.is_finite() => s_raw.clamp(s_min, hi * hi),
-            _ => s_raw.max(s_min),
+        let s = match s_max {
+            Some(s_max) => s.clamp(s_min, s_max),
+            None => s.max(s_min),
         };
-        Ok(s_clamped.sqrt())
+        Ok(s.sqrt())
     }
 }
 
@@ -238,51 +229,33 @@ impl MomentumSpec {
     pub fn validate(&self, require_nonneg: bool, label: &str) -> Result<(), RjrError> {
         match *self {
             Self::Fixed(v) => {
-                if !v.is_finite() {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!("{label} Fixed value must be finite, got {v}"),
-                    });
-                }
-                if require_nonneg && v < 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!("{label} Fixed value must be >= 0, got {v}"),
-                    });
-                }
+                ensure_config(v.is_finite(), || {
+                    format!("{label} Fixed value must be finite, got {v}")
+                })?;
+                ensure_config(v >= 0.0 || !require_nonneg, || {
+                    format!("{label} Fixed value must be >= 0, got {v}")
+                })
             }
-            Self::Exponential { mean } => {
-                if !(mean.is_finite() && mean >= 0.0) {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "{label} Exponential mean must be finite and >= 0, got {mean}"
-                        ),
-                    });
-                }
-            }
+            Self::Exponential { mean } => ensure_config(mean.is_finite() && mean >= 0.0, || {
+                format!("{label} Exponential mean must be finite and >= 0, got {mean}")
+            }),
             Self::Uniform { min, max } => {
-                if !(min.is_finite() && max.is_finite() && max >= min) {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "{label} Uniform range [{min}, {max}] must be finite with max >= min"
-                        ),
-                    });
-                }
-                if require_nonneg && min < 0.0 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!("{label} Uniform min must be >= 0, got {min}"),
-                    });
-                }
+                ensure_config(min.is_finite() && max.is_finite() && max >= min, || {
+                    format!("{label} Uniform range [{min}, {max}] must be finite with max >= min")
+                })?;
+                ensure_config(min >= 0.0 || !require_nonneg, || {
+                    format!("{label} Uniform min must be >= 0, got {min}")
+                })
             }
-            Self::Gaussian { mean, sigma } => {
-                if !(mean.is_finite() && sigma.is_finite() && sigma >= 0.0) {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "{label} Gaussian parameters (mean={mean}, sigma={sigma}) must be finite with sigma >= 0"
-                        ),
-                    });
-                }
-            }
+            Self::Gaussian { mean, sigma } => ensure_config(
+                mean.is_finite() && sigma.is_finite() && sigma >= 0.0,
+                || {
+                    format!(
+                        "{label} Gaussian parameters (mean={mean}, sigma={sigma}) must be finite with sigma >= 0"
+                    )
+                },
+            ),
         }
-        Ok(())
     }
 
     /// Samples a value from this specification using `rng`.
@@ -305,11 +278,6 @@ impl MomentumSpec {
     /// Samples a non-negative value (clamping negative Gaussian tails at `0.0`).
     #[inline]
     pub fn sample_nonneg(&self, rng: &mut SeededRng) -> f64 {
-        let v = self.sample(rng);
-        if v > 0.0 {
-            v
-        } else {
-            0.0
-        }
+        clamp_nonneg(self.sample(rng))
     }
 }
