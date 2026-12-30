@@ -187,6 +187,21 @@ class RegressionTests(_FigureTestCase):
                 with self.subTest(builder=builder.__name__, valid=name):
                     self.assertEqual(self.assert_draws(builder, {**columns, "valid": valid}).to_svg(), reference)
 
+    def test_valid_flags_of_per_event_results(self) -> None:
+        """``valid`` was ignored in a list of events, and explicit observables raised ``AttributeError``."""
+        rng = np.random.default_rng(4)
+        columns = {"pt_isr": rng.uniform(100, 600, 30), "r_isr": rng.normal(0.8, 0.1, 30), "valid": rng.random(30) < 0.6}
+        rows = [{name: column[i].item() for name, column in columns.items()} for i in range(30)]
+        objects = [types.SimpleNamespace(**row) for row in rows]
+        observables = {"a": columns["pt_isr"], "b": columns["r_isr"] ** 2}
+        for events in (rows, objects, tuple(objects)):
+            for builder in (diag.isr_plateau, diag.overview, diag.correlation_matrix):
+                self.assertEqual(self.assert_draws(builder, events).to_svg(), builder(columns).to_svg())
+            self.assertEqual(
+                diag.correlation_matrix(events, observables=observables).to_svg(),
+                diag.correlation_matrix(columns, observables=observables).to_svg(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
