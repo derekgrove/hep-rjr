@@ -985,6 +985,47 @@ pub enum NameOrId {
     Id(usize),
 }
 
+impl NameOrId {
+    /// Extracts argument `arg_name`; `kind` names what it identifies (e.g. `"frame"`).
+    pub fn extract_arg(obj: &Bound<'_, PyAny>, arg_name: &str, kind: &str) -> PyResult<Self> {
+        obj.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{arg_name}: expected int {kind} ID or str {kind} name"
+            ))
+        })
+    }
+
+    /// Looks up a name; an ID is not checked.
+    pub fn resolve<I>(
+        &self,
+        kind: &str,
+        from_index: impl FnOnce(usize) -> I,
+        by_name: impl FnOnce(&str) -> Option<I>,
+    ) -> PyResult<I> {
+        match self {
+            Self::Name(name) => {
+                by_name(name).ok_or_else(|| unknown_id_err(format!("unknown {kind} name {name:?}")))
+            }
+            Self::Id(id) => Ok(from_index(*id)),
+        }
+    }
+}
+
+/// Extracts and resolves a frame, group, or jigsaw argument, naming it in errors.
+pub fn resolve_id<I>(
+    obj: &Bound<'_, PyAny>,
+    arg_name: &str,
+    kind: &str,
+    from_index: impl FnOnce(usize) -> I,
+    by_name: impl FnOnce(&str) -> Option<I>,
+) -> PyResult<I> {
+    match NameOrId::extract_arg(obj, arg_name, kind)? {
+        NameOrId::Name(name) => by_name(&name)
+            .ok_or_else(|| unknown_id_err(format!("{arg_name}: unknown {kind} name {name:?}"))),
+        NameOrId::Id(id) => Ok(from_index(id)),
+    }
+}
+
 /// Returns `true` for a plain `tuple` or `list`, which has neither keys nor component attributes.
 fn is_plain_sequence(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_exact_instance_of::<PyTuple>() || obj.is_exact_instance_of::<PyList>()

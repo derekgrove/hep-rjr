@@ -1125,7 +1125,7 @@ pub struct PyMappedEvent {
 impl PyMappedEvent {
     #[getter]
     fn event(&self) -> PyEventData {
-        PyEventData::from_rust(self.inner.event.clone())
+        self.inner.event.clone().into()
     }
 
     #[getter]
@@ -1150,7 +1150,7 @@ impl PyMappedEvent {
     ) -> PyResult<bool> {
         let gid = solved.resolve_group(group, "group")?;
         self.inner
-            .matches_group(solved.inner(), gid)
+            .matches_group(&solved.inner, gid)
             .map_err(rjr_err_to_py)
     }
 
@@ -1180,14 +1180,12 @@ impl PyMappedEvent {
             pairs.push((fa, fb));
         }
         self.inner
-            .matches_group_up_to_swap(solved.inner(), gid, &pairs)
+            .matches_group_up_to_swap(&solved.inner, gid, &pairs)
             .map_err(rjr_err_to_py)
     }
 
     fn matches_all(&self, solved: PyRef<'_, PySolvedTree>) -> PyResult<bool> {
-        self.inner
-            .matches_all(solved.inner())
-            .map_err(rjr_err_to_py)
+        self.inner.matches_all(&solved.inner).map_err(rjr_err_to_py)
     }
 
     fn __repr__(&self) -> String {
