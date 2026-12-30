@@ -170,129 +170,6 @@ __all__ = [
 ]
 
 
-_T0_FLAT_FIELDS = (
-    "valid",
-    "pt_isr",
-    "r_isr",
-    "m_perp",
-    "gamma_t",
-    "pt_cm",
-    "pz_cm",
-    "dphi_cm_i",
-    "dphi_met_v",
-    "lephad_e_ratio",
-    "lead_sjet_pt45",
-    "b_side_is_a",
-    "n_jet_isr",
-    "n_jet_s",
-    "n_jet_a",
-    "n_jet_b",
-    "n_bjet_isr",
-    "n_bjet_s",
-    "n_bjet_a",
-    "n_bjet_b",
-    "n_lep_s",
-    "n_lep_a",
-    "n_lep_b",
-    "eta_cm",
-    "phi_cm",
-    "m_cm",
-    "cos_cm",
-    "dphi_cm",
-    "p_s",
-    "m_s",
-    "cos_s",
-    "dphi_s",
-    "dphi_si",
-    "pt_s",
-    "eta_s",
-    "phi_s",
-    "pz_s",
-    "m_x2a",
-    "m_x2b",
-    "m_v",
-    "m_va",
-    "m_vb",
-    "m_ja",
-    "m_jb",
-    "m_la",
-    "m_lb",
-    "cos_ja",
-    "cos_jb",
-    "cos_la",
-    "cos_lb",
-    "p_isr",
-    "m_isr",
-    "r_isr_t",
-    "p_x2",
-    "p_x2_boost_t",
-    "m_x2a_boost_t",
-    "m_x2b_boost_t",
-    "m_s_perp_cm0",
-    "m_a_perp_cm0",
-    "m_b_perp_cm0",
-    "m_q_perp_cm0",
-    "gamma_perp_cm0",
-    "m_s_cm0",
-    "m_a_cm0",
-    "m_b_cm0",
-    "m_q_cm0",
-    "gamma_cm0",
-    "m_qv",
-    "gamma_v",
-    "cos_decay_angle_s",
-    "cos_decay_angle_pa",
-    "cos_decay_angle_pb",
-    "e_lep_lab",
-    "e_had_lab",
-    "e_l",
-    "e_j",
-    "e_l_boost_t",
-    "e_j_boost_t",
-)
-
-_T0_JAGGED_FIELDS = (
-    "index_jet_isr",
-    "index_jet_s",
-    "index_jet_a",
-    "index_jet_b",
-    "index_lep_s",
-    "index_lep_a",
-    "index_lep_b",
-)
-
-_T1_FLAT_FIELDS = (
-    "valid",
-    "pt_isr",
-    "r_isr",
-    "m_perp",
-    "gamma_t",
-    "pt_cm",
-    "pz_cm",
-    "dphi_cm_i",
-    "dphi_met_v",
-    "m_s",
-    "m_pa",
-    "m_pb",
-    "m_va",
-    "m_vb",
-    "m_a_ratio",
-    "m_b_ratio",
-    "m_qv",
-    "gamma_v",
-    "m_perp0",
-    "gamma_t0",
-    "b_side_is_a",
-    "n_lep_a",
-    "n_lep_b",
-)
-
-_T1_JAGGED_FIELDS = (
-    "index_lep_a",
-    "index_lep_b",
-)
-
-
 class JetsLepsIsrResult(NamedTuple):
     """Columnar output bundle for the ``JetsLeps_ISR`` ISR-recoil topology."""
 
@@ -439,6 +316,9 @@ def _is_arrow(x: Any) -> bool:
     return pa is not None and isinstance(x, (pa.Array, pa.ChunkedArray))
 
 
+# NumPy
+
+
 def _reject_masked_numpy(x: Any, label: str = "input") -> Any:
     if _np.ma.isMaskedArray(x):
         if _np.any(_np.ma.getmaskarray(x)):
@@ -450,53 +330,123 @@ def _reject_masked_numpy(x: Any, label: str = "input") -> Any:
 
 
 def _as_numpy_checked(x: Any, label: str = "input", *, dtype: Any = None) -> _np.ndarray:
-    x = _reject_masked_numpy(x, label)
-    return _np.asarray(x) if dtype is None else _np.asarray(x, dtype=dtype)
+    return _np.asarray(_reject_masked_numpy(x, label), dtype=dtype)
 
 
-def _strip_awkward_options_flat(x: Any, label: str = "input") -> Any:
+def _as_numpy_columns(**columns: Any) -> list[_np.ndarray]:
+    return [_as_numpy_checked(column, name) for name, column in columns.items()]
+
+
+def _split_columns(table: _np.ndarray) -> list[_np.ndarray]:
+    """Splits an ``(N, k)`` array into ``k`` contiguous columns."""
+    return [_np.ascontiguousarray(table[:, i]) for i in range(table.shape[1])]
+
+
+def _regular_offsets(n_events: int, width: int) -> _np.ndarray:
+    return _np.arange(n_events + 1, dtype=_np.int64) * width
+
+
+def _flatten_table(table: _np.ndarray) -> tuple[_np.ndarray, _np.ndarray]:
+    """Returns the ``(offsets, values)`` of an ``(n_events, width)`` array."""
+    return _regular_offsets(*table.shape), _np.ascontiguousarray(table).reshape(-1)
+
+
+# Awkward Array
+
+
+def _without_nulls(x: Any, axis: int, label: str, level: str = "") -> Any:
+    """Removes the option type at ``axis`` of an Awkward Array, which must not contain nulls."""
     import awkward as ak
 
-    layout = x.layout
-    if isinstance(layout, (ak.contents.NumpyArray, ak.contents.EmptyArray)):
-        return x
-    if layout.is_option:
-        if bool(ak.any(ak.is_none(x, axis=0))):
-            raise RjrValueError(
-                f"{label}: Awkward Array contains null (None) entries, which are not supported"
-            )
-        x = ak.drop_none(x, axis=0)
-    return x
+    if ak.any(ak.is_none(x, axis=axis)):
+        raise RjrValueError(
+            f"{label}: Awkward Array contains {level}null (None) entries, which are not supported"
+        )
+    return ak.drop_none(x, axis=axis)
 
 
-def _strip_awkward_options_jagged(x: Any, label: str = "input") -> Any:
+def _has_option_content(layout: Any) -> bool:
+    return bool(getattr(getattr(layout, "content", None), "is_option", False))
+
+
+def _awkward_jagged_buffers(layout: Any, default_empty_dtype: Any):
+    """Returns the ``(offsets, values)`` buffers of a 1-level jagged Awkward layout, or ``None``
+    if the layout has to be packed first or is not 1-level jagged."""
     import awkward as ak
 
-    layout = x.layout
-    if isinstance(layout, (ak.contents.ListOffsetArray, ak.contents.RegularArray)):
-        content = layout.content
-        if isinstance(content, (ak.contents.NumpyArray, ak.contents.EmptyArray)):
-            return x
     if isinstance(layout, ak.contents.NumpyArray) and layout.data.ndim == 2:
-        return x
+        return _flatten_table(_np.asarray(layout.data))
+    if isinstance(layout, ak.contents.ListOffsetArray):
+        offsets = _np.asarray(layout.offsets.data)
+        n_values = None
+    elif isinstance(layout, ak.contents.RegularArray):
+        offsets = _regular_offsets(layout.length, layout.size)
+        n_values = layout.length * layout.size
+    else:
+        return None
+    if isinstance(layout.content, ak.contents.EmptyArray):
+        return offsets, _np.empty(0, dtype=default_empty_dtype)
+    if isinstance(layout.content, ak.contents.NumpyArray) and layout.content.data.ndim == 1:
+        return offsets, _np.asarray(layout.content.data)[:n_values]
+    return None
 
-    if layout.is_option:
-        if bool(ak.any(ak.is_none(x, axis=0))):
-            raise RjrValueError(
-                f"{label}: Awkward Array contains list-level null (None) entries, which are not supported"
-            )
-        x = ak.drop_none(x, axis=0)
-        layout = x.layout
 
-    # Check element-level option wrapper (even under ListArray / IndexedArray / RegularArray).
-    has_inner_opt = bool(getattr(getattr(layout, "content", None), "is_option", False))
-    if has_inner_opt or bool(ak.any(ak.is_none(x, axis=-1))):
-        if bool(ak.any(ak.is_none(x, axis=-1))):
-            raise RjrValueError(
-                f"{label}: Awkward Array contains element-level null (None) entries, which are not supported"
-            )
-        x = ak.drop_none(x, axis=-1)
-    return x
+def _awkward_to_jagged(x: Any, default_empty_dtype: Any, label: str):
+    import awkward as ak
+
+    buffers = _awkward_jagged_buffers(x.layout, default_empty_dtype)
+    if buffers is not None:
+        return buffers
+
+    if x.layout.is_option:
+        x = _without_nulls(x, 0, label, "list-level ")
+    # Nulls may also hide below a ListArray, IndexedArray or RegularArray.
+    if _has_option_content(x.layout) or ak.any(ak.is_none(x, axis=-1)):
+        x = _without_nulls(x, -1, label, "element-level ")
+    layout = ak.to_packed(x).layout
+    buffers = _awkward_jagged_buffers(layout, default_empty_dtype)
+    if buffers is None:
+        raise TypeError(
+            f"{label}: expected a 1-level jagged numeric/boolean Awkward Array, got layout {type(layout).__name__}"
+        )
+    return buffers
+
+
+# PyArrow
+
+
+def _combine_chunks(x: Any) -> Any:
+    import pyarrow as pa
+
+    return x.combine_chunks() if isinstance(x, pa.ChunkedArray) else x
+
+
+def _is_arrow_list(x: Any) -> bool:
+    import pyarrow as pa
+
+    return pa.types.is_list(x.type) or pa.types.is_large_list(x.type)
+
+
+def _arrow_list_parts(array: Any, label: str) -> tuple[_np.ndarray, Any]:
+    """Returns the offsets, shifted to start at 0, and the PyArrow values of a list array."""
+    if array.null_count != 0:
+        raise RjrValueError(f"{label}: list-level nulls in PyArrow ListArray are not supported")
+    offsets = array.offsets.to_numpy(zero_copy_only=False)
+    start, stop = (int(offsets[0]), int(offsets[-1])) if len(offsets) > 0 else (0, 0)
+    return offsets if start == 0 else offsets - start, array.values.slice(start, stop - start)
+
+
+def _arrow_struct_columns(array: Any, fields: list[str], label: str, what: str) -> list[_np.ndarray]:
+    columns = []
+    for field in fields:
+        column = array.field(field)
+        if column.null_count != 0:
+            raise RjrValueError(f"{label}.{field}: field-level nulls in {what} are not supported")
+        columns.append(column.to_numpy(zero_copy_only=False))
+    return columns
+
+
+# Any library
 
 
 def _is_jagged_input(x: Any) -> bool:
@@ -505,132 +455,35 @@ def _is_jagged_input(x: Any) -> bool:
     if _is_awkward(x):
         return x.ndim >= 2
     if _is_arrow(x):
-        import pyarrow as pa
-
-        t = x.type if isinstance(x, pa.ChunkedArray) else getattr(x, "type", None)
-        return t is not None and (pa.types.is_list(t) or pa.types.is_large_list(t))
+        return _is_arrow_list(x)
     return isinstance(x, _np.ndarray) and x.ndim == 2
-
-
-def _normalize_offsets(off: _np.ndarray) -> _np.ndarray:
-    off64 = _as_numpy_checked(off, "offsets", dtype=_np.int64)
-    if len(off64) == 0:
-        return _np.zeros(1, dtype=_np.int64)
-    base = int(off64[0])
-    return off64 if base == 0 else off64 - base
-
-
-def _extract_active(off: _np.ndarray, vals: _np.ndarray) -> _np.ndarray:
-    if len(off) == 0:
-        return vals[:0]
-    start = int(off[0])
-    stop = int(off[-1])
-    if start < 0 or stop < start or stop > len(vals):
-        raise RjrValueError(
-            f"jagged offsets slice [{start}:{stop}] out of bounds for values of length {len(vals)}"
-        )
-    return vals[start:stop]
 
 
 def _as_jagged(x: Any, *, default_empty_dtype=_np.float64, label: str = "input"):
     """Extracts ``(offsets, values, kind)`` from an Awkward Array, PyArrow List/LargeListArray,
     ``(offsets, values)`` tuple, or 2D NumPy array without copying contiguous buffers."""
     if isinstance(x, tuple) and len(x) == 2:
+        offsets, values = x
         return (
-            _as_numpy_checked(x[0], f"{label}.offsets"),
-            _as_numpy_checked(x[1], f"{label}.values"),
+            _as_numpy_checked(offsets, f"{label}.offsets"),
+            _as_numpy_checked(values, f"{label}.values"),
             "numpy",
         )
-
     if _is_awkward(x):
-        import awkward as ak
-
-        x = _strip_awkward_options_jagged(x, label)
-        layout = x.layout
-        if isinstance(layout, ak.contents.ListOffsetArray):
-            content = layout.content
-            if isinstance(content, ak.contents.NumpyArray) and content.data.ndim == 1:
-                return _np.asarray(layout.offsets.data), _np.asarray(content.data), "awkward"
-            if isinstance(content, ak.contents.EmptyArray):
-                return (
-                    _np.asarray(layout.offsets.data),
-                    _np.empty(0, dtype=default_empty_dtype),
-                    "awkward",
-                )
-        elif isinstance(layout, ak.contents.RegularArray):
-            content = layout.content
-            n_ev = layout.length
-            size = layout.size
-            if isinstance(content, ak.contents.NumpyArray) and content.data.ndim == 1:
-                offsets = _np.arange(n_ev + 1, dtype=_np.int64) * size
-                return offsets, _np.asarray(content.data)[: n_ev * size], "awkward"
-            if isinstance(content, ak.contents.EmptyArray):
-                offsets = _np.arange(n_ev + 1, dtype=_np.int64) * size
-                return offsets, _np.empty(0, dtype=default_empty_dtype), "awkward"
-        elif isinstance(layout, ak.contents.NumpyArray) and layout.data.ndim == 2:
-            data = _np.asarray(layout.data)
-            n_ev, width = data.shape
-            offsets = _np.arange(n_ev + 1, dtype=_np.int64) * width
-            return offsets, _np.ascontiguousarray(data).reshape(-1), "awkward"
-
-        packed = ak.to_packed(x)
-        pl = packed.layout
-        if isinstance(pl, ak.contents.ListOffsetArray):
-            if isinstance(pl.content, ak.contents.NumpyArray) and pl.content.data.ndim == 1:
-                return _np.asarray(pl.offsets.data), _np.asarray(pl.content.data), "awkward"
-            if isinstance(pl.content, ak.contents.EmptyArray):
-                return (
-                    _np.asarray(pl.offsets.data),
-                    _np.empty(0, dtype=default_empty_dtype),
-                    "awkward",
-                )
-        elif isinstance(pl, ak.contents.RegularArray):
-            n_ev = pl.length
-            size = pl.size
-            if isinstance(pl.content, ak.contents.NumpyArray) and pl.content.data.ndim == 1:
-                offsets = _np.arange(n_ev + 1, dtype=_np.int64) * size
-                return offsets, _np.asarray(pl.content.data)[: n_ev * size], "awkward"
-            if isinstance(pl.content, ak.contents.EmptyArray):
-                offsets = _np.arange(n_ev + 1, dtype=_np.int64) * size
-                return offsets, _np.empty(0, dtype=default_empty_dtype), "awkward"
-        elif isinstance(pl, ak.contents.NumpyArray) and pl.data.ndim == 2:
-            data = _np.asarray(pl.data)
-            n_ev, width = data.shape
-            offsets = _np.arange(n_ev + 1, dtype=_np.int64) * width
-            return offsets, _np.ascontiguousarray(data).reshape(-1), "awkward"
-        raise TypeError(
-            f"{label}: expected a 1-level jagged numeric/boolean Awkward Array, got layout {type(pl).__name__}"
-        )
-
+        return *_awkward_to_jagged(x, default_empty_dtype, label), "awkward"
     if _is_arrow(x):
-        import pyarrow as pa
-
-        arr = x.combine_chunks() if isinstance(x, pa.ChunkedArray) else x
-        if isinstance(arr, (pa.ListArray, pa.LargeListArray)):
-            if arr.null_count != 0:
-                raise RjrValueError(f"{label}: list-level nulls in PyArrow ListArray are not supported")
-            offsets = arr.offsets.to_numpy(zero_copy_only=False)
-            start = int(offsets[0]) if len(offsets) > 0 else 0
-            stop = int(offsets[-1]) if len(offsets) > 0 else 0
-            active_vals = arr.values.slice(start, stop - start)
-            if active_vals.null_count != 0:
-                raise RjrValueError(
-                    f"{label}: element-level nulls in PyArrow ListArray values are not supported"
-                )
-            norm_off = offsets if start == 0 else offsets - start
-            values = active_vals.to_numpy(zero_copy_only=False)
-            return norm_off, values, "arrow"
-        raise TypeError(
-            f"{label}: expected PyArrow ListArray or LargeListArray, got {type(x).__name__}"
-        )
-
+        if not _is_arrow_list(x):
+            raise TypeError(
+                f"{label}: expected PyArrow ListArray or LargeListArray, got {type(x).__name__}"
+            )
+        offsets, values = _arrow_list_parts(_combine_chunks(x), label)
+        if values.null_count != 0:
+            raise RjrValueError(
+                f"{label}: element-level nulls in PyArrow ListArray values are not supported"
+            )
+        return offsets, values.to_numpy(zero_copy_only=False), "arrow"
     if isinstance(x, _np.ndarray) and x.ndim == 2:
-        arr2 = _reject_masked_numpy(x, label)
-        n_ev, width = arr2.shape
-        offsets = _np.arange(n_ev + 1, dtype=_np.int64) * width
-        values = _np.ascontiguousarray(arr2).reshape(-1)
-        return offsets, values, "numpy"
-
+        return *_flatten_table(_reject_masked_numpy(x, label)), "numpy"
     raise TypeError(
         f"{label}: expected an Awkward Array, PyArrow ListArray/LargeListArray, or (offsets, values) tuple; "
         f"got {type(x).__name__}"
@@ -639,76 +492,127 @@ def _as_jagged(x: Any, *, default_empty_dtype=_np.float64, label: str = "input")
 
 def _as_flat(x: Any, label: str = "input"):
     """Extracts ``(values_1d, kind)`` from a NumPy, Awkward, PyArrow array, or sequence."""
-    if isinstance(x, _np.ndarray):
-        return _reject_masked_numpy(x, label), "numpy"
     if _is_awkward(x):
         import awkward as ak
 
-        x = _strip_awkward_options_flat(x, label)
-        layout = x.layout
-        if isinstance(layout, ak.contents.NumpyArray) and layout.data.ndim == 1:
-            return _np.asarray(layout.data), "awkward"
-        if isinstance(layout, ak.contents.EmptyArray):
+        if x.layout.is_option:
+            x = _without_nulls(x, 0, label)
+        if isinstance(x.layout, ak.contents.NumpyArray) and x.layout.data.ndim == 1:
+            return _np.asarray(x.layout.data), "awkward"
+        if isinstance(x.layout, ak.contents.EmptyArray):
             return _np.empty(0, dtype=_np.float64), "awkward"
         return _as_numpy_checked(ak.to_numpy(x), label), "awkward"
     if _is_arrow(x):
-        import pyarrow as pa
-
-        arr = x.combine_chunks() if isinstance(x, pa.ChunkedArray) else x
-        if arr.null_count != 0:
+        array = _combine_chunks(x)
+        if array.null_count != 0:
             raise RjrValueError(f"{label}: nulls in PyArrow array are not supported")
-        return arr.to_numpy(zero_copy_only=False), "arrow"
+        return array.to_numpy(zero_copy_only=False), "arrow"
     return _as_numpy_checked(x, label), "numpy"
 
 
-def _align_jagged(pairs: list[tuple[_np.ndarray, _np.ndarray]], names: list[str]):
-    off0 = pairs[0][0]
-    all_same = True
-    for o, _ in pairs[1:]:
-        if o is not off0 and (o.shape != off0.shape or not _np.array_equal(o, off0)):
-            all_same = False
-            break
-    if (
-        all_same
-        and len(off0) > 0
-        and int(off0[0]) == 0
-        and len({len(v) for _, v in pairs}) == 1
-        and int(off0[-1]) <= len(pairs[0][1])
-    ):
-        return off0, [v for _, v in pairs]
-    norm0 = _normalize_offsets(off0)
-    aligned = [_extract_active(off0, pairs[0][1])]
-    for (o, v), name in zip(pairs[1:], names[1:]):
-        no = _normalize_offsets(o)
-        if no.shape != norm0.shape or not _np.array_equal(no, norm0):
-            raise RjrValueError(f"{name}: jagged offsets do not match primary array offsets")
-        aligned.append(_extract_active(o, v))
-    return norm0, aligned
+def _as_flat_columns(columns, labels: list[str]) -> list[_np.ndarray]:
+    return [_as_flat(column, label)[0] for column, label in zip(columns, labels)]
 
 
-def _pick_field(available: set[str], candidates: tuple[str, ...], label: str) -> str:
-    for c in candidates:
-        if c in available:
-            return c
-    raise KeyError(
-        f"{label}: missing field (expected one of {candidates}, found {sorted(available)})"
-    )
-
-
-def _four_vector_field_names(fields: set[str], label: str, *, cartesian: bool) -> tuple[str, str, str, str]:
-    if cartesian:
-        return (
-            _pick_field(fields, ("px", "Px", "PX", "x", "X"), label),
-            _pick_field(fields, ("py", "Py", "PY", "y", "Y"), label),
-            _pick_field(fields, ("pz", "Pz", "PZ", "z", "Z"), label),
-            _pick_field(fields, ("e", "E", "energy", "Energy", "t", "T"), label),
+def _active_values(offsets: _np.ndarray, values: _np.ndarray) -> _np.ndarray:
+    """Returns the part of ``values`` that ``offsets`` refer to."""
+    if len(offsets) == 0:
+        return values[:0]
+    start, stop = int(offsets[0]), int(offsets[-1])
+    if start < 0 or stop < start or stop > len(values):
+        raise RjrValueError(
+            f"jagged offsets slice [{start}:{stop}] out of bounds for values of length {len(values)}"
         )
-    return (
-        _pick_field(fields, ("pt", "PT", "pT"), label),
-        _pick_field(fields, ("eta", "Eta"), label),
-        _pick_field(fields, ("phi", "Phi"), label),
-        _pick_field(fields, ("mass", "m", "M"), label),
-    )
+    return values[start:stop]
+
+
+def _normalize_offsets(offsets: _np.ndarray) -> _np.ndarray:
+    """Returns ``int64`` offsets that start at 0."""
+    offsets = _as_numpy_checked(offsets, "offsets", dtype=_np.int64)
+    if len(offsets) == 0:
+        return _np.zeros(1, dtype=_np.int64)
+    start = int(offsets[0])
+    return offsets if start == 0 else offsets - start
+
+
+def _align_jagged(parts: list[tuple[_np.ndarray, _np.ndarray]], labels: list[str]):
+    """Returns shared offsets and the values of ``(offsets, values)`` parts with equal list lengths."""
+    first_offsets, first_values = parts[0]
+    if (
+        all(o is first_offsets or _np.array_equal(o, first_offsets) for o, _ in parts[1:])
+        and len(first_offsets) > 0
+        and int(first_offsets[0]) == 0
+        and all(len(v) == len(first_values) for _, v in parts[1:])
+        and int(first_offsets[-1]) <= len(first_values)
+    ):
+        return first_offsets, [v for _, v in parts]
+
+    shared_offsets = _normalize_offsets(first_offsets)
+    aligned = [_active_values(first_offsets, first_values)]
+    for (offsets, values), label in zip(parts[1:], labels[1:]):
+        if not _np.array_equal(_normalize_offsets(offsets), shared_offsets):
+            raise RjrValueError(f"{label}: jagged offsets do not match primary array offsets")
+        aligned.append(_active_values(offsets, values))
+    return shared_offsets, aligned
+
+
+# ---------------------------------------------------------------------------
+# Four-vector collections and MET
+# ---------------------------------------------------------------------------
+
+# Accepted field names of each component, the preferred one first.
+_PT_ETA_PHI_M_FIELDS = (("pt", "PT", "pT"), ("eta", "Eta"), ("phi", "Phi"), ("mass", "m", "M"))
+_PX_PY_PZ_E_FIELDS = (
+    ("px", "Px", "PX", "x", "X"),
+    ("py", "Py", "PY", "y", "Y"),
+    ("pz", "Pz", "PZ", "z", "Z"),
+    ("e", "E", "energy", "Energy", "t", "T"),
+)
+_MET_PT_PHI_FIELDS = (("pt", "PT", "pT", "MET"), ("phi", "Phi", "MET_phi"))
+_MET_X_Y_FIELDS = (
+    ("px", "Px", "PX", "x", "X", "met_x", "MET_x"),
+    ("py", "Py", "PY", "y", "Y", "met_y", "MET_y"),
+)
+
+
+def _field_names(obj: Any) -> set[str]:
+    """Returns the field names of an Awkward, PyArrow struct, or Mapping object, if it has any."""
+    if _is_awkward(obj):
+        return set(obj.fields)
+    if _is_arrow(obj):
+        import pyarrow as pa
+
+        return {field.name for field in obj.type} if pa.types.is_struct(obj.type) else set()
+    return set(obj.keys()) if isinstance(obj, Mapping) else set()
+
+
+def _pick_fields(available: set[str], components: tuple[tuple[str, ...], ...], label: str) -> list[str]:
+    """Returns the available field name of each component."""
+    picked = []
+    for candidates in components:
+        field = next((c for c in candidates if c in available), None)
+        if field is None:
+            raise KeyError(
+                f"{label}: missing field (expected one of {candidates}, found {sorted(available)})"
+            )
+        picked.append(field)
+    return picked
+
+
+def _pick_four_vector_fields(available: set[str], label: str, *, cartesian: bool) -> list[str]:
+    return _pick_fields(available, _PX_PY_PZ_E_FIELDS if cartesian else _PT_ETA_PHI_M_FIELDS, label)
+
+
+def _align_components(components, labels: list[str]):
+    """Extracts jagged component columns as ``((offsets, *components), kind)``."""
+    parts = [_as_jagged(component, label=label) for component, label in zip(components, labels)]
+    offsets, values = _align_jagged([(o, v) for o, v, _ in parts], labels)
+    return (offsets, *values), parts[0][2]
+
+
+def _empty_collection(offsets: _np.ndarray):
+    empty = _np.empty(0, dtype=_np.float64)
+    return offsets, empty, empty, empty, empty
 
 
 def _extract_collection(
@@ -718,7 +622,7 @@ def _extract_collection(
     *,
     cartesian: bool = False,
 ):
-    """Extracts ``(offsets, c0, c1, c2, c3, kind)`` from:
+    """Extracts ``((offsets, c0, c1, c2, c3), kind)`` from:
     - ``None`` (empty collection for ``n_events_hint`` events),
     - 5-tuple ``(offsets, c0, c1, c2, c3)`` of NumPy arrays,
     - 4-tuple ``(c0, c1, c2, c3)`` of jagged Awkward / PyArrow / ``(offsets, values)`` arrays,
@@ -731,155 +635,46 @@ def _extract_collection(
             raise RjrValueError(
                 f"{name}: cannot be None without another collection defining n_events"
             )
-        off = _np.zeros(n_events_hint + 1, dtype=_np.int64)
-        empty = _np.empty(0, dtype=_np.float64)
-        return off, empty, empty, empty, empty, "numpy"
+        return _empty_collection(_regular_offsets(n_events_hint, 0)), "numpy"
 
     if isinstance(obj, tuple):
         if len(obj) == 5:
-            off, c0, c1, c2, c3 = obj
-            return (
-                _as_numpy_checked(off, f"{name}.offsets"),
-                _as_numpy_checked(c0, f"{name}[1]"),
-                _as_numpy_checked(c1, f"{name}[2]"),
-                _as_numpy_checked(c2, f"{name}[3]"),
-                _as_numpy_checked(c3, f"{name}[4]"),
-                "numpy",
-            )
+            labels = [f"{name}.offsets", *(f"{name}[{i}]" for i in range(1, 5))]
+            return tuple(map(_as_numpy_checked, obj, labels)), "numpy"
         if len(obj) == 4:
-            o0, v0, kind = _as_jagged(obj[0], label=f"{name}[0]")
-            o1, v1, _ = _as_jagged(obj[1], label=f"{name}[1]")
-            o2, v2, _ = _as_jagged(obj[2], label=f"{name}[2]")
-            o3, v3, _ = _as_jagged(obj[3], label=f"{name}[3]")
-            off, (v0, v1, v2, v3) = _align_jagged(
-                [(o0, v0), (o1, v1), (o2, v2), (o3, v3)],
-                [f"{name}[0]", f"{name}[1]", f"{name}[2]", f"{name}[3]"],
-            )
-            return off, v0, v1, v2, v3, kind
+            return _align_components(obj, [f"{name}[{i}]" for i in range(4)])
         raise TypeError(
             f"{name}: tuple must be (offsets, c0, c1, c2, c3) or (c0, c1, c2, c3); got len {len(obj)}"
         )
 
     if _is_awkward(obj):
-        import awkward as ak
-
-        # Reject list-level or record-level nulls before reading fields.
-        layout = obj.layout
-        if layout.is_option:
-            if bool(ak.any(ak.is_none(obj, axis=0))):
-                raise RjrValueError(
-                    f"{name}: Awkward Array contains list-level null (None) entries, which are not supported"
-                )
-            obj = ak.drop_none(obj, axis=0)
-            layout = obj.layout
-        inner_is_opt = bool(getattr(getattr(layout, "content", None), "is_option", False))
-        if inner_is_opt:
-            if bool(ak.any(ak.is_none(obj, axis=-1))):
-                raise RjrValueError(
-                    f"{name}: Awkward Array contains record-level null (None) entries, which are not supported"
-                )
-            obj = ak.drop_none(obj, axis=-1)
-
-        fields = set(ak.fields(obj))
-        if fields:
-            f0, f1, f2, f3 = _four_vector_field_names(fields, name, cartesian=cartesian)
-            o0, v0, _ = _as_jagged(obj[f0], label=f"{name}.{f0}")
-            o1, v1, _ = _as_jagged(obj[f1], label=f"{name}.{f1}")
-            o2, v2, _ = _as_jagged(obj[f2], label=f"{name}.{f2}")
-            o3, v3, _ = _as_jagged(obj[f3], label=f"{name}.{f3}")
-            off, (v0, v1, v2, v3) = _align_jagged(
-                [(o0, v0), (o1, v1), (o2, v2), (o3, v3)],
-                [f"{name}.{f0}", f"{name}.{f1}", f"{name}.{f2}", f"{name}.{f3}"],
-            )
-            return off, v0, v1, v2, v3, "awkward"
-
-        # Handle empty jagged Awkward arrays (e.g. ak.Array([[], []])) or 3D list of 4-tuples.
-        packed = ak.to_packed(obj)
-        pl = packed.layout
-        if isinstance(pl, ak.contents.ListOffsetArray):
-            if isinstance(pl.content, ak.contents.EmptyArray):
-                off = _np.asarray(pl.offsets.data)
-                empty = _np.empty(0, dtype=_np.float64)
-                return off, empty, empty, empty, empty, "awkward"
-            if (
-                isinstance(pl.content, ak.contents.RegularArray)
-                and pl.content.size == 4
-                and isinstance(pl.content.content, ak.contents.NumpyArray)
-            ):
-                off = _np.asarray(pl.offsets.data)
-                flat = _np.asarray(pl.content.content.data).reshape(-1, 4)
-                return (
-                    off,
-                    _np.ascontiguousarray(flat[:, 0]),
-                    _np.ascontiguousarray(flat[:, 1]),
-                    _np.ascontiguousarray(flat[:, 2]),
-                    _np.ascontiguousarray(flat[:, 3]),
-                    "awkward",
-                )
-        if isinstance(pl, ak.contents.RegularArray):
-            if isinstance(pl.content, ak.contents.EmptyArray) or pl.size == 0:
-                off = _np.zeros(pl.length + 1, dtype=_np.int64)
-                empty = _np.empty(0, dtype=_np.float64)
-                return off, empty, empty, empty, empty, "awkward"
-        raise TypeError(
-            f"{name}: expected an Awkward Array of records with 4-vector fields, "
-            f"got layout {type(pl).__name__}"
-        )
+        return _extract_awkward_collection(obj, name, cartesian=cartesian), "awkward"
 
     if _is_arrow(obj):
         import pyarrow as pa
 
-        arr = obj.combine_chunks() if isinstance(obj, pa.ChunkedArray) else obj
-        if isinstance(arr, (pa.ListArray, pa.LargeListArray)):
-            if arr.null_count != 0:
-                raise RjrValueError(f"{name}: list-level nulls in PyArrow ListArray are not supported")
-            offsets = arr.offsets.to_numpy(zero_copy_only=False)
-            start = int(offsets[0]) if len(offsets) > 0 else 0
-            stop = int(offsets[-1]) if len(offsets) > 0 else 0
-            active_vals = arr.values.slice(start, stop - start)
-            if pa.types.is_struct(active_vals.type):
-                if active_vals.null_count != 0:
+        if _is_arrow_list(obj):
+            offsets, structs = _arrow_list_parts(_combine_chunks(obj), name)
+            if pa.types.is_struct(structs.type):
+                if structs.null_count != 0:
                     raise RjrValueError(
                         f"{name}: struct-level nulls in PyArrow ListArray are not supported"
                     )
-                fields = {active_vals.type[i].name for i in range(active_vals.type.num_fields)}
-                f0, f1, f2, f3 = _four_vector_field_names(fields, name, cartesian=cartesian)
-                cols = []
-                for fname in (f0, f1, f2, f3):
-                    col = active_vals.field(fname)
-                    if col.null_count != 0:
-                        raise RjrValueError(
-                            f"{name}.{fname}: field-level nulls in PyArrow struct array are not supported"
-                        )
-                    cols.append(col.to_numpy(zero_copy_only=False))
-                norm_off = offsets if start == 0 else offsets - start
-                return norm_off, cols[0], cols[1], cols[2], cols[3], "arrow"
+                fields = _pick_four_vector_fields(_field_names(structs), name, cartesian=cartesian)
+                columns = _arrow_struct_columns(structs, fields, name, "PyArrow struct array")
+                return (offsets, *columns), "arrow"
         raise TypeError(
             f"{name}: expected PyArrow ListArray/LargeListArray of structs with 4-vector fields, "
             f"got {type(obj).__name__}"
         )
 
     if isinstance(obj, Mapping):
-        keys = set(obj.keys())
-        f0, f1, f2, f3 = _four_vector_field_names(keys, name, cartesian=cartesian)
-        if "offsets" in keys:
-            return (
-                _as_numpy_checked(obj["offsets"], f"{name}.offsets"),
-                _as_numpy_checked(obj[f0], f"{name}.{f0}"),
-                _as_numpy_checked(obj[f1], f"{name}.{f1}"),
-                _as_numpy_checked(obj[f2], f"{name}.{f2}"),
-                _as_numpy_checked(obj[f3], f"{name}.{f3}"),
-                "numpy",
-            )
-        o0, v0, kind = _as_jagged(obj[f0], label=f"{name}.{f0}")
-        o1, v1, _ = _as_jagged(obj[f1], label=f"{name}.{f1}")
-        o2, v2, _ = _as_jagged(obj[f2], label=f"{name}.{f2}")
-        o3, v3, _ = _as_jagged(obj[f3], label=f"{name}.{f3}")
-        off, (v0, v1, v2, v3) = _align_jagged(
-            [(o0, v0), (o1, v1), (o2, v2), (o3, v3)],
-            [f"{name}.{f0}", f"{name}.{f1}", f"{name}.{f2}", f"{name}.{f3}"],
-        )
-        return off, v0, v1, v2, v3, kind
+        available = _field_names(obj)
+        fields = _pick_four_vector_fields(available, name, cartesian=cartesian)
+        if "offsets" in available:
+            columns = [_as_numpy_checked(obj[f], f"{name}.{f}") for f in ("offsets", *fields)]
+            return tuple(columns), "numpy"
+        return _align_components([obj[f] for f in fields], [f"{name}.{f}" for f in fields])
 
     raise TypeError(
         f"{name}: expected (offsets, c0, c1, c2, c3) tuple, (c0, c1, c2, c3) jagged tuple, "
@@ -887,164 +682,109 @@ def _extract_collection(
     )
 
 
-def _met_field_names(fields: set[str], label: str, *, cartesian: bool) -> tuple[str, str]:
-    if cartesian:
-        return (
-            _pick_field(fields, ("px", "Px", "PX", "x", "X", "met_x", "MET_x"), label),
-            _pick_field(fields, ("py", "Py", "PY", "y", "Y", "met_y", "MET_y"), label),
-        )
-    return (
-        _pick_field(fields, ("pt", "PT", "pT", "MET"), label),
-        _pick_field(fields, ("phi", "Phi", "MET_phi"), label),
+def _extract_awkward_collection(array: Any, name: str, *, cartesian: bool):
+    """Extracts ``(offsets, c0, c1, c2, c3)`` from jagged records or jagged lists of 4 numbers."""
+    import awkward as ak
+
+    if array.layout.is_option:
+        array = _without_nulls(array, 0, name, "list-level ")
+    if _has_option_content(array.layout):
+        array = _without_nulls(array, -1, name, "record-level ")
+
+    if array.fields:
+        fields = _pick_four_vector_fields(set(array.fields), name, cartesian=cartesian)
+        components = [array[f] for f in fields]
+        return _align_components(components, [f"{name}.{f}" for f in fields])[0]
+
+    # Without fields: only empty lists (e.g. ak.Array([[], []])), or lists of (c0, c1, c2, c3).
+    layout = ak.to_packed(array).layout
+    content = getattr(layout, "content", None)
+    has_no_content = isinstance(content, ak.contents.EmptyArray)
+    if isinstance(layout, ak.contents.ListOffsetArray):
+        offsets = _np.asarray(layout.offsets.data)
+        if has_no_content:
+            return _empty_collection(offsets)
+        if (
+            isinstance(content, ak.contents.RegularArray)
+            and content.size == 4
+            and isinstance(content.content, ak.contents.NumpyArray)
+        ):
+            table = _np.asarray(content.content.data).reshape(-1, 4)
+            return offsets, *_split_columns(table)
+    if isinstance(layout, ak.contents.RegularArray) and (has_no_content or layout.size == 0):
+        return _empty_collection(_regular_offsets(layout.length, 0))
+    raise TypeError(
+        f"{name}: expected an Awkward Array of records with 4-vector fields, "
+        f"got layout {type(layout).__name__}"
     )
 
 
 def _extract_met_columns(met_pt: Any, met_phi: Any, *, cartesian: bool = False):
+    """Extracts ``((c0, c1), kind)`` from two columns, a 2-tuple, named fields, or an ``(N, 2)`` array."""
     if met_phi is not None:
-        c0, k1 = _as_flat(met_pt, "met_pt")
-        c1, _ = _as_flat(met_phi, "met_phi")
-        return c0, c1, k1
-
-    if isinstance(met_pt, tuple) and len(met_pt) == 2:
-        c0, k1 = _as_flat(met_pt[0], "met[0]")
-        c1, _ = _as_flat(met_pt[1], "met[1]")
-        return c0, c1, k1
-
-    if _is_awkward(met_pt):
-        import awkward as ak
-
-        met_pt = _strip_awkward_options_flat(met_pt, "met")
-        fields = set(ak.fields(met_pt))
-        f0, f1 = _met_field_names(fields, "met", cartesian=cartesian)
-        c0, _ = _as_flat(met_pt[f0], f"met.{f0}")
-        c1, _ = _as_flat(met_pt[f1], f"met.{f1}")
-        return c0, c1, "awkward"
-
-    if _is_arrow(met_pt):
-        import pyarrow as pa
-
-        arr = met_pt.combine_chunks() if isinstance(met_pt, pa.ChunkedArray) else met_pt
-        if arr.null_count != 0:
-            raise RjrValueError("met: struct-level nulls in PyArrow array are not supported")
-        if pa.types.is_struct(arr.type):
-            fields = {arr.type[i].name for i in range(arr.type.num_fields)}
-            f0, f1 = _met_field_names(fields, "met", cartesian=cartesian)
-            col0 = arr.field(f0)
-            col1 = arr.field(f1)
-            if col0.null_count != 0:
-                raise RjrValueError(f"met.{f0}: field-level nulls in PyArrow struct are not supported")
-            if col1.null_count != 0:
-                raise RjrValueError(f"met.{f1}: field-level nulls in PyArrow struct are not supported")
-            return (
-                col0.to_numpy(zero_copy_only=False),
-                col1.to_numpy(zero_copy_only=False),
-                "arrow",
+        components, labels = (met_pt, met_phi), ["met_pt", "met_phi"]
+    elif isinstance(met_pt, tuple) and len(met_pt) == 2:
+        components, labels = met_pt, ["met[0]", "met[1]"]
+    elif isinstance(met_pt, _np.ndarray) and met_pt.ndim == 2 and met_pt.shape[1] == 2:
+        return _split_columns(_reject_masked_numpy(met_pt, "met")), "numpy"
+    else:
+        met = _without_record_nulls(met_pt, "met")
+        if not (_is_awkward(met) or isinstance(met, Mapping) or _field_names(met)):
+            raise TypeError(
+                "met: pass (met_pt, met_phi) as two arguments or a 2-tuple / Awkward record / PyArrow struct"
             )
-
-    if isinstance(met_pt, Mapping):
-        keys = set(met_pt.keys())
-        f0, f1 = _met_field_names(keys, "met", cartesian=cartesian)
-        c0, k1 = _as_flat(met_pt[f0], f"met.{f0}")
-        c1, _ = _as_flat(met_pt[f1], f"met.{f1}")
-        return c0, c1, k1
-
-    if isinstance(met_pt, _np.ndarray) and met_pt.ndim == 2 and met_pt.shape[1] == 2:
-        arr2 = _reject_masked_numpy(met_pt, "met")
-        return (
-            _np.ascontiguousarray(arr2[:, 0]),
-            _np.ascontiguousarray(arr2[:, 1]),
-            "numpy",
+        fields = _pick_fields(
+            _field_names(met), _MET_X_Y_FIELDS if cartesian else _MET_PT_PHI_FIELDS, "met"
         )
+        if _is_arrow(met):
+            return _arrow_struct_columns(met, fields, "met", "PyArrow struct"), "arrow"
+        components, labels = [met[f] for f in fields], [f"met.{f}" for f in fields]
+    c0, kind = _as_flat(components[0], labels[0])
+    c1, _ = _as_flat(components[1], labels[1])
+    return (c0, c1), kind
 
-    raise TypeError(
-        "met: pass (met_pt, met_phi) as two arguments or a 2-tuple / Awkward record / PyArrow struct"
-    )
+
+def _without_record_nulls(obj: Any, label: str) -> Any:
+    """Prepares one record per event for field access; Awkward and PyArrow nulls are rejected."""
+    if _is_awkward(obj) and obj.layout.is_option:
+        return _without_nulls(obj, 0, label)
+    if _is_arrow(obj):
+        obj = _combine_chunks(obj)
+        if obj.null_count != 0:
+            raise RjrValueError(f"{label}: struct-level nulls in PyArrow array are not supported")
+    return obj
 
 
-def _extract_flat_four_vectors(obj: Any, name: str, *, cartesian: bool = False):
-    """Extracts 4 aligned 1D NumPy arrays ``(c0, c1, c2, c3)`` for a flat per-event
+def _extract_flat_four_vectors(obj: Any, name: str, *, cartesian: bool = False) -> list[_np.ndarray]:
+    """Extracts 4 aligned 1D NumPy arrays ``[c0, c1, c2, c3]`` for a flat per-event
     four-vector column (used by ``LabTree.analyze_batch``)."""
     if isinstance(obj, tuple) and len(obj) == 4:
-        c0, _ = _as_flat(obj[0], f"{name}[0]")
-        c1, _ = _as_flat(obj[1], f"{name}[1]")
-        c2, _ = _as_flat(obj[2], f"{name}[2]")
-        c3, _ = _as_flat(obj[3], f"{name}[3]")
-        return c0, c1, c2, c3
+        return _as_flat_columns(obj, [f"{name}[{i}]" for i in range(4)])
 
-    if isinstance(obj, _np.ndarray) and obj.ndim == 2 and obj.shape[1] == 4:
-        arr2 = _reject_masked_numpy(obj, name)
-        return (
-            _np.ascontiguousarray(arr2[:, 0]),
-            _np.ascontiguousarray(arr2[:, 1]),
-            _np.ascontiguousarray(arr2[:, 2]),
-            _np.ascontiguousarray(arr2[:, 3]),
-        )
+    obj = _without_record_nulls(obj, name)
+    available = _field_names(obj)
+    if available or isinstance(obj, Mapping):
+        fields = _pick_four_vector_fields(available, name, cartesian=cartesian)
+        if _is_arrow(obj):
+            return _arrow_struct_columns(obj, fields, name, "PyArrow struct")
+        return _as_flat_columns([obj[f] for f in fields], [f"{name}.{f}" for f in fields])
+    if _is_arrow(obj):
+        raise TypeError(f"{name}: expected PyArrow StructArray with 4-vector fields")
 
     if _is_awkward(obj):
         import awkward as ak
 
-        obj = _strip_awkward_options_flat(obj, name)
-        fields = set(ak.fields(obj))
-        if fields:
-            f0, f1, f2, f3 = _four_vector_field_names(fields, name, cartesian=cartesian)
-            c0, _ = _as_flat(obj[f0], f"{name}.{f0}")
-            c1, _ = _as_flat(obj[f1], f"{name}.{f1}")
-            c2, _ = _as_flat(obj[f2], f"{name}.{f2}")
-            c3, _ = _as_flat(obj[f3], f"{name}.{f3}")
-            return c0, c1, c2, c3
-        arr2 = _as_numpy_checked(ak.to_numpy(obj), name)
-        if arr2.ndim == 2 and arr2.shape[1] == 4:
-            return (
-                _np.ascontiguousarray(arr2[:, 0]),
-                _np.ascontiguousarray(arr2[:, 1]),
-                _np.ascontiguousarray(arr2[:, 2]),
-                _np.ascontiguousarray(arr2[:, 3]),
-            )
-        raise TypeError(
-            f"{name}: expected Awkward record array with 4-vector fields or (N, 4) array"
+        table = _as_numpy_checked(ak.to_numpy(obj), name)
+        expected = "expected Awkward record array with 4-vector fields or (N, 4) array"
+    else:
+        table = _as_numpy_checked(obj, name)
+        expected = (
+            "expected 4-tuple of 1D arrays, (N, 4) array, Awkward record array, "
+            f"PyArrow StructArray, or Mapping; got {type(obj).__name__}"
         )
-
-    if _is_arrow(obj):
-        import pyarrow as pa
-
-        arr = obj.combine_chunks() if isinstance(obj, pa.ChunkedArray) else obj
-        if arr.null_count != 0:
-            raise RjrValueError(f"{name}: struct-level nulls in PyArrow array are not supported")
-        if pa.types.is_struct(arr.type):
-            fields = {arr.type[i].name for i in range(arr.type.num_fields)}
-            f0, f1, f2, f3 = _four_vector_field_names(fields, name, cartesian=cartesian)
-            cols = []
-            for fname in (f0, f1, f2, f3):
-                col = arr.field(fname)
-                if col.null_count != 0:
-                    raise RjrValueError(
-                        f"{name}.{fname}: field-level nulls in PyArrow struct are not supported"
-                    )
-                cols.append(col.to_numpy(zero_copy_only=False))
-            return cols[0], cols[1], cols[2], cols[3]
-        raise TypeError(f"{name}: expected PyArrow StructArray with 4-vector fields")
-
-    if isinstance(obj, Mapping):
-        keys = set(obj.keys())
-        f0, f1, f2, f3 = _four_vector_field_names(keys, name, cartesian=cartesian)
-        c0, _ = _as_flat(obj[f0], f"{name}.{f0}")
-        c1, _ = _as_flat(obj[f1], f"{name}.{f1}")
-        c2, _ = _as_flat(obj[f2], f"{name}.{f2}")
-        c3, _ = _as_flat(obj[f3], f"{name}.{f3}")
-        return c0, c1, c2, c3
-
-    arr2 = _as_numpy_checked(obj, name)
-    if arr2.ndim == 2 and arr2.shape[1] == 4:
-        return (
-            _np.ascontiguousarray(arr2[:, 0]),
-            _np.ascontiguousarray(arr2[:, 1]),
-            _np.ascontiguousarray(arr2[:, 2]),
-            _np.ascontiguousarray(arr2[:, 3]),
-        )
-    raise TypeError(
-        f"{name}: expected 4-tuple of 1D arrays, (N, 4) array, Awkward record array, "
-        f"PyArrow StructArray, or Mapping; got {type(obj).__name__}"
-    )
+    if table.ndim != 2 or table.shape[1] != 4:
+        raise TypeError(f"{name}: {expected}")
+    return _split_columns(table)
 
 
 def _is_four_vector_column(obj: Any, *, cartesian: bool) -> bool:
@@ -1053,36 +793,11 @@ def _is_four_vector_column(obj: Any, *, cartesian: bool) -> bool:
         return len(obj) == 4
     if isinstance(obj, _np.ndarray):
         return obj.ndim == 2 and obj.shape[1] == 4
-    if _is_awkward(obj):
-        import awkward as ak
-
-        fields = set(ak.fields(obj))
-        if fields:
-            try:
-                _four_vector_field_names(fields, "inv", cartesian=cartesian)
-                return True
-            except KeyError:
-                return False
+    try:
+        _pick_four_vector_fields(_field_names(obj), "inv", cartesian=cartesian)
+    except KeyError:
         return False
-    if _is_arrow(obj):
-        import pyarrow as pa
-
-        arr = obj.combine_chunks() if isinstance(obj, pa.ChunkedArray) else obj
-        if pa.types.is_struct(arr.type):
-            fields = {arr.type[i].name for i in range(arr.type.num_fields)}
-            try:
-                _four_vector_field_names(fields, "inv", cartesian=cartesian)
-                return True
-            except KeyError:
-                return False
-        return False
-    if isinstance(obj, Mapping):
-        try:
-            _four_vector_field_names(set(obj.keys()), "inv", cartesian=cartesian)
-            return True
-        except KeyError:
-            return False
-    return False
+    return True
 
 
 def _extract_lab_tree_columnar(
@@ -1097,52 +812,31 @@ def _extract_lab_tree_columnar(
         ``{"Va": va_col, "Vb": vb_col, "INV": met_col}``, and
       - Structured mappings with any subset of
         ``{"visible": ..., "combinatoric": ..., "invisible_met": ..., "invisible_four_vector": ...}``.
+
+    Returns ``(n_events, visible, combinatoric, invisible_met, invisible_four_vector)``, where each
+    list holds one ``(frame or group ID, *columns)`` tuple per entry.
     """
     frames_by_name = {f["name"]: f for f in topo["frames"]}
-    frames_by_id = {f["id"]: f for f in topo["frames"]}
     groups_by_name = {g["name"]: g for g in topo["groups"]}
-    groups_by_id = {g["id"]: g for g in topo["groups"]}
-
-    def resolve_frame(k: Any) -> dict[str, Any]:
-        if isinstance(k, str):
-            if k in frames_by_name:
-                return frames_by_name[k]
-            raise UnknownIdError(f"unknown frame name {k!r}")
-        if isinstance(k, int) and not isinstance(k, bool):
-            if k in frames_by_id:
-                return frames_by_id[k]
-            raise UnknownIdError(f"unknown frame ID {k}")
-        raise TypeError(f"expected frame name (str) or ID (int), got {type(k).__name__}")
-
-    def resolve_group(k: Any) -> dict[str, Any]:
-        if isinstance(k, str):
-            if k in groups_by_name:
-                return groups_by_name[k]
-            raise UnknownIdError(f"unknown group name {k!r}")
-        if isinstance(k, int) and not isinstance(k, bool):
-            if k in groups_by_id:
-                return groups_by_id[k]
-            raise UnknownIdError(f"unknown group ID {k}")
-        raise TypeError(f"expected group name (str) or ID (int), got {type(k).__name__}")
-
-    structured_keys = {"visible", "combinatoric", "invisible_met", "invisible_four_vector"}
-    event_keys = list(events.keys())
-    is_structured = bool(event_keys) and all(
-        isinstance(k, str)
-        and k in structured_keys
-        and k not in frames_by_name
-        and k not in groups_by_name
-        and (events[k] is None or isinstance(events[k], Mapping))
-        for k in event_keys
-    )
-
-    vis_list: list[tuple[int, Any, Any, Any, Any]] = []
-    comb_list: list[tuple[int, Any, Any, Any, Any, Any]] = []
-    inv_met_list: list[tuple[int, Any, Any]] = []
-    inv_fv_list: list[tuple[int, Any, Any, Any, Any]] = []
+    visible: list[tuple] = []
+    combinatoric: list[tuple] = []
+    invisible_met: list[tuple] = []
+    invisible_four_vector: list[tuple] = []
     n_events: int | None = None
 
-    def record_n(n: int, label: str) -> None:
+    def resolve(key: Any, what: str, by_name: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        if isinstance(key, str):
+            if key in by_name:
+                return by_name[key]
+            raise UnknownIdError(f"unknown {what} name {key!r}")
+        if isinstance(key, int) and not isinstance(key, bool):
+            for entry in topo[f"{what}s"]:
+                if entry["id"] == key:
+                    return entry
+            raise UnknownIdError(f"unknown {what} ID {key}")
+        raise TypeError(f"expected {what} name (str) or ID (int), got {type(key).__name__}")
+
+    def check_n_events(n: int, label: str) -> None:
         nonlocal n_events
         if n_events is None:
             n_events = n
@@ -1151,90 +845,80 @@ def _extract_lab_tree_columnar(
                 f"{label}: event count ({n}) does not match previous columns ({n_events})"
             )
 
+    def add_four_vectors(
+        target: list[tuple], frame_or_group: dict[str, Any], label: str, column: Any
+    ) -> None:
+        components = _extract_flat_four_vectors(column, label, cartesian=cartesian)
+        check_n_events(len(components[0]), label)
+        target.append((frame_or_group["id"], *components))
+
+    def add_combinatoric(group: dict[str, Any], label: str, column: Any) -> None:
+        columns, _ = _extract_collection(column, label, n_events, cartesian=cartesian)
+        check_n_events(max(len(columns[0]) - 1, 0), label)
+        combinatoric.append((group["id"], *columns))
+
+    def add_met(group: dict[str, Any], label: str, column: Any) -> None:
+        components, _ = _extract_met_columns(column, None, cartesian=cartesian)
+        check_n_events(len(components[0]), label)
+        invisible_met.append((group["id"], *components))
+
+    def structured_groups(section: str, kind: str, description: str):
+        for key, column in (events.get(section) or {}).items():
+            group = resolve(key, "group", groups_by_name)
+            if group["kind"] != kind:
+                raise RjrValueError(f"{key!r} is not {description} group")
+            yield group, str(key), column
+
+    structured_keys = {"visible", "combinatoric", "invisible_met", "invisible_four_vector"}
+    is_structured = len(events) > 0 and all(
+        isinstance(key, str)
+        and key in structured_keys
+        and key not in frames_by_name
+        and key not in groups_by_name
+        and (events[key] is None or isinstance(events[key], Mapping))
+        for key in events
+    )
+
     if is_structured:
-        vis_map = events.get("visible")
-        if vis_map is not None:
-            for k, col in vis_map.items():
-                f = resolve_frame(k)
-                c0, c1, c2, c3 = _extract_flat_four_vectors(col, str(k), cartesian=cartesian)
-                record_n(len(c0), str(k))
-                vis_list.append((f["id"], c0, c1, c2, c3))
+        for key, column in (events.get("visible") or {}).items():
+            add_four_vectors(visible, resolve(key, "frame", frames_by_name), str(key), column)
+        for entry in structured_groups("combinatoric", "Combinatoric", "a combinatoric"):
+            add_combinatoric(*entry)
+        for entry in structured_groups("invisible_met", "Invisible", "an invisible"):
+            add_met(*entry)
+        for entry in structured_groups("invisible_four_vector", "Invisible", "an invisible"):
+            add_four_vectors(invisible_four_vector, *entry)
+        return n_events or 0, visible, combinatoric, invisible_met, invisible_four_vector
 
-        comb_map = events.get("combinatoric")
-        if comb_map is not None:
-            for k, col in comb_map.items():
-                g = resolve_group(k)
-                if g["kind"] != "Combinatoric":
-                    raise RjrValueError(f"{k!r} is not a combinatoric group")
-                off, c0, c1, c2, c3, _ = _extract_collection(
-                    col, str(k), n_events, cartesian=cartesian
-                )
-                record_n(max(len(off) - 1, 0), str(k))
-                comb_list.append((g["id"], off, c0, c1, c2, c3))
+    for key, column in events.items():
+        if not isinstance(key, str):
+            raise RjrValueError(
+                f"integer key {key!r} is ambiguous in flat columnar mapping; pass string names "
+                f"or a structured {{'visible': ..., 'combinatoric': ..., 'invisible_met': ...}} dict"
+            )
+        frame = frames_by_name.get(key)
+        group = groups_by_name.get(key)
+        if frame is not None and group is not None:
+            raise RjrValueError(
+                f"key {key!r} matches both a frame and a group; use structured "
+                f"{{'visible': ..., 'combinatoric': ..., 'invisible_met': ...}} dict"
+            )
+        if frame is not None:
+            add_four_vectors(visible, frame, key, column)
+        elif group is None:
+            raise UnknownIdError(f"unknown frame or group name {key!r}")
+        elif group["kind"] == "Combinatoric":
+            add_combinatoric(group, key, column)
+        elif _is_four_vector_column(column, cartesian=cartesian):
+            add_four_vectors(invisible_four_vector, group, key, column)
+        else:
+            add_met(group, key, column)
+    return n_events or 0, visible, combinatoric, invisible_met, invisible_four_vector
 
-        inv_met_map = events.get("invisible_met")
-        if inv_met_map is not None:
-            for k, col in inv_met_map.items():
-                g = resolve_group(k)
-                if g["kind"] != "Invisible":
-                    raise RjrValueError(f"{k!r} is not an invisible group")
-                m0, m1, _ = _extract_met_columns(col, None, cartesian=cartesian)
-                record_n(len(m0), str(k))
-                inv_met_list.append((g["id"], m0, m1))
 
-        inv_fv_map = events.get("invisible_four_vector")
-        if inv_fv_map is not None:
-            for k, col in inv_fv_map.items():
-                g = resolve_group(k)
-                if g["kind"] != "Invisible":
-                    raise RjrValueError(f"{k!r} is not an invisible group")
-                c0, c1, c2, c3 = _extract_flat_four_vectors(col, str(k), cartesian=cartesian)
-                record_n(len(c0), str(k))
-                inv_fv_list.append((g["id"], c0, c1, c2, c3))
-    else:
-        for k, col in events.items():
-            # Try group first for string names matching groups, or frame if matching visible frame.
-            if isinstance(k, str):
-                in_groups = k in groups_by_name
-                in_frames = k in frames_by_name
-                if in_groups and in_frames:
-                    raise RjrValueError(
-                        f"key {k!r} matches both a frame and a group; use structured "
-                        f"{{'visible': ..., 'combinatoric': ..., 'invisible_met': ...}} dict"
-                    )
-                if in_groups:
-                    g = groups_by_name[k]
-                    if g["kind"] == "Combinatoric":
-                        off, c0, c1, c2, c3, _ = _extract_collection(
-                            col, k, n_events, cartesian=cartesian
-                        )
-                        record_n(max(len(off) - 1, 0), k)
-                        comb_list.append((g["id"], off, c0, c1, c2, c3))
-                    else:
-                        if _is_four_vector_column(col, cartesian=cartesian):
-                            c0, c1, c2, c3 = _extract_flat_four_vectors(
-                                col, k, cartesian=cartesian
-                            )
-                            record_n(len(c0), k)
-                            inv_fv_list.append((g["id"], c0, c1, c2, c3))
-                        else:
-                            m0, m1, _ = _extract_met_columns(col, None, cartesian=cartesian)
-                            record_n(len(m0), k)
-                            inv_met_list.append((g["id"], m0, m1))
-                elif in_frames:
-                    f = frames_by_name[k]
-                    c0, c1, c2, c3 = _extract_flat_four_vectors(col, k, cartesian=cartesian)
-                    record_n(len(c0), k)
-                    vis_list.append((f["id"], c0, c1, c2, c3))
-                else:
-                    raise UnknownIdError(f"unknown frame or group name {k!r}")
-            else:
-                raise RjrValueError(
-                    f"integer key {k!r} is ambiguous in flat columnar mapping; pass string names "
-                    f"or a structured {{'visible': ..., 'combinatoric': ..., 'invisible_met': ...}} dict"
-                )
-
-    return (0 if n_events is None else n_events), vis_list, comb_list, inv_met_list, inv_fv_list
+# ---------------------------------------------------------------------------
+# Output packing
+# ---------------------------------------------------------------------------
 
 
 def _wrap_flat(values: _np.ndarray, kind: str):
@@ -1266,10 +950,7 @@ def _resolve_output_kind(
     *detected_kinds: str,
 ) -> str:
     if output_format == "auto":
-        for k in detected_kinds:
-            if k in ("awkward", "arrow"):
-                return k
-        return "numpy"
+        return next((kind for kind in detected_kinds if kind != "numpy"), "numpy")
     if output_format in ("numpy", "awkward", "arrow"):
         return output_format
     raise RjrValueError(
@@ -1277,24 +958,14 @@ def _resolve_output_kind(
     )
 
 
-def _pack_t0_result(raw: dict[str, Any], kind: str) -> JetsLepsIsrResult:
-    kwargs: dict[str, Any] = {}
-    for name in _T0_FLAT_FIELDS:
-        kwargs[name] = _wrap_flat(raw[name], kind)
-    for name in _T0_JAGGED_FIELDS:
-        off, vals = raw[name]
-        kwargs[name] = _wrap_jagged(off, vals, kind)
-    return JetsLepsIsrResult(**kwargs)
-
-
-def _pack_t1_result(raw: dict[str, Any], kind: str) -> LepsIsrResult:
-    kwargs: dict[str, Any] = {}
-    for name in _T1_FLAT_FIELDS:
-        kwargs[name] = _wrap_flat(raw[name], kind)
-    for name in _T1_JAGGED_FIELDS:
-        off, vals = raw[name]
-        kwargs[name] = _wrap_jagged(off, vals, kind)
-    return LepsIsrResult(**kwargs)
+def _pack_result(result_type, raw: dict[str, Any], kind: str):
+    """Wraps the solver's columns as ``kind`` arrays; jagged ones arrive as ``(offsets, values)``."""
+    return result_type(
+        **{
+            name: _wrap_jagged(*column, kind) if isinstance(column, tuple) else _wrap_flat(column, kind)
+            for name, column in raw.items()
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1302,32 +973,30 @@ def _pack_t1_result(raw: dict[str, Any], kind: str) -> LepsIsrResult:
 # ---------------------------------------------------------------------------
 
 
+def _jagged_parts(offsets_or_jagged: Any, values: Any) -> tuple[_np.ndarray, _np.ndarray]:
+    offsets = offsets_or_jagged
+    if values is None:
+        offsets, values, _ = _as_jagged(offsets_or_jagged)
+    return (
+        _as_numpy_checked(offsets, "offsets", dtype=_np.int64),
+        _as_numpy_checked(values, "values"),
+    )
+
+
 def to_awkward(offsets_or_jagged: Any, values: Any = None):
     """Wraps ``(offsets, values)`` as an Awkward ``ListOffsetArray`` zero-copy."""
-    ak = _needs("awkward", "to_awkward()")
-    if values is None:
-        if _is_awkward(offsets_or_jagged):
-            return offsets_or_jagged
-        offsets, values, _ = _as_jagged(offsets_or_jagged)
-    else:
-        offsets = offsets_or_jagged
-    off = _as_numpy_checked(offsets, "offsets", dtype=_np.int64)
-    val = _as_numpy_checked(values, "values")
-    return ak.Array(ak.contents.ListOffsetArray(ak.index.Index64(off), ak.contents.NumpyArray(val)))
+    _needs("awkward", "to_awkward()")
+    if values is None and _is_awkward(offsets_or_jagged):
+        return offsets_or_jagged
+    return _wrap_jagged(*_jagged_parts(offsets_or_jagged, values), "awkward")
 
 
 def to_arrow(offsets_or_jagged: Any, values: Any = None):
     """Wraps ``(offsets, values)`` as a PyArrow ``LargeListArray``."""
-    pa = _needs("pyarrow", "to_arrow()")
-    if values is None:
-        if _is_arrow(offsets_or_jagged):
-            return offsets_or_jagged
-        offsets, values, _ = _as_jagged(offsets_or_jagged)
-    else:
-        offsets = offsets_or_jagged
-    off = _as_numpy_checked(offsets, "offsets", dtype=_np.int64)
-    val = _as_numpy_checked(values, "values")
-    return pa.LargeListArray.from_arrays(off, pa.array(val))
+    _needs("pyarrow", "to_arrow()")
+    if values is None and _is_arrow(offsets_or_jagged):
+        return offsets_or_jagged
+    return _wrap_jagged(*_jagged_parts(offsets_or_jagged, values), "arrow")
 
 
 # ---------------------------------------------------------------------------
@@ -1366,19 +1035,22 @@ def jets_leps_isr_batch(
     input validation (non-finite inputs, ``Njet > MAX_JETS``, or trial-cap exhaustion) as
     invalid instead of raising.
     """
+    columns = _as_numpy_columns(
+        jet_offsets=jet_offsets,
+        jet_pt=jet_pt,
+        jet_eta=jet_eta,
+        jet_phi=jet_phi,
+        jet_m=jet_m,
+        lep_offsets=lep_offsets,
+        lep_pt=lep_pt,
+        lep_eta=lep_eta,
+        lep_phi=lep_phi,
+        lep_m=lep_m,
+        met_pt=met_pt,
+        met_phi=met_phi,
+    )
     raw = _ext.jets_leps_isr_batch(
-        _as_numpy_checked(jet_offsets, "jet_offsets"),
-        _as_numpy_checked(jet_pt, "jet_pt"),
-        _as_numpy_checked(jet_eta, "jet_eta"),
-        _as_numpy_checked(jet_phi, "jet_phi"),
-        _as_numpy_checked(jet_m, "jet_m"),
-        _as_numpy_checked(lep_offsets, "lep_offsets"),
-        _as_numpy_checked(lep_pt, "lep_pt"),
-        _as_numpy_checked(lep_eta, "lep_eta"),
-        _as_numpy_checked(lep_phi, "lep_phi"),
-        _as_numpy_checked(lep_m, "lep_m"),
-        _as_numpy_checked(met_pt, "met_pt"),
-        _as_numpy_checked(met_phi, "met_phi"),
+        *columns,
         None if jet_is_btag is None else _as_numpy_checked(jet_is_btag, "jet_is_btag"),
         parallel,
         mask=None if mask is None else _as_numpy_checked(mask, "mask"),
@@ -1387,7 +1059,7 @@ def jets_leps_isr_batch(
         on_error=on_error,
         max_trials=max_trials,
     )
-    return _pack_t0_result(raw, "numpy")
+    return _pack_result(JetsLepsIsrResult, raw, "numpy")
 
 
 def leps_isr_batch(
@@ -1416,19 +1088,22 @@ def leps_isr_batch(
     Events with ``Njet == 0``, ``Nlep < 2``, or ``mask[i] == False`` are handled gracefully
     with ``valid[i] = False``, ``NaN`` float observables, ``0`` counts, and empty index lists.
     """
+    columns = _as_numpy_columns(
+        jet_offsets=jet_offsets,
+        jet_pt=jet_pt,
+        jet_eta=jet_eta,
+        jet_phi=jet_phi,
+        jet_m=jet_m,
+        lep_offsets=lep_offsets,
+        lep_pt=lep_pt,
+        lep_eta=lep_eta,
+        lep_phi=lep_phi,
+        lep_m=lep_m,
+        met_pt=met_pt,
+        met_phi=met_phi,
+    )
     raw = _ext.leps_isr_batch(
-        _as_numpy_checked(jet_offsets, "jet_offsets"),
-        _as_numpy_checked(jet_pt, "jet_pt"),
-        _as_numpy_checked(jet_eta, "jet_eta"),
-        _as_numpy_checked(jet_phi, "jet_phi"),
-        _as_numpy_checked(jet_m, "jet_m"),
-        _as_numpy_checked(lep_offsets, "lep_offsets"),
-        _as_numpy_checked(lep_pt, "lep_pt"),
-        _as_numpy_checked(lep_eta, "lep_eta"),
-        _as_numpy_checked(lep_phi, "lep_phi"),
-        _as_numpy_checked(lep_m, "lep_m"),
-        _as_numpy_checked(met_pt, "met_pt"),
-        _as_numpy_checked(met_phi, "met_phi"),
+        *columns,
         parallel,
         mask=None if mask is None else _as_numpy_checked(mask, "mask"),
         cartesian=cartesian,
@@ -1436,7 +1111,7 @@ def leps_isr_batch(
         on_error=on_error,
         max_trials=max_trials,
     )
-    return _pack_t1_result(raw, "numpy")
+    return _pack_result(LepsIsrResult, raw, "numpy")
 
 
 def jets_leps_isr(
@@ -1468,59 +1143,40 @@ def jets_leps_isr(
     ``(met_pt, met_phi)`` tuple, Awkward record array, or PyArrow struct array. When
     ``cartesian_met=True``, MET components are interpreted as Cartesian ``(px, py)``.
     """
-    m_pt, m_phi, m_kind = _extract_met_columns(met_pt, met_phi, cartesian=cartesian_met)
-    n_events = len(m_pt)
-    j_off, j_pt, j_eta, j_phi, j_m, j_kind = _extract_collection(
-        jets, "jets", n_events, cartesian=cartesian
-    )
-    l_off, l_pt, l_eta, l_phi, l_m, l_kind = _extract_collection(
-        leptons, "leptons", n_events, cartesian=cartesian
-    )
+    met, met_kind = _extract_met_columns(met_pt, met_phi, cartesian=cartesian_met)
+    n_events = len(met[0])
+    jet_columns, jet_kind = _extract_collection(jets, "jets", n_events, cartesian=cartesian)
+    lep_columns, lep_kind = _extract_collection(leptons, "leptons", n_events, cartesian=cartesian)
 
-    btag_vals = None
+    btags = None
     if jet_is_btag is not None:
         if _is_jagged_input(jet_is_btag):
-            b_off, b_v, _ = _as_jagged(
+            btag_offsets, btags, _ = _as_jagged(
                 jet_is_btag, default_empty_dtype=_np.bool_, label="jet_is_btag"
             )
-            j_off, (j_pt, j_eta, j_phi, j_m, btag_vals) = _align_jagged(
-                [
-                    (j_off, j_pt),
-                    (j_off, j_eta),
-                    (j_off, j_phi),
-                    (j_off, j_m),
-                    (b_off, b_v),
-                ],
+            jet_offsets, *components = jet_columns
+            jet_offsets, (*components, btags) = _align_jagged(
+                [*((jet_offsets, component) for component in components), (btag_offsets, btags)],
                 ["jets.pt", "jets.eta", "jets.phi", "jets.m", "jet_is_btag"],
             )
+            jet_columns = (jet_offsets, *components)
         else:
-            btag_vals, _ = _as_flat(jet_is_btag, "jet_is_btag")
-
-    mask_vals = None if mask is None else _as_flat(mask, "mask")[0]
+            btags, _ = _as_flat(jet_is_btag, "jet_is_btag")
 
     raw = _ext.jets_leps_isr_batch(
-        j_off,
-        j_pt,
-        j_eta,
-        j_phi,
-        j_m,
-        l_off,
-        l_pt,
-        l_eta,
-        l_phi,
-        l_m,
-        m_pt,
-        m_phi,
-        btag_vals,
+        *jet_columns,
+        *lep_columns,
+        *met,
+        btags,
         parallel,
-        mask=mask_vals,
+        mask=None if mask is None else _as_flat(mask, "mask")[0],
         cartesian=cartesian,
         cartesian_met=cartesian_met,
         on_error=on_error,
         max_trials=max_trials,
     )
-    out_kind = _resolve_output_kind(output_format, j_kind, l_kind, m_kind)
-    return _pack_t0_result(raw, out_kind)
+    kind = _resolve_output_kind(output_format, jet_kind, lep_kind, met_kind)
+    return _pack_result(JetsLepsIsrResult, raw, kind)
 
 
 def leps_isr(
@@ -1542,38 +1198,24 @@ def leps_isr(
     Accepts the same container formats as :func:`jets_leps_isr`; events with ``Njet == 0``
     or ``Nlep < 2`` are returned with ``valid[i] = False``.
     """
-    m_pt, m_phi, m_kind = _extract_met_columns(met_pt, met_phi, cartesian=cartesian_met)
-    n_events = len(m_pt)
-    j_off, j_pt, j_eta, j_phi, j_m, j_kind = _extract_collection(
-        jets, "jets", n_events, cartesian=cartesian
-    )
-    l_off, l_pt, l_eta, l_phi, l_m, l_kind = _extract_collection(
-        leptons, "leptons", n_events, cartesian=cartesian
-    )
-    mask_vals = None if mask is None else _as_flat(mask, "mask")[0]
+    met, met_kind = _extract_met_columns(met_pt, met_phi, cartesian=cartesian_met)
+    n_events = len(met[0])
+    jet_columns, jet_kind = _extract_collection(jets, "jets", n_events, cartesian=cartesian)
+    lep_columns, lep_kind = _extract_collection(leptons, "leptons", n_events, cartesian=cartesian)
 
     raw = _ext.leps_isr_batch(
-        j_off,
-        j_pt,
-        j_eta,
-        j_phi,
-        j_m,
-        l_off,
-        l_pt,
-        l_eta,
-        l_phi,
-        l_m,
-        m_pt,
-        m_phi,
+        *jet_columns,
+        *lep_columns,
+        *met,
         parallel,
-        mask=mask_vals,
+        mask=None if mask is None else _as_flat(mask, "mask")[0],
         cartesian=cartesian,
         cartesian_met=cartesian_met,
         on_error=on_error,
         max_trials=max_trials,
     )
-    out_kind = _resolve_output_kind(output_format, l_kind, j_kind, m_kind)
-    return _pack_t1_result(raw, out_kind)
+    kind = _resolve_output_kind(output_format, lep_kind, jet_kind, met_kind)
+    return _pack_result(LepsIsrResult, raw, kind)
 
 
 def solve_jets_leps_isr(
@@ -1608,7 +1250,5 @@ def __getattr__(name: str) -> Any:
     if name == "diagnostics":
         import importlib
 
-        mod = importlib.import_module(f"{__name__}.diagnostics")
-        globals()["diagnostics"] = mod
-        return mod
+        return importlib.import_module(f"{__name__}.diagnostics")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
