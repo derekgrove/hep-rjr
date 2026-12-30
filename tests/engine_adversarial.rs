@@ -155,6 +155,66 @@ fn beam_search_ranks_overflowing_partitions_last() {
     }
 }
 
+/// Error message of an [`RjrError::InvalidInput`].
+#[track_caller]
+fn invalid_input<T: std::fmt::Debug>(result: Result<T, RjrError>) -> String {
+    match result.unwrap_err() {
+        RjrError::InvalidInput { message } => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The sums of huge minimum counts used to wrap around to small ones, or to panic
+/// with overflow checks.
+#[test]
+fn huge_minimum_counts_cannot_be_met_by_any_event() {
+    const HALF: usize = usize::MAX / 2 + 1;
+    let mut rng = SeededRng::new(3);
+    let objects = random_objects(&mut rng, 4, 50.0);
+    for counts in [[HALF, HALF], [usize::MAX, 1], [usize::MAX, usize::MAX]] {
+        for exclusive in [false, true] {
+            let bins = two_bins(
+                counts.map(|count| (count, exclusive)),
+                CombinatoricSearchMode::Exhaustive,
+            )
+            .unwrap();
+            for n in 0..=objects.len() {
+                let message = invalid_input(bins.tree.analyze(&bins.event(&objects[..n])));
+                assert!(
+                    message.contains(&format!("at least {} input objects", usize::MAX)),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    // The same with both counts inside one partition, {A, B} | C.
+    let mut b = TreeBuilder::new("LAB");
+    let x = b.add_decay_frame("X", b.lab_frame()).unwrap();
+    let group = b.add_combinatoric_group("OBJECTS");
+    let frames = ["A", "B", "C"].map(|name| b.add_visible_frame(name, x).unwrap());
+    for (frame, count) in frames.into_iter().zip([HALF, HALF, 0]) {
+        b.add_frame_to_group(group, frame).unwrap();
+        b.set_min_elements(group, frame, count, false).unwrap();
+    }
+    for slots in [[&frames[..2], &frames[2..]], [&frames[..1], &frames[1..2]]] {
+        let split = b
+            .add_min_masses_sq_comb_jigsaw("SPLIT", group, 2, 2)
+            .unwrap();
+        for (slot, members) in slots.into_iter().enumerate() {
+            for &frame in members {
+                b.add_comb_frame(split, frame, slot).unwrap();
+                b.add_object_frame(split, frame, slot).unwrap();
+            }
+        }
+    }
+    let tree = b.build().unwrap();
+    let mut event = EventData::new();
+    event.set_combinatoric(group, &objects);
+    let message = invalid_input(tree.analyze(&event));
+    assert!(message.contains("requires at least"), "{message}");
+}
+
 // ----------------------------------------------------------------------
 // JSON
 // ----------------------------------------------------------------------

@@ -142,13 +142,16 @@ fn initialize_element_constraints(
                     j.name, group.name
                 ))
             })?;
-            min_elements += constraint.min_elements;
+            min_elements = min_elements.saturating_add(constraint.min_elements);
             exclusive &= constraint.exclusive;
         }
         j.min_for_child.push(min_elements);
         j.excl_for_child.push(exclusive);
     }
-    j.min_input_total = j.min_for_child.iter().sum();
+    j.min_input_total = j
+        .min_for_child
+        .iter()
+        .fold(0, |total, &min| total.saturating_add(min));
     j.excl_input_total = j.excl_for_child.iter().all(|&exclusive| exclusive);
     Ok(())
 }
