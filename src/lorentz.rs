@@ -229,9 +229,7 @@ impl Add for Vec3 {
 impl AddAssign for Vec3 {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
-        self.z += rhs.z;
+        *self = *self + rhs;
     }
 }
 
@@ -250,9 +248,7 @@ impl Sub for Vec3 {
 impl SubAssign for Vec3 {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
-        self.x -= rhs.x;
-        self.y -= rhs.y;
-        self.z -= rhs.z;
+        *self = *self - rhs;
     }
 }
 
@@ -560,10 +556,7 @@ impl Add for FourVector {
 impl AddAssign for FourVector {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
-        self.px += rhs.px;
-        self.py += rhs.py;
-        self.pz += rhs.pz;
-        self.e += rhs.e;
+        *self = *self + rhs;
     }
 }
 
@@ -583,10 +576,7 @@ impl Sub for FourVector {
 impl SubAssign for FourVector {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
-        self.px -= rhs.px;
-        self.py -= rhs.py;
-        self.pz -= rhs.pz;
-        self.e -= rhs.e;
+        *self = *self - rhs;
     }
 }
 
@@ -618,13 +608,21 @@ pub fn get_p(mp: f64, mc1: f64, mc2: f64) -> f64 {
     (if rad > 0.0 { rad } else { 0.0 }).sqrt() / 2.0 / mp
 }
 
-/// Wraps an angle in radians into `(-pi, pi]` matching ROOT `TVector2::Phi_mpi_pi`.
+/// Wraps an angle in radians into `[-pi, pi)`, matching ROOT `TVector2::Phi_mpi_pi`.
+/// Non-finite angles are returned unchanged.
 #[inline]
 pub fn phi_mpi_pi(mut x: f64) -> f64 {
+    const TWO_PI: f64 = 2.0 * PI;
+    // Stepping by 2 pi, as ROOT does, would take too long from here on, and would never end once
+    // 2 pi is less than the spacing between neighboring numbers.
+    const MAX_STEPPED: f64 = 1e4;
+
     if !x.is_finite() {
         return x;
     }
-    const TWO_PI: f64 = 2.0 * PI;
+    if x.abs() > MAX_STEPPED {
+        x %= TWO_PI;
+    }
     while x >= PI {
         x -= TWO_PI;
     }

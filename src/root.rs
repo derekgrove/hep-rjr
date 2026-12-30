@@ -29,190 +29,174 @@ use hep_root::columns::Kind;
 use hep_root::source::LocalFile;
 use hep_root::{ByteSource, RootFile, Tree, Values};
 
-use crate::columns::{
-    solve_jets_leps_isr_columns, solve_jets_leps_isr_columns_lenient, solve_leps_isr_columns,
-    solve_leps_isr_columns_lenient, JetsLepsIsrColumns, LepsIsrColumns,
-};
-#[cfg(feature = "rayon")]
-use crate::columns::{
-    solve_jets_leps_isr_columns_par, solve_jets_leps_isr_columns_par_lenient,
-    solve_leps_isr_columns_par, solve_leps_isr_columns_par_lenient,
-};
+use crate::columns::{Batch, BatchErrorPolicy, JetsLepsIsrColumns, LepsIsrColumns, Met};
 use crate::error::RjrError;
-use crate::isr::{MAX_JETS, MAX_LEPTONS};
+use crate::isr::{JetsLepsIsrSolver, LepsIsrSolver, MAX_JETS, MAX_LEPTONS};
 
-macro_rules! define_ntuple_rjr_reference {
-    (
-        $(
-            $(#[$meta:meta])*
-            $field:ident : Option<$ty:ty> => $reader:ident($branch:literal),
-        )*
-    ) => {
-        /// Optional stored RJR reference branches read from an analysis ROOT TTree.
-        ///
-        /// Any branch absent in a particular ntuple layout is decoded as `None` rather
-        /// than failing the read.
-        #[derive(Debug, Clone, PartialEq, Default)]
-        pub struct NtupleRjrReference {
+/// Declares [`NtupleRjrReference`], one optional column per stored branch.
+macro_rules! reference_branches {
+    ($(#[$struct_meta:meta])* pub struct $Reference:ident {
+        $($(#[$meta:meta])* $branch:literal => pub $field:ident: $Column:ty,)*
+    }) => {
+        $(#[$struct_meta])*
+        pub struct $Reference {
             /// Number of tree entries covered by this reference slice.
             pub entries: usize,
-            $(
-                $(#[$meta])*
-                pub $field: Option<$ty>,
-            )*
+            $($(#[$meta])* pub $field: Option<$Column>,)*
         }
 
-        impl NtupleRjrReference {
-            /// Number of entries in this reference slice.
-            #[inline]
-            #[must_use]
-            pub fn len(&self) -> usize {
-                self.entries
-            }
-
-            /// Returns `true` if this reference slice contains zero entries.
-            #[inline]
-            #[must_use]
-            pub fn is_empty(&self) -> bool {
-                self.entries == 0
-            }
-
+        impl $Reference {
             /// Returns `true` if at least one stored RJR branch was found in the tree.
             #[must_use]
             pub fn has_any(&self) -> bool {
                 false $(|| self.$field.is_some())*
             }
-        }
 
-        fn read_reference_from_tree<S: ByteSource>(
-            file: &RootFile<S>,
-            tree: &Tree,
-            first: i64,
-            last: i64,
-            entries: usize,
-        ) -> Result<NtupleRjrReference, RjrError> {
-            Ok(NtupleRjrReference {
-                entries,
-                $(
-                    $field: $reader(file, tree, $branch, first, last)?,
-                )*
-            })
+            fn read<S: ByteSource>(slice: &TreeSlice<'_, S>) -> Result<Self, RjrError> {
+                Ok(Self {
+                    entries: slice.entries,
+                    $($field: slice.optional($branch)?,)*
+                })
+            }
         }
     };
 }
 
-define_ntuple_rjr_reference! {
-    // ---- t = 0 (JetsLeps_ISR) scalar observables ----
-    /// Stored `PTISR` column.
-    pt_isr: Option<Vec<f64>> => read_opt_flat_f64("PTISR"),
-    /// Stored `RISR` column.
-    r_isr: Option<Vec<f64>> => read_opt_flat_f64("RISR"),
-    /// Stored `Mperp` column.
-    m_perp: Option<Vec<f64>> => read_opt_flat_f64("Mperp"),
-    /// Stored `gammaT` column.
-    gamma_t: Option<Vec<f64>> => read_opt_flat_f64("gammaT"),
-    /// Stored `PTCM` column.
-    pt_cm: Option<Vec<f64>> => read_opt_flat_f64("PTCM"),
-    /// Stored `PzCM` column.
-    pz_cm: Option<Vec<f64>> => read_opt_flat_f64("PzCM"),
-    /// Stored `dphiCMI` column.
-    dphi_cm_i: Option<Vec<f64>> => read_opt_flat_f64("dphiCMI"),
-    /// Stored `dphiMET_V` column.
-    dphi_met_v: Option<Vec<f64>> => read_opt_flat_f64("dphiMET_V"),
-    /// Stored `lephad_E_ratio` column.
-    lephad_e_ratio: Option<Vec<f64>> => read_opt_flat_f64("lephad_E_ratio"),
-    /// Stored `leadSjet_Pt45` flag column.
-    lead_sjet_pt45: Option<Vec<bool>> => read_opt_flat_bool("leadSjet_Pt45"),
+reference_branches! {
+    /// Optional stored RJR reference branches read from an analysis ROOT TTree.
+    ///
+    /// Any branch absent in a particular ntuple layout is decoded as `None` rather
+    /// than failing the read.
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct NtupleRjrReference {
+        // ---- t = 0 (JetsLeps_ISR) scalar observables ----
+        /// Stored `PTISR` column.
+        "PTISR" => pub pt_isr: Vec<f64>,
+        /// Stored `RISR` column.
+        "RISR" => pub r_isr: Vec<f64>,
+        /// Stored `Mperp` column.
+        "Mperp" => pub m_perp: Vec<f64>,
+        /// Stored `gammaT` column.
+        "gammaT" => pub gamma_t: Vec<f64>,
+        /// Stored `PTCM` column.
+        "PTCM" => pub pt_cm: Vec<f64>,
+        /// Stored `PzCM` column.
+        "PzCM" => pub pz_cm: Vec<f64>,
+        /// Stored `dphiCMI` column.
+        "dphiCMI" => pub dphi_cm_i: Vec<f64>,
+        /// Stored `dphiMET_V` column.
+        "dphiMET_V" => pub dphi_met_v: Vec<f64>,
+        /// Stored `lephad_E_ratio` column.
+        "lephad_E_ratio" => pub lephad_e_ratio: Vec<f64>,
+        /// Stored `leadSjet_Pt45` flag column.
+        "leadSjet_Pt45" => pub lead_sjet_pt45: Vec<bool>,
 
-    // ---- t = 0 multiplicity counts ----
-    /// Stored `Njet_ISR` count column.
-    n_jet_isr: Option<Vec<i32>> => read_opt_flat_i32("Njet_ISR"),
-    /// Stored `Njet_S` count column.
-    n_jet_s: Option<Vec<i32>> => read_opt_flat_i32("Njet_S"),
-    /// Stored `Njet_a` count column.
-    n_jet_a: Option<Vec<i32>> => read_opt_flat_i32("Njet_a"),
-    /// Stored `Njet_b` count column.
-    n_jet_b: Option<Vec<i32>> => read_opt_flat_i32("Njet_b"),
-    /// Stored `Nbjet_ISR` count column.
-    n_bjet_isr: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_ISR"),
-    /// Stored `Nbjet_S` count column.
-    n_bjet_s: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_S"),
-    /// Stored `Nbjet_a` count column.
-    n_bjet_a: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_a"),
-    /// Stored `Nbjet_b` count column.
-    n_bjet_b: Option<Vec<i32>> => read_opt_flat_i32("Nbjet_b"),
-    /// Stored `Nlep_S` count column.
-    n_lep_s: Option<Vec<i32>> => read_opt_flat_i32("Nlep_S"),
-    /// Stored `Nlep_a` count column.
-    n_lep_a: Option<Vec<i32>> => read_opt_flat_i32("Nlep_a"),
-    /// Stored `Nlep_b` count column.
-    n_lep_b: Option<Vec<i32>> => read_opt_flat_i32("Nlep_b"),
+        // ---- t = 0 multiplicity counts ----
+        /// Stored `Njet_ISR` count column.
+        "Njet_ISR" => pub n_jet_isr: Vec<i32>,
+        /// Stored `Njet_S` count column.
+        "Njet_S" => pub n_jet_s: Vec<i32>,
+        /// Stored `Njet_a` count column.
+        "Njet_a" => pub n_jet_a: Vec<i32>,
+        /// Stored `Njet_b` count column.
+        "Njet_b" => pub n_jet_b: Vec<i32>,
+        /// Stored `Nbjet_ISR` count column.
+        "Nbjet_ISR" => pub n_bjet_isr: Vec<i32>,
+        /// Stored `Nbjet_S` count column.
+        "Nbjet_S" => pub n_bjet_s: Vec<i32>,
+        /// Stored `Nbjet_a` count column.
+        "Nbjet_a" => pub n_bjet_a: Vec<i32>,
+        /// Stored `Nbjet_b` count column.
+        "Nbjet_b" => pub n_bjet_b: Vec<i32>,
+        /// Stored `Nlep_S` count column.
+        "Nlep_S" => pub n_lep_s: Vec<i32>,
+        /// Stored `Nlep_a` count column.
+        "Nlep_a" => pub n_lep_a: Vec<i32>,
+        /// Stored `Nlep_b` count column.
+        "Nlep_b" => pub n_lep_b: Vec<i32>,
 
-    // ---- t = 0 jagged index lists ----
-    /// Stored `index_jet_ISR` jagged column.
-    index_jet_isr: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_ISR"),
-    /// Stored `index_jet_S` jagged column.
-    index_jet_s: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_S"),
-    /// Stored `index_jet_a` jagged column.
-    index_jet_a: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_a"),
-    /// Stored `index_jet_b` jagged column.
-    index_jet_b: Option<Jagged<i32>> => read_opt_jagged_i32("index_jet_b"),
-    /// Stored `index_lep_S` jagged column.
-    index_lep_s: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_S"),
-    /// Stored `index_lep_a` jagged column.
-    index_lep_a: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_a"),
-    /// Stored `index_lep_b` jagged column.
-    index_lep_b: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_b"),
+        // ---- t = 0 jagged index lists ----
+        /// Stored `index_jet_ISR` jagged column.
+        "index_jet_ISR" => pub index_jet_isr: Jagged<i32>,
+        /// Stored `index_jet_S` jagged column.
+        "index_jet_S" => pub index_jet_s: Jagged<i32>,
+        /// Stored `index_jet_a` jagged column.
+        "index_jet_a" => pub index_jet_a: Jagged<i32>,
+        /// Stored `index_jet_b` jagged column.
+        "index_jet_b" => pub index_jet_b: Jagged<i32>,
+        /// Stored `index_lep_S` jagged column.
+        "index_lep_S" => pub index_lep_s: Jagged<i32>,
+        /// Stored `index_lep_a` jagged column.
+        "index_lep_a" => pub index_lep_a: Jagged<i32>,
+        /// Stored `index_lep_b` jagged column.
+        "index_lep_b" => pub index_lep_b: Jagged<i32>,
 
-    // ---- t = 1 (Leps_ISR / *_LEP) scalar observables ----
-    /// Stored `PTISR_LEP` column.
-    pt_isr_lep: Option<Vec<f64>> => read_opt_flat_f64("PTISR_LEP"),
-    /// Stored `RISR_LEP` column.
-    r_isr_lep: Option<Vec<f64>> => read_opt_flat_f64("RISR_LEP"),
-    /// Stored `Mperp_LEP` column.
-    m_perp_lep: Option<Vec<f64>> => read_opt_flat_f64("Mperp_LEP"),
-    /// Stored `gammaT_LEP` column.
-    gamma_t_lep: Option<Vec<f64>> => read_opt_flat_f64("gammaT_LEP"),
-    /// Stored `PTCM_LEP` column.
-    pt_cm_lep: Option<Vec<f64>> => read_opt_flat_f64("PTCM_LEP"),
-    /// Stored `PzCM_LEP` column.
-    pz_cm_lep: Option<Vec<f64>> => read_opt_flat_f64("PzCM_LEP"),
-    /// Stored `dphiCMI_LEP` column.
-    dphi_cm_i_lep: Option<Vec<f64>> => read_opt_flat_f64("dphiCMI_LEP"),
-    /// Stored `dphiMET_V_LEP` column.
-    dphi_met_v_lep: Option<Vec<f64>> => read_opt_flat_f64("dphiMET_V_LEP"),
-    /// Stored `MS_LEP` column.
-    m_s_lep: Option<Vec<f64>> => read_opt_flat_f64("MS_LEP"),
-    /// Stored `MPa_LEP` column.
-    m_pa_lep: Option<Vec<f64>> => read_opt_flat_f64("MPa_LEP"),
-    /// Stored `MPb_LEP` column.
-    m_pb_lep: Option<Vec<f64>> => read_opt_flat_f64("MPb_LEP"),
-    /// Stored `MVa_LEP` column.
-    m_va_lep: Option<Vec<f64>> => read_opt_flat_f64("MVa_LEP"),
-    /// Stored `MVb_LEP` column.
-    m_vb_lep: Option<Vec<f64>> => read_opt_flat_f64("MVb_LEP"),
-    /// Stored `MaRatio_LEP` column.
-    m_a_ratio_lep: Option<Vec<f64>> => read_opt_flat_f64("MaRatio_LEP"),
-    /// Stored `MbRatio_LEP` column.
-    m_b_ratio_lep: Option<Vec<f64>> => read_opt_flat_f64("MbRatio_LEP"),
-    /// Stored `MQV_LEP` column.
-    m_qv_lep: Option<Vec<f64>> => read_opt_flat_f64("MQV_LEP"),
-    /// Stored `gammaV_LEP` column.
-    gamma_v_lep: Option<Vec<f64>> => read_opt_flat_f64("gammaV_LEP"),
-    /// Stored `Mperp0_LEP` column.
-    m_perp0_lep: Option<Vec<f64>> => read_opt_flat_f64("Mperp0_LEP"),
-    /// Stored `gammaT0_LEP` column.
-    gamma_t0_lep: Option<Vec<f64>> => read_opt_flat_f64("gammaT0_LEP"),
+        // ---- t = 1 (Leps_ISR / *_LEP) scalar observables ----
+        /// Stored `PTISR_LEP` column.
+        "PTISR_LEP" => pub pt_isr_lep: Vec<f64>,
+        /// Stored `RISR_LEP` column.
+        "RISR_LEP" => pub r_isr_lep: Vec<f64>,
+        /// Stored `Mperp_LEP` column.
+        "Mperp_LEP" => pub m_perp_lep: Vec<f64>,
+        /// Stored `gammaT_LEP` column.
+        "gammaT_LEP" => pub gamma_t_lep: Vec<f64>,
+        /// Stored `PTCM_LEP` column.
+        "PTCM_LEP" => pub pt_cm_lep: Vec<f64>,
+        /// Stored `PzCM_LEP` column.
+        "PzCM_LEP" => pub pz_cm_lep: Vec<f64>,
+        /// Stored `dphiCMI_LEP` column.
+        "dphiCMI_LEP" => pub dphi_cm_i_lep: Vec<f64>,
+        /// Stored `dphiMET_V_LEP` column.
+        "dphiMET_V_LEP" => pub dphi_met_v_lep: Vec<f64>,
+        /// Stored `MS_LEP` column.
+        "MS_LEP" => pub m_s_lep: Vec<f64>,
+        /// Stored `MPa_LEP` column.
+        "MPa_LEP" => pub m_pa_lep: Vec<f64>,
+        /// Stored `MPb_LEP` column.
+        "MPb_LEP" => pub m_pb_lep: Vec<f64>,
+        /// Stored `MVa_LEP` column.
+        "MVa_LEP" => pub m_va_lep: Vec<f64>,
+        /// Stored `MVb_LEP` column.
+        "MVb_LEP" => pub m_vb_lep: Vec<f64>,
+        /// Stored `MaRatio_LEP` column.
+        "MaRatio_LEP" => pub m_a_ratio_lep: Vec<f64>,
+        /// Stored `MbRatio_LEP` column.
+        "MbRatio_LEP" => pub m_b_ratio_lep: Vec<f64>,
+        /// Stored `MQV_LEP` column.
+        "MQV_LEP" => pub m_qv_lep: Vec<f64>,
+        /// Stored `gammaV_LEP` column.
+        "gammaV_LEP" => pub gamma_v_lep: Vec<f64>,
+        /// Stored `Mperp0_LEP` column.
+        "Mperp0_LEP" => pub m_perp0_lep: Vec<f64>,
+        /// Stored `gammaT0_LEP` column.
+        "gammaT0_LEP" => pub gamma_t0_lep: Vec<f64>,
 
-    // ---- t = 1 counts & jagged index lists ----
-    /// Stored `Nlep_a_LEP` count column.
-    n_lep_a_lep: Option<Vec<i32>> => read_opt_flat_i32("Nlep_a_LEP"),
-    /// Stored `Nlep_b_LEP` count column.
-    n_lep_b_lep: Option<Vec<i32>> => read_opt_flat_i32("Nlep_b_LEP"),
-    /// Stored `index_lep_a_LEP` jagged column.
-    index_lep_a_lep: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_a_LEP"),
-    /// Stored `index_lep_b_LEP` jagged column.
-    index_lep_b_lep: Option<Jagged<i32>> => read_opt_jagged_i32("index_lep_b_LEP"),
+        // ---- t = 1 counts & jagged index lists ----
+        /// Stored `Nlep_a_LEP` count column.
+        "Nlep_a_LEP" => pub n_lep_a_lep: Vec<i32>,
+        /// Stored `Nlep_b_LEP` count column.
+        "Nlep_b_LEP" => pub n_lep_b_lep: Vec<i32>,
+        /// Stored `index_lep_a_LEP` jagged column.
+        "index_lep_a_LEP" => pub index_lep_a_lep: Jagged<i32>,
+        /// Stored `index_lep_b_LEP` jagged column.
+        "index_lep_b_LEP" => pub index_lep_b_lep: Jagged<i32>,
+    }
+}
+
+impl NtupleRjrReference {
+    /// Number of entries in this reference slice.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+    }
+
+    /// Returns `true` if this reference slice contains zero entries.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries == 0
+    }
 }
 
 /// Object-level kinematic and multiplicity selection applied when reading
@@ -269,6 +253,56 @@ impl NanoAodSelection {
             max_leptons: None,
         }
     }
+    fn select_jets(self, jets: OwnedParticles<f64>) -> OwnedParticles<f64> {
+        let jets = apply_cuts(jets, self.min_jet_pt, self.max_jet_abs_eta);
+        match self.max_jets {
+            Some(max_jets) => jets
+                .as_view()
+                .sort_by_pt_desc()
+                .as_view()
+                .slice_prefix(max_jets),
+            None => jets,
+        }
+    }
+
+    /// Merges electrons and muons in descending $p_T$ order.
+    fn select_leptons(
+        self,
+        electrons: &OwnedParticles<f64>,
+        muons: &OwnedParticles<f64>,
+    ) -> Result<OwnedParticles<f64>, RjrError> {
+        let leptons = electrons
+            .as_view()
+            .concat(muons.as_view())
+            .map_err(|err| RjrError::shape_mismatch(format!("cannot merge leptons: {err}")))?;
+        let leptons = apply_cuts(leptons, self.min_lep_pt, self.max_lep_abs_eta)
+            .as_view()
+            .sort_by_pt_desc();
+        Ok(match self.max_leptons {
+            Some(max_leptons) => leptons.as_view().slice_prefix(max_leptons),
+            None => leptons,
+        })
+    }
+}
+
+fn apply_cuts(
+    particles: OwnedParticles<f64>,
+    min_pt: Option<f64>,
+    max_abs_eta: Option<f64>,
+) -> OwnedParticles<f64> {
+    if min_pt.is_none() && max_abs_eta.is_none() {
+        return particles;
+    }
+    let passes = |(pt, eta): (&f64, &f64)| {
+        min_pt.is_none_or(|min| *pt >= min) && max_abs_eta.is_none_or(|max| eta.abs() <= max)
+    };
+    let mask: Vec<bool> = particles
+        .pt
+        .iter()
+        .zip(&particles.eta)
+        .map(passes)
+        .collect();
+    particles.as_view().filter(&mask)
 }
 
 /// A batch of reconstructed events read from a ROOT TTree (analysis ntuple or
@@ -319,16 +353,7 @@ impl NtupleEventBatch {
     /// # Errors
     /// Returns [`RjrError::ShapeMismatch`] if offsets or kinematic columns are inconsistent.
     pub fn try_jets_view(&self) -> Result<Particles<'_, f64>, RjrError> {
-        Particles::try_new(
-            &self.jets.offsets,
-            &self.jets.pt,
-            &self.jets.eta,
-            &self.jets.phi,
-            self.jets.mass.as_deref(),
-        )
-        .map_err(|err| RjrError::ShapeMismatch {
-            message: format!("invalid `jets` particle layout: {err}"),
-        })
+        particles_view("jets", &self.jets)
     }
 
     /// Validates and borrows [`Self::leptons`] as a zero-copy [`Particles`] view.
@@ -336,16 +361,7 @@ impl NtupleEventBatch {
     /// # Errors
     /// Returns [`RjrError::ShapeMismatch`] if offsets or kinematic columns are inconsistent.
     pub fn try_leptons_view(&self) -> Result<Particles<'_, f64>, RjrError> {
-        Particles::try_new(
-            &self.leptons.offsets,
-            &self.leptons.pt,
-            &self.leptons.eta,
-            &self.leptons.phi,
-            self.leptons.mass.as_deref(),
-        )
-        .map_err(|err| RjrError::ShapeMismatch {
-            message: format!("invalid `leptons` particle layout: {err}"),
-        })
+        particles_view("leptons", &self.leptons)
     }
 
     /// Validates and borrows [`Self::jet_is_btag`] as a zero-copy [`JaggedSlice`].
@@ -354,10 +370,23 @@ impl NtupleEventBatch {
     /// Returns [`RjrError::ShapeMismatch`] if offsets or values are inconsistent.
     pub fn try_jet_is_btag_slice(&self) -> Result<JaggedSlice<'_, bool>, RjrError> {
         JaggedSlice::try_new(&self.jet_is_btag.offsets, &self.jet_is_btag.values).map_err(|err| {
-            RjrError::ShapeMismatch {
-                message: format!("invalid `jet_is_btag` jagged layout: {err}"),
-            }
+            RjrError::shape_mismatch(format!("invalid `jet_is_btag` jagged layout: {err}"))
         })
+    }
+
+    fn jets_leps_batch(&self) -> Result<Batch<'_, f64>, RjrError> {
+        let jets = self.try_jets_view()?;
+        let jet_is_btag = self.try_jet_is_btag_slice()?;
+        let leptons = self.try_leptons_view()?;
+        let met = Met::Polar(&self.met_pt, &self.met_phi);
+        Ok(Batch::new(jets, leptons, met).btags(Some(jet_is_btag)))
+    }
+
+    fn leps_batch(&self) -> Result<Batch<'_, f64>, RjrError> {
+        let jets = self.try_jets_view()?;
+        let leptons = self.try_leptons_view()?;
+        let met = Met::Polar(&self.met_pt, &self.met_phi);
+        Ok(Batch::new(jets, leptons, met))
     }
 
     /// Runs the `JetsLeps_ISR` columnar solver over this batch.
@@ -367,13 +396,7 @@ impl NtupleEventBatch {
     /// lengths/offsets, or [`RjrError::InvalidInput`] (annotated with the lowest
     /// failing event index) if any event fails validation.
     pub fn solve_jets_leps_isr(&self) -> Result<JetsLepsIsrColumns, RjrError> {
-        solve_jets_leps_isr_columns(
-            self.try_jets_view()?,
-            Some(self.try_jet_is_btag_slice()?),
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.jets_leps_batch()?.solve::<JetsLepsIsrSolver>()
     }
 
     /// Runs the `JetsLeps_ISR` columnar solver over this batch in lenient mode,
@@ -384,13 +407,9 @@ impl NtupleEventBatch {
     /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
     /// lengths or offsets.
     pub fn solve_jets_leps_isr_lenient(&self) -> Result<JetsLepsIsrColumns, RjrError> {
-        solve_jets_leps_isr_columns_lenient(
-            self.try_jets_view()?,
-            Some(self.try_jet_is_btag_slice()?),
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.jets_leps_batch()?
+            .policy(BatchErrorPolicy::MarkInvalid)
+            .solve::<JetsLepsIsrSolver>()
     }
 
     /// Runs the `JetsLeps_ISR` columnar solver in parallel using Rayon.
@@ -401,13 +420,7 @@ impl NtupleEventBatch {
     /// failing event index) if any event fails validation.
     #[cfg(feature = "rayon")]
     pub fn solve_jets_leps_isr_par(&self) -> Result<JetsLepsIsrColumns, RjrError> {
-        solve_jets_leps_isr_columns_par(
-            self.try_jets_view()?,
-            Some(self.try_jet_is_btag_slice()?),
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.jets_leps_batch()?.solve_par::<JetsLepsIsrSolver>()
     }
 
     /// Runs the `JetsLeps_ISR` columnar solver in parallel using Rayon in
@@ -418,13 +431,9 @@ impl NtupleEventBatch {
     /// lengths or offsets.
     #[cfg(feature = "rayon")]
     pub fn solve_jets_leps_isr_par_lenient(&self) -> Result<JetsLepsIsrColumns, RjrError> {
-        solve_jets_leps_isr_columns_par_lenient(
-            self.try_jets_view()?,
-            Some(self.try_jet_is_btag_slice()?),
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.jets_leps_batch()?
+            .policy(BatchErrorPolicy::MarkInvalid)
+            .solve_par::<JetsLepsIsrSolver>()
     }
 
     /// Runs the leptonic `Leps_ISR` columnar solver over this batch.
@@ -434,12 +443,7 @@ impl NtupleEventBatch {
     /// lengths/offsets, or [`RjrError::InvalidInput`] (annotated with the lowest
     /// failing event index) if any event fails validation.
     pub fn solve_leps_isr(&self) -> Result<LepsIsrColumns, RjrError> {
-        solve_leps_isr_columns(
-            self.try_jets_view()?,
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.leps_batch()?.solve::<LepsIsrSolver>()
     }
 
     /// Runs the leptonic `Leps_ISR` columnar solver over this batch in lenient
@@ -449,12 +453,9 @@ impl NtupleEventBatch {
     /// Returns [`RjrError::ShapeMismatch`] if batch fields have inconsistent
     /// lengths or offsets.
     pub fn solve_leps_isr_lenient(&self) -> Result<LepsIsrColumns, RjrError> {
-        solve_leps_isr_columns_lenient(
-            self.try_jets_view()?,
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.leps_batch()?
+            .policy(BatchErrorPolicy::MarkInvalid)
+            .solve::<LepsIsrSolver>()
     }
 
     /// Runs the leptonic `Leps_ISR` columnar solver in parallel using Rayon.
@@ -465,12 +466,7 @@ impl NtupleEventBatch {
     /// failing event index) if any event fails validation.
     #[cfg(feature = "rayon")]
     pub fn solve_leps_isr_par(&self) -> Result<LepsIsrColumns, RjrError> {
-        solve_leps_isr_columns_par(
-            self.try_jets_view()?,
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.leps_batch()?.solve_par::<LepsIsrSolver>()
     }
 
     /// Runs the leptonic `Leps_ISR` columnar solver in parallel using Rayon in
@@ -481,18 +477,25 @@ impl NtupleEventBatch {
     /// lengths or offsets.
     #[cfg(feature = "rayon")]
     pub fn solve_leps_isr_par_lenient(&self) -> Result<LepsIsrColumns, RjrError> {
-        solve_leps_isr_columns_par_lenient(
-            self.try_jets_view()?,
-            self.try_leptons_view()?,
-            &self.met_pt,
-            &self.met_phi,
-        )
+        self.leps_batch()?
+            .policy(BatchErrorPolicy::MarkInvalid)
+            .solve_par::<LepsIsrSolver>()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal hep-root Values decoding (zero unsafe)
-// ---------------------------------------------------------------------------
+fn particles_view<'a>(
+    name: &str,
+    particles: &'a OwnedParticles<f64>,
+) -> Result<Particles<'a, f64>, RjrError> {
+    Particles::try_new(
+        &particles.offsets,
+        &particles.pt,
+        &particles.eta,
+        &particles.phi,
+        particles.mass.as_deref(),
+    )
+    .map_err(|err| RjrError::shape_mismatch(format!("invalid `{name}` particle layout: {err}")))
+}
 
 fn io_err(msg: impl Into<String>) -> RjrError {
     RjrError::Io {
@@ -504,39 +507,153 @@ fn root_err(context: &str, err: hep_root::Error) -> RjrError {
     io_err(format!("{context}: {err}"))
 }
 
-fn validate_entry_range(tree: &Tree, first: u64, last: u64) -> Result<(i64, i64, usize), RjrError> {
-    if first > last {
+// ---------------------------------------------------------------------------
+// Decoding of hep-root `Values` (zero unsafe)
+// ---------------------------------------------------------------------------
+
+/// A column type that can be decoded from the raw values of one branch.
+trait BranchColumn: Sized {
+    fn decode(branch_name: &str, values: &Values) -> Result<Self, RjrError>;
+}
+
+/// An element type together with the ROOT leaf types it can be decoded from.
+trait BranchElement: Sized {
+    fn decode_elements(branch_name: &str, values: &Values) -> Result<Vec<Self>, RjrError>;
+}
+
+impl<T: BranchElement> BranchColumn for Vec<T> {
+    fn decode(branch_name: &str, values: &Values) -> Result<Self, RjrError> {
+        if values.counts.is_some() {
+            return Err(io_err(format!(
+                "branch '{branch_name}': expected flat scalar column, got jagged array"
+            )));
+        }
+        element_count(branch_name, values)?;
+        T::decode_elements(branch_name, values)
+    }
+}
+
+impl<T: BranchElement> BranchColumn for Jagged<T> {
+    fn decode(branch_name: &str, values: &Values) -> Result<Self, RjrError> {
+        Ok(Self {
+            offsets: decode_offsets(branch_name, values)?,
+            values: T::decode_elements(branch_name, values)?,
+        })
+    }
+}
+
+impl BranchElement for f64 {
+    fn decode_elements(branch_name: &str, values: &Values) -> Result<Vec<Self>, RjrError> {
+        let bytes = &values.bytes;
+        match values.kind {
+            Kind::F64 => Ok(little_endian(bytes, f64::from_le_bytes).collect()),
+            Kind::F32 => Ok(little_endian(bytes, f32::from_le_bytes)
+                .map(f64::from)
+                .collect()),
+            other => Err(io_err(format!(
+                "branch '{branch_name}': expected floating-point column (double/float), got {}",
+                other.name()
+            ))),
+        }
+    }
+}
+
+impl BranchElement for i32 {
+    fn decode_elements(branch_name: &str, values: &Values) -> Result<Vec<Self>, RjrError> {
+        decode_i32_values(branch_name, values)
+    }
+}
+
+impl BranchElement for i64 {
+    fn decode_elements(branch_name: &str, values: &Values) -> Result<Vec<Self>, RjrError> {
+        let bytes = &values.bytes;
+        match values.kind {
+            Kind::I64 => Ok(little_endian(bytes, i64::from_le_bytes).collect()),
+            Kind::U64 => little_endian(bytes, u64::from_le_bytes)
+                .map(|value| {
+                    i64::try_from(value).map_err(|_| {
+                        io_err(format!(
+                            "branch '{branch_name}': uint64 value {value} overflows i64"
+                        ))
+                    })
+                })
+                .collect(),
+            Kind::I32 => Ok(little_endian(bytes, i32::from_le_bytes)
+                .map(i64::from)
+                .collect()),
+            Kind::U32 => Ok(little_endian(bytes, u32::from_le_bytes)
+                .map(i64::from)
+                .collect()),
+            other => Err(io_err(format!(
+                "branch '{branch_name}': expected 64-bit integer column, got {}",
+                other.name()
+            ))),
+        }
+    }
+}
+
+impl BranchElement for bool {
+    fn decode_elements(branch_name: &str, values: &Values) -> Result<Vec<Self>, RjrError> {
+        match values.kind {
+            Kind::Bool | Kind::U8 | Kind::I8 => {
+                Ok(values.bytes.iter().map(|&byte| byte != 0).collect())
+            }
+            other => Err(io_err(format!(
+                "branch '{branch_name}': expected boolean column, got {}",
+                other.name()
+            ))),
+        }
+    }
+}
+
+fn decode_i32_values(branch_name: &str, values: &Values) -> Result<Vec<i32>, RjrError> {
+    let bytes = &values.bytes;
+    match values.kind {
+        Kind::I32 => Ok(little_endian(bytes, i32::from_le_bytes).collect()),
+        Kind::U32 => little_endian(bytes, u32::from_le_bytes)
+            .map(|value| {
+                i32::try_from(value).map_err(|_| {
+                    io_err(format!(
+                        "branch '{branch_name}': uint32 value {value} overflows i32"
+                    ))
+                })
+            })
+            .collect(),
+        Kind::I16 => Ok(little_endian(bytes, i16::from_le_bytes)
+            .map(i32::from)
+            .collect()),
+        Kind::U16 => Ok(little_endian(bytes, u16::from_le_bytes)
+            .map(i32::from)
+            .collect()),
+        Kind::I8 => Ok(little_endian(bytes, i8::from_le_bytes)
+            .map(i32::from)
+            .collect()),
+        Kind::U8 => Ok(bytes.iter().map(|&byte| i32::from(byte)).collect()),
+        Kind::Bool => Ok(bytes.iter().map(|&byte| i32::from(byte != 0)).collect()),
+        other => Err(io_err(format!(
+            "branch '{branch_name}': expected integer or boolean column (int32/uint32/int16/uint16/int8/uint8/bool), got {}",
+            other.name()
+        ))),
+    }
+}
+
+fn little_endian<'a, const WIDTH: usize, T>(
+    bytes: &'a [u8],
+    from_le_bytes: impl Fn([u8; WIDTH]) -> T + 'a,
+) -> impl Iterator<Item = T> + 'a {
+    let (elements, _) = bytes.as_chunks::<WIDTH>();
+    elements.iter().map(move |&element| from_le_bytes(element))
+}
+
+fn element_count(branch_name: &str, values: &Values) -> Result<usize, RjrError> {
+    let width = values.kind.size();
+    if !values.bytes.len().is_multiple_of(width) {
         return Err(io_err(format!(
-            "tree '{}': invalid entry range {first}..{last} (first > last)",
-            tree.name
+            "branch '{branch_name}': byte length {} is not a multiple of {width}",
+            values.bytes.len()
         )));
     }
-    let first_i64 = i64::try_from(first).map_err(|_| {
-        io_err(format!(
-            "tree '{}': start entry {first} overflows i64",
-            tree.name
-        ))
-    })?;
-    let last_i64 = i64::try_from(last).map_err(|_| {
-        io_err(format!(
-            "tree '{}': end entry {last} overflows i64",
-            tree.name
-        ))
-    })?;
-    if last_i64 > tree.entries {
-        return Err(io_err(format!(
-            "tree '{}': requested range {first}..{last} exceeds {} entries",
-            tree.name, tree.entries
-        )));
-    }
-    let count = usize::try_from(last - first).map_err(|_| {
-        io_err(format!(
-            "tree '{}': entry count {} overflows usize",
-            tree.name,
-            last - first
-        ))
-    })?;
-    Ok((first_i64, last_i64, count))
+    Ok(values.bytes.len() / width)
 }
 
 fn decode_offsets(branch_name: &str, values: &Values) -> Result<Vec<usize>, RjrError> {
@@ -545,19 +662,12 @@ fn decode_offsets(branch_name: &str, values: &Values) -> Result<Vec<usize>, RjrE
             "branch '{branch_name}': expected jagged vector column, got flat scalar"
         )));
     };
-    let width = values.kind.size();
-    if !values.bytes.len().is_multiple_of(width) {
-        return Err(io_err(format!(
-            "branch '{branch_name}': byte length {} is not a multiple of {width}",
-            values.bytes.len()
-        )));
-    }
-    let actual_elements = values.bytes.len() / width;
+    let actual_elements = element_count(branch_name, values)?;
     let mut offsets = Vec::with_capacity(counts.len() + 1);
     offsets.push(0);
     let mut total = 0usize;
-    for &c in counts {
-        total = total.checked_add(c).ok_or_else(|| {
+    for &count in counts {
+        total = total.checked_add(count).ok_or_else(|| {
             io_err(format!(
                 "branch '{branch_name}': jagged element count overflowed usize"
             ))
@@ -572,174 +682,20 @@ fn decode_offsets(branch_name: &str, values: &Values) -> Result<Vec<usize>, RjrE
     Ok(offsets)
 }
 
-fn check_flat(branch_name: &str, values: &Values) -> Result<(), RjrError> {
-    if values.counts.is_some() {
-        return Err(io_err(format!(
-            "branch '{branch_name}': expected flat scalar column, got jagged array"
-        )));
-    }
-    let width = values.kind.size();
-    if !values.bytes.len().is_multiple_of(width) {
-        return Err(io_err(format!(
-            "branch '{branch_name}': byte length {} is not a multiple of {width}",
-            values.bytes.len()
-        )));
-    }
-    Ok(())
-}
-
-fn decode_f64_values(branch_name: &str, values: &Values) -> Result<Vec<f64>, RjrError> {
-    match values.kind {
-        Kind::F64 => Ok(values
-            .bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| f64::from_le_bytes(c))
-            .collect()),
-        Kind::F32 => Ok(values
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f64::from(f32::from_le_bytes(c)))
-            .collect()),
-        other => Err(io_err(format!(
-            "branch '{branch_name}': expected floating-point column (double/float), got {}",
-            other.name()
-        ))),
-    }
-}
-
-fn decode_i32_values(branch_name: &str, values: &Values) -> Result<Vec<i32>, RjrError> {
-    match values.kind {
-        Kind::I32 => Ok(values
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect()),
-        Kind::U32 => values
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| {
-                let u = u32::from_le_bytes(c);
-                i32::try_from(u).map_err(|_| {
-                    io_err(format!(
-                        "branch '{branch_name}': uint32 value {u} overflows i32"
-                    ))
-                })
-            })
-            .collect(),
-        Kind::I16 => Ok(values
-            .bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| i32::from(i16::from_le_bytes(c)))
-            .collect()),
-        Kind::U16 => Ok(values
-            .bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| i32::from(u16::from_le_bytes(c)))
-            .collect()),
-        Kind::I8 => Ok(values
-            .bytes
-            .iter()
-            .map(|&b| i32::from(b as i8))
-            .collect()),
-        Kind::U8 => Ok(values.bytes.iter().map(|&b| i32::from(b)).collect()),
-        Kind::Bool => Ok(values.bytes.iter().map(|&b| i32::from(b != 0)).collect()),
-        other => Err(io_err(format!(
-            "branch '{branch_name}': expected integer or boolean column (int32/uint32/int16/uint16/int8/uint8/bool), got {}",
-            other.name()
-        ))),
-    }
-}
-
-fn decode_i64_values(branch_name: &str, values: &Values) -> Result<Vec<i64>, RjrError> {
-    match values.kind {
-        Kind::I64 => Ok(values
-            .bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| i64::from_le_bytes(c))
-            .collect()),
-        Kind::U64 => values
-            .bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| {
-                let u = u64::from_le_bytes(c);
-                i64::try_from(u).map_err(|_| {
-                    io_err(format!(
-                        "branch '{branch_name}': uint64 value {u} overflows i64"
-                    ))
-                })
-            })
-            .collect(),
-        Kind::I32 => Ok(values
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i64::from(i32::from_le_bytes(c)))
-            .collect()),
-        Kind::U32 => Ok(values
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i64::from(u32::from_le_bytes(c)))
-            .collect()),
-        other => Err(io_err(format!(
-            "branch '{branch_name}': expected 64-bit integer column, got {}",
-            other.name()
-        ))),
-    }
-}
-
-fn decode_bool_values(branch_name: &str, values: &Values) -> Result<Vec<bool>, RjrError> {
-    match values.kind {
-        Kind::Bool | Kind::U8 | Kind::I8 => Ok(values.bytes.iter().map(|&b| b != 0).collect()),
-        other => Err(io_err(format!(
-            "branch '{branch_name}': expected boolean column, got {}",
-            other.name()
-        ))),
-    }
-}
-
-fn decode_jagged_f64_values(branch_name: &str, values: &Values) -> Result<Jagged<f64>, RjrError> {
-    let offsets = decode_offsets(branch_name, values)?;
-    let data = decode_f64_values(branch_name, values)?;
-    Ok(Jagged {
-        offsets,
-        values: data,
-    })
-}
-
-fn particles_from_jagged(
+fn decode_particles(
     tree_name: &str,
     names: [&str; 4],
-    pt: Jagged<f64>,
-    eta: Jagged<f64>,
-    phi: Jagged<f64>,
-    mass: Jagged<f64>,
+    [pt, eta, phi, mass]: [&Values; 4],
 ) -> Result<OwnedParticles<f64>, RjrError> {
-    let [pt_name, eta_name, phi_name, m_name] = names;
+    let [pt_name, eta_name, phi_name, mass_name] = names;
+    let pt = Jagged::<f64>::decode(pt_name, pt)?;
+    let eta = Jagged::<f64>::decode(eta_name, eta)?;
+    let phi = Jagged::<f64>::decode(phi_name, phi)?;
+    let mass = Jagged::<f64>::decode(mass_name, mass)?;
     if pt.offsets != eta.offsets || pt.offsets != phi.offsets || pt.offsets != mass.offsets {
-        return Err(RjrError::ShapeMismatch {
-            message: format!(
-                "tree '{tree_name}': inconsistent jagged offsets among {pt_name}/{eta_name}/{phi_name}/{m_name}"
-            ),
-        });
+        return Err(RjrError::shape_mismatch(format!(
+            "tree '{tree_name}': inconsistent jagged offsets among {pt_name}/{eta_name}/{phi_name}/{mass_name}"
+        )));
     }
     Ok(OwnedParticles {
         offsets: pt.offsets,
@@ -750,405 +706,122 @@ fn particles_from_jagged(
     })
 }
 
-fn read_req_flat_f64<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Vec<f64>, RjrError> {
-    let branch = tree.branch(name).ok_or_else(|| {
-        io_err(format!(
-            "tree '{}': required branch '{name}' not found",
-            tree.name
-        ))
-    })?;
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    check_flat(name, &vals)?;
-    decode_f64_values(name, &vals)
-}
-
-fn read_req_flat_i32<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Vec<i32>, RjrError> {
-    let branch = tree.branch(name).ok_or_else(|| {
-        io_err(format!(
-            "tree '{}': required branch '{name}' not found",
-            tree.name
-        ))
-    })?;
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    check_flat(name, &vals)?;
-    decode_i32_values(name, &vals)
-}
-
-fn read_req_flat_i64<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Vec<i64>, RjrError> {
-    let branch = tree.branch(name).ok_or_else(|| {
-        io_err(format!(
-            "tree '{}': required branch '{name}' not found",
-            tree.name
-        ))
-    })?;
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    check_flat(name, &vals)?;
-    decode_i64_values(name, &vals)
-}
-
-fn read_req_jagged_f64<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Jagged<f64>, RjrError> {
-    let branch = tree.branch(name).ok_or_else(|| {
-        io_err(format!(
-            "tree '{}': required jagged branch '{name}' not found",
-            tree.name
-        ))
-    })?;
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    decode_jagged_f64_values(name, &vals)
-}
-
-fn read_opt_flat_f64<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Option<Vec<f64>>, RjrError> {
-    let Some(branch) = tree.branch(name) else {
-        return Ok(None);
-    };
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    check_flat(name, &vals)?;
-    decode_f64_values(name, &vals).map(Some)
-}
-
-fn read_opt_flat_i32<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Option<Vec<i32>>, RjrError> {
-    let Some(branch) = tree.branch(name) else {
-        return Ok(None);
-    };
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    check_flat(name, &vals)?;
-    decode_i32_values(name, &vals).map(Some)
-}
-
-fn read_opt_flat_bool<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Option<Vec<bool>>, RjrError> {
-    let Some(branch) = tree.branch(name) else {
-        return Ok(None);
-    };
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    check_flat(name, &vals)?;
-    decode_bool_values(name, &vals).map(Some)
-}
-
-fn read_opt_jagged_i32<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    name: &str,
-    first: i64,
-    last: i64,
-) -> Result<Option<Jagged<i32>>, RjrError> {
-    let Some(branch) = tree.branch(name) else {
-        return Ok(None);
-    };
-    let vals = file
-        .read_range(branch, first, last)
-        .map_err(|e| root_err(&format!("reading branch '{name}'"), e))?;
-    let offsets = decode_offsets(name, &vals)?;
-    let data = decode_i32_values(name, &vals)?;
-    Ok(Some(Jagged {
-        offsets,
-        values: data,
-    }))
-}
-
-fn read_particles_group<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    names: [&str; 4],
-    first: i64,
-    last: i64,
-) -> Result<OwnedParticles<f64>, RjrError> {
-    let [pt_name, eta_name, phi_name, m_name] = names;
-    let pt = read_req_jagged_f64(file, tree, pt_name, first, last)?;
-    let eta = read_req_jagged_f64(file, tree, eta_name, first, last)?;
-    let phi = read_req_jagged_f64(file, tree, phi_name, first, last)?;
-    let mass = read_req_jagged_f64(file, tree, m_name, first, last)?;
-    particles_from_jagged(&tree.name, names, pt, eta, phi, mass)
-}
-
-#[inline]
-fn passes_kinematic_cuts(pt: f64, eta: f64, min_pt: Option<f64>, max_abs_eta: Option<f64>) -> bool {
-    min_pt.is_none_or(|lo| pt >= lo) && max_abs_eta.is_none_or(|hi| eta.abs() <= hi)
-}
-
-fn filter_particles_with_selection(
-    particles: OwnedParticles<f64>,
-    min_pt: Option<f64>,
-    max_abs_eta: Option<f64>,
-    max_count: Option<usize>,
-) -> OwnedParticles<f64> {
-    if min_pt.is_none() && max_abs_eta.is_none() && max_count.is_none() {
-        return particles;
+fn no_btags(jets: &OwnedParticles<f64>) -> Jagged<bool> {
+    Jagged {
+        offsets: jets.offsets.clone(),
+        values: vec![false; jets.pt.len()],
     }
-    let n_events = particles.events();
-    let mut offsets = Vec::with_capacity(n_events + 1);
-    let mut pt = Vec::with_capacity(particles.len());
-    let mut eta = Vec::with_capacity(particles.len());
-    let mut phi = Vec::with_capacity(particles.len());
-    let mut mass = Vec::with_capacity(particles.len());
-    let mut scratch: Vec<(f64, f64, f64, f64)> = Vec::new();
-    offsets.push(0);
-
-    let view = particles.as_view();
-    let mv = view.mass();
-    for ev in 0..n_events {
-        scratch.clear();
-        let e_pt = view.pt().event(ev);
-        let e_eta = view.eta().event(ev);
-        let e_phi = view.phi().event(ev);
-        let e_m = mv.map(|m| m.event(ev));
-        for i in 0..e_pt.len() {
-            if passes_kinematic_cuts(e_pt[i], e_eta[i], min_pt, max_abs_eta) {
-                scratch.push((e_pt[i], e_eta[i], e_phi[i], e_m.map_or(0.0, |ms| ms[i])));
-            }
-        }
-        if let Some(cap) = max_count {
-            scratch.sort_by(|a, b| b.0.total_cmp(&a.0));
-            if scratch.len() > cap {
-                scratch.truncate(cap);
-            }
-        }
-        for &(p, e, ph, m) in &scratch {
-            pt.push(p);
-            eta.push(e);
-            phi.push(ph);
-            mass.push(m);
-        }
-        offsets.push(pt.len());
-    }
-
-    OwnedParticles {
-        offsets,
-        pt,
-        eta,
-        phi,
-        mass: Some(mass),
-    }
-}
-
-fn merge_particles_by_pt_desc(
-    left: &OwnedParticles<f64>,
-    right: &OwnedParticles<f64>,
-    min_pt: Option<f64>,
-    max_abs_eta: Option<f64>,
-    max_count: Option<usize>,
-) -> Result<OwnedParticles<f64>, RjrError> {
-    let n_events = left.events();
-    if right.events() != n_events {
-        return Err(RjrError::ShapeMismatch {
-            message: format!(
-                "cannot merge particle collections with differing event counts ({n_events} vs {})",
-                right.events()
-            ),
-        });
-    }
-    let total = left.len() + right.len();
-    let mut offsets = Vec::with_capacity(n_events + 1);
-    let mut pt = Vec::with_capacity(total);
-    let mut eta = Vec::with_capacity(total);
-    let mut phi = Vec::with_capacity(total);
-    let mut mass = Vec::with_capacity(total);
-    let mut scratch: Vec<(f64, f64, f64, f64)> = Vec::new();
-    offsets.push(0);
-
-    let lv = left.as_view();
-    let rv = right.as_view();
-    let lm = lv.mass();
-    let rm = rv.mass();
-
-    for ev in 0..n_events {
-        scratch.clear();
-        let l_pt = lv.pt().event(ev);
-        let l_eta = lv.eta().event(ev);
-        let l_phi = lv.phi().event(ev);
-        let l_m = lm.map(|m| m.event(ev));
-        for i in 0..l_pt.len() {
-            if passes_kinematic_cuts(l_pt[i], l_eta[i], min_pt, max_abs_eta) {
-                scratch.push((l_pt[i], l_eta[i], l_phi[i], l_m.map_or(0.0, |ms| ms[i])));
-            }
-        }
-        let r_pt = rv.pt().event(ev);
-        let r_eta = rv.eta().event(ev);
-        let r_phi = rv.phi().event(ev);
-        let r_m = rm.map(|m| m.event(ev));
-        for i in 0..r_pt.len() {
-            if passes_kinematic_cuts(r_pt[i], r_eta[i], min_pt, max_abs_eta) {
-                scratch.push((r_pt[i], r_eta[i], r_phi[i], r_m.map_or(0.0, |ms| ms[i])));
-            }
-        }
-        scratch.sort_by(|a, b| b.0.total_cmp(&a.0));
-        if let Some(cap) = max_count {
-            if scratch.len() > cap {
-                scratch.truncate(cap);
-            }
-        }
-        for &(p, e, ph, m) in &scratch {
-            pt.push(p);
-            eta.push(e);
-            phi.push(ph);
-            mass.push(m);
-        }
-        offsets.push(pt.len());
-    }
-
-    Ok(OwnedParticles {
-        offsets,
-        pt,
-        eta,
-        phi,
-        mass: Some(mass),
-    })
 }
 
 fn decode_optional_reference(
     result: Result<NtupleRjrReference, RjrError>,
 ) -> (Option<NtupleRjrReference>, Option<RjrError>) {
     match result {
-        Ok(ref_cols) => (ref_cols.has_any().then_some(ref_cols), None),
+        Ok(reference) => (reference.has_any().then_some(reference), None),
         Err(err) => (None, Some(err)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assemble_nanoaod_batch(
-    tree_name: &str,
-    run_vals: &Values,
-    lumi_vals: &Values,
-    event_vals: &Values,
-    jet_vals: [&Values; 4],
-    ele_vals: [&Values; 4],
-    mu_vals: [&Values; 4],
-    met_pt_vals: &Values,
-    met_phi_vals: &Values,
-    selection: NanoAodSelection,
-) -> Result<NtupleEventBatch, RjrError> {
-    check_flat("run", run_vals)?;
-    check_flat("luminosityBlock", lumi_vals)?;
-    check_flat("event", event_vals)?;
-    check_flat("MET_pt", met_pt_vals)?;
-    check_flat("MET_phi", met_phi_vals)?;
+// ---------------------------------------------------------------------------
+// Tree access
+// ---------------------------------------------------------------------------
 
-    let runnum = decode_i32_values("run", run_vals)?;
-    let luminum = decode_i32_values("luminosityBlock", lumi_vals)?;
-    let eventnum = decode_i64_values("event", event_vals)?;
-    let met_pt = decode_f64_values("MET_pt", met_pt_vals)?;
-    let met_phi = decode_f64_values("MET_phi", met_phi_vals)?;
+fn open_local(path: &Path) -> Result<RootFile<LocalFile>, RjrError> {
+    let source =
+        LocalFile::open(path).map_err(|e| root_err(&format!("opening '{}'", path.display()), e))?;
+    RootFile::open(source)
+        .map_err(|e| root_err(&format!("parsing ROOT file '{}'", path.display()), e))
+}
 
-    let jet_names = ["Jet_pt", "Jet_eta", "Jet_phi", "Jet_mass"];
-    let raw_jets = particles_from_jagged(
-        tree_name,
-        jet_names,
-        decode_jagged_f64_values(jet_names[0], jet_vals[0])?,
-        decode_jagged_f64_values(jet_names[1], jet_vals[1])?,
-        decode_jagged_f64_values(jet_names[2], jet_vals[2])?,
-        decode_jagged_f64_values(jet_names[3], jet_vals[3])?,
-    )?;
-    let jets = filter_particles_with_selection(
-        raw_jets,
-        selection.min_jet_pt,
-        selection.max_jet_abs_eta,
-        selection.max_jets,
-    );
+/// A range of entries of one open tree, from which branches are read by name.
+struct TreeSlice<'a, S: ByteSource> {
+    file: &'a RootFile<S>,
+    tree: Tree,
+    first: i64,
+    last: i64,
+    entries: usize,
+}
 
-    let ele_names = [
-        "Electron_pt",
-        "Electron_eta",
-        "Electron_phi",
-        "Electron_mass",
-    ];
-    let electrons = particles_from_jagged(
-        tree_name,
-        ele_names,
-        decode_jagged_f64_values(ele_names[0], ele_vals[0])?,
-        decode_jagged_f64_values(ele_names[1], ele_vals[1])?,
-        decode_jagged_f64_values(ele_names[2], ele_vals[2])?,
-        decode_jagged_f64_values(ele_names[3], ele_vals[3])?,
-    )?;
+impl<'a, S: ByteSource> TreeSlice<'a, S> {
+    /// Opens entries `first..last`, or all entries if `range` is `None`.
+    fn open(
+        file: &'a RootFile<S>,
+        tree_name: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<Self, RjrError> {
+        let tree = file
+            .tree(tree_name)
+            .map_err(|e| root_err(&format!("opening tree '{tree_name}'"), e))?;
+        let in_tree = |message: String| io_err(format!("tree '{tree_name}': {message}"));
 
-    let mu_names = ["Muon_pt", "Muon_eta", "Muon_phi", "Muon_mass"];
-    let muons = particles_from_jagged(
-        tree_name,
-        mu_names,
-        decode_jagged_f64_values(mu_names[0], mu_vals[0])?,
-        decode_jagged_f64_values(mu_names[1], mu_vals[1])?,
-        decode_jagged_f64_values(mu_names[2], mu_vals[2])?,
-        decode_jagged_f64_values(mu_names[3], mu_vals[3])?,
-    )?;
+        let available = u64::try_from(tree.entries)
+            .map_err(|_| in_tree(format!("negative entry count {}", tree.entries)))?;
+        let (first, last) = range.unwrap_or((0, available));
+        if first > last {
+            return Err(in_tree(format!(
+                "invalid entry range {first}..{last} (first > last)"
+            )));
+        }
+        if last > available {
+            return Err(in_tree(format!(
+                "requested range {first}..{last} exceeds {available} entries"
+            )));
+        }
+        let entries = usize::try_from(last - first)
+            .map_err(|_| in_tree(format!("entry count {} overflows usize", last - first)))?;
+        Ok(Self {
+            file,
+            tree,
+            // Both bounds are at most `tree.entries`, which is an `i64`.
+            first: first as i64,
+            last: last as i64,
+            entries,
+        })
+    }
 
-    let leptons = merge_particles_by_pt_desc(
-        &electrons,
-        &muons,
-        selection.min_lep_pt,
-        selection.max_lep_abs_eta,
-        selection.max_leptons,
-    )?;
-    let jet_is_btag = Jagged {
-        offsets: jets.offsets.clone(),
-        values: vec![false; jets.pt.len()],
-    };
+    fn values(&self, name: &str) -> Result<Option<Values>, RjrError> {
+        let Some(branch) = self.tree.branch(name) else {
+            return Ok(None);
+        };
+        self.file
+            .read_range(branch, self.first, self.last)
+            .map(Some)
+            .map_err(|e| root_err(&format!("reading branch '{name}'"), e))
+    }
 
-    Ok(NtupleEventBatch {
-        runnum,
-        luminum,
-        eventnum,
-        jets,
-        jet_is_btag,
-        leptons,
-        met_pt,
-        met_phi,
-        reference: None,
-        reference_error: None,
-    })
+    fn required_values(&self, name: &str) -> Result<Values, RjrError> {
+        self.values(name)?.ok_or_else(|| {
+            io_err(format!(
+                "tree '{}': required branch '{name}' not found",
+                self.tree.name
+            ))
+        })
+    }
+
+    fn optional<C: BranchColumn>(&self, name: &str) -> Result<Option<C>, RjrError> {
+        match self.values(name)? {
+            Some(values) => C::decode(name, &values).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn required<C: BranchColumn>(&self, name: &str) -> Result<C, RjrError> {
+        C::decode(name, &self.required_values(name)?)
+    }
+
+    fn particles(&self, names: [&str; 4]) -> Result<OwnedParticles<f64>, RjrError> {
+        let [pt, eta, phi, mass] = self.particle_values(names)?;
+        decode_particles(&self.tree.name, names, [&pt, &eta, &phi, &mass])
+    }
+
+    fn particle_values(&self, [pt, eta, phi, mass]: [&str; 4]) -> Result<[Values; 4], RjrError> {
+        Ok([
+            self.required_values(pt)?,
+            self.required_values(eta)?,
+            self.required_values(phi)?,
+            self.required_values(mass)?,
+        ])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,56 +846,33 @@ pub fn read_ntuple_range<S: ByteSource>(
     first: u64,
     last: u64,
 ) -> Result<NtupleEventBatch, RjrError> {
-    let tree = file
-        .tree(tree_name)
-        .map_err(|e| root_err(&format!("opening tree '{tree_name}'"), e))?;
-    let (first_i64, last_i64, entries) = validate_entry_range(&tree, first, last)?;
+    read_ntuple(&TreeSlice::open(file, tree_name, Some((first, last)))?)
+}
 
-    let runnum = read_req_flat_i32(file, &tree, "runnum", first_i64, last_i64)?;
-    let luminum = read_req_flat_i32(file, &tree, "luminum", first_i64, last_i64)?;
-    let eventnum = read_req_flat_i64(file, &tree, "eventnum", first_i64, last_i64)?;
+fn read_ntuple<S: ByteSource>(slice: &TreeSlice<'_, S>) -> Result<NtupleEventBatch, RjrError> {
+    let runnum = slice.required("runnum")?;
+    let luminum = slice.required("luminum")?;
+    let eventnum = slice.required("eventnum")?;
+    let jets = slice.particles(["PT_jet", "Eta_jet", "Phi_jet", "M_jet"])?;
+    let leptons = slice.particles(["PT_lep", "Eta_lep", "Phi_lep", "M_lep"])?;
 
-    let jets = read_particles_group(
-        file,
-        &tree,
-        ["PT_jet", "Eta_jet", "Phi_jet", "M_jet"],
-        first_i64,
-        last_i64,
-    )?;
-    let leptons = read_particles_group(
-        file,
-        &tree,
-        ["PT_lep", "Eta_lep", "Phi_lep", "M_lep"],
-        first_i64,
-        last_i64,
-    )?;
-
-    let jet_is_btag = match read_opt_jagged_i32(file, &tree, "BtagID_jet", first_i64, last_i64)? {
-        Some(btag_id) => {
-            if btag_id.offsets != jets.offsets {
-                return Err(RjrError::ShapeMismatch {
-                    message: format!(
-                        "tree '{tree_name}': BtagID_jet offsets do not match PT_jet offsets"
-                    ),
-                });
-            }
-            Jagged {
-                offsets: btag_id.offsets,
-                values: btag_id.values.into_iter().map(|id| id >= 3).collect(),
-            }
+    let jet_is_btag = match slice.optional::<Jagged<i32>>("BtagID_jet")? {
+        Some(btag_id) if btag_id.offsets != jets.offsets => {
+            return Err(RjrError::shape_mismatch(format!(
+                "tree '{}': BtagID_jet offsets do not match PT_jet offsets",
+                slice.tree.name
+            )));
         }
-        None => Jagged {
-            offsets: jets.offsets.clone(),
-            values: vec![false; jets.pt.len()],
+        Some(btag_id) => Jagged {
+            offsets: btag_id.offsets,
+            values: btag_id.values.into_iter().map(|id| id >= 3).collect(),
         },
+        None => no_btags(&jets),
     };
 
-    let met_pt = read_req_flat_f64(file, &tree, "MET", first_i64, last_i64)?;
-    let met_phi = read_req_flat_f64(file, &tree, "MET_phi", first_i64, last_i64)?;
-
-    let (reference, reference_error) = decode_optional_reference(read_reference_from_tree(
-        file, &tree, first_i64, last_i64, entries,
-    ));
+    let met_pt = slice.required("MET")?;
+    let met_phi = slice.required("MET_phi")?;
+    let (reference, reference_error) = decode_optional_reference(NtupleRjrReference::read(slice));
 
     Ok(NtupleEventBatch {
         runnum,
@@ -1247,24 +897,8 @@ pub fn read_ntuple_file(
     path: impl AsRef<Path>,
     tree_name: &str,
 ) -> Result<NtupleEventBatch, RjrError> {
-    let source = LocalFile::open(path.as_ref())
-        .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
-    let file = RootFile::open(source).map_err(|e| {
-        root_err(
-            &format!("parsing ROOT file '{}'", path.as_ref().display()),
-            e,
-        )
-    })?;
-    let tree = file
-        .tree(tree_name)
-        .map_err(|e| root_err(&format!("opening tree '{tree_name}'"), e))?;
-    let entries = u64::try_from(tree.entries).map_err(|_| {
-        io_err(format!(
-            "tree '{tree_name}': negative entry count {}",
-            tree.entries
-        ))
-    })?;
-    read_ntuple_range(&file, tree_name, 0, entries)
+    let file = open_local(path.as_ref())?;
+    read_ntuple(&TreeSlice::open(&file, tree_name, None)?)
 }
 
 /// Reads entries `first..last` of a kinematic analysis TTree from a local `.root` file.
@@ -1278,15 +912,7 @@ pub fn read_ntuple_file_range(
     first: u64,
     last: u64,
 ) -> Result<NtupleEventBatch, RjrError> {
-    let source = LocalFile::open(path.as_ref())
-        .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
-    let file = RootFile::open(source).map_err(|e| {
-        root_err(
-            &format!("parsing ROOT file '{}'", path.as_ref().display()),
-            e,
-        )
-    })?;
-    read_ntuple_range(&file, tree_name, first, last)
+    read_ntuple_range(&open_local(path.as_ref())?, tree_name, first, last)
 }
 
 /// Reads only the stored RJR reference branches for entries `first..last` from
@@ -1303,11 +929,7 @@ pub fn read_ntuple_reference_range<S: ByteSource>(
     first: u64,
     last: u64,
 ) -> Result<NtupleRjrReference, RjrError> {
-    let tree = file
-        .tree(tree_name)
-        .map_err(|e| root_err(&format!("opening tree '{tree_name}'"), e))?;
-    let (first_i64, last_i64, entries) = validate_entry_range(&tree, first, last)?;
-    read_reference_from_tree(file, &tree, first_i64, last_i64, entries)
+    NtupleRjrReference::read(&TreeSlice::open(file, tree_name, Some((first, last)))?)
 }
 
 /// Reads all stored RJR reference branches of `tree_name` from a local `.root` file.
@@ -1318,24 +940,8 @@ pub fn read_ntuple_reference_file(
     path: impl AsRef<Path>,
     tree_name: &str,
 ) -> Result<NtupleRjrReference, RjrError> {
-    let source = LocalFile::open(path.as_ref())
-        .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
-    let file = RootFile::open(source).map_err(|e| {
-        root_err(
-            &format!("parsing ROOT file '{}'", path.as_ref().display()),
-            e,
-        )
-    })?;
-    let tree = file
-        .tree(tree_name)
-        .map_err(|e| root_err(&format!("opening tree '{tree_name}'"), e))?;
-    let entries = u64::try_from(tree.entries).map_err(|_| {
-        io_err(format!(
-            "tree '{tree_name}': negative entry count {}",
-            tree.entries
-        ))
-    })?;
-    read_ntuple_reference_range(&file, tree_name, 0, entries)
+    let file = open_local(path.as_ref())?;
+    NtupleRjrReference::read(&TreeSlice::open(&file, tree_name, None)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1390,62 +996,90 @@ pub fn read_nanoaod_range_with_selection<S: ByteSource>(
     last: u64,
     selection: NanoAodSelection,
 ) -> Result<NtupleEventBatch, RjrError> {
-    let tree = file
-        .tree(tree_name)
-        .map_err(|e| root_err(&format!("opening tree '{tree_name}'"), e))?;
-    let (first_i64, last_i64, _entries) = validate_entry_range(&tree, first, last)?;
+    let slice = TreeSlice::open(file, tree_name, Some((first, last)))?;
+    read_nanoaod(&slice, selection)
+}
 
-    let read_branch = |name: &str| -> Result<Values, RjrError> {
-        let branch = tree.branch(name).ok_or_else(|| {
-            io_err(format!(
-                "tree '{tree_name}': required NanoAOD branch '{name}' not found"
-            ))
-        })?;
-        file.read_range(branch, first_i64, last_i64)
-            .map_err(|e| root_err(&format!("reading NanoAOD branch '{name}'"), e))
+const NANOAOD_JET: [&str; 4] = ["Jet_pt", "Jet_eta", "Jet_phi", "Jet_mass"];
+const NANOAOD_ELECTRON: [&str; 4] = [
+    "Electron_pt",
+    "Electron_eta",
+    "Electron_phi",
+    "Electron_mass",
+];
+const NANOAOD_MUON: [&str; 4] = ["Muon_pt", "Muon_eta", "Muon_phi", "Muon_mass"];
+
+fn read_nanoaod<S: ByteSource>(
+    slice: &TreeSlice<'_, S>,
+    selection: NanoAodSelection,
+) -> Result<NtupleEventBatch, RjrError> {
+    let has_puppi_met =
+        slice.tree.branch("PuppiMET_pt").is_some() && slice.tree.branch("PuppiMET_phi").is_some();
+    let (met_pt_name, met_phi_name) = if has_puppi_met {
+        ("PuppiMET_pt", "PuppiMET_phi")
+    } else {
+        ("MET_pt", "MET_phi")
     };
 
-    let (met_pt_name, met_phi_name) =
-        if tree.branch("PuppiMET_pt").is_some() && tree.branch("PuppiMET_phi").is_some() {
-            ("PuppiMET_pt", "PuppiMET_phi")
-        } else {
-            ("MET_pt", "MET_phi")
-        };
-
-    let run_vals = read_branch("run")?;
-    let lumi_vals = read_branch("luminosityBlock")?;
-    let event_vals = read_branch("event")?;
-
-    let j_pt = read_branch("Jet_pt")?;
-    let j_eta = read_branch("Jet_eta")?;
-    let j_phi = read_branch("Jet_phi")?;
-    let j_m = read_branch("Jet_mass")?;
-
-    let e_pt = read_branch("Electron_pt")?;
-    let e_eta = read_branch("Electron_eta")?;
-    let e_phi = read_branch("Electron_phi")?;
-    let e_m = read_branch("Electron_mass")?;
-
-    let m_pt = read_branch("Muon_pt")?;
-    let m_eta = read_branch("Muon_eta")?;
-    let m_phi = read_branch("Muon_phi")?;
-    let m_m = read_branch("Muon_mass")?;
-
-    let met_pt_vals = read_branch(met_pt_name)?;
-    let met_phi_vals = read_branch(met_phi_name)?;
+    let run = slice.required_values("run")?;
+    let lumi = slice.required_values("luminosityBlock")?;
+    let event = slice.required_values("event")?;
+    let jets = slice.particle_values(NANOAOD_JET)?;
+    let electrons = slice.particle_values(NANOAOD_ELECTRON)?;
+    let muons = slice.particle_values(NANOAOD_MUON)?;
+    let met_pt = slice.required_values(met_pt_name)?;
+    let met_phi = slice.required_values(met_phi_name)?;
 
     assemble_nanoaod_batch(
-        tree_name,
-        &run_vals,
-        &lumi_vals,
-        &event_vals,
-        [&j_pt, &j_eta, &j_phi, &j_m],
-        [&e_pt, &e_eta, &e_phi, &e_m],
-        [&m_pt, &m_eta, &m_phi, &m_m],
-        &met_pt_vals,
-        &met_phi_vals,
+        &slice.tree.name,
+        &run,
+        &lumi,
+        &event,
+        jets.each_ref(),
+        electrons.each_ref(),
+        muons.each_ref(),
+        &met_pt,
+        &met_phi,
         selection,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_nanoaod_batch(
+    tree_name: &str,
+    run: &Values,
+    lumi: &Values,
+    event: &Values,
+    jets: [&Values; 4],
+    electrons: [&Values; 4],
+    muons: [&Values; 4],
+    met_pt: &Values,
+    met_phi: &Values,
+    selection: NanoAodSelection,
+) -> Result<NtupleEventBatch, RjrError> {
+    let runnum = Vec::decode("run", run)?;
+    let luminum = Vec::decode("luminosityBlock", lumi)?;
+    let eventnum = Vec::decode("event", event)?;
+    let met_pt = Vec::decode("MET_pt", met_pt)?;
+    let met_phi = Vec::decode("MET_phi", met_phi)?;
+
+    let jets = selection.select_jets(decode_particles(tree_name, NANOAOD_JET, jets)?);
+    let electrons = decode_particles(tree_name, NANOAOD_ELECTRON, electrons)?;
+    let muons = decode_particles(tree_name, NANOAOD_MUON, muons)?;
+    let leptons = selection.select_leptons(&electrons, &muons)?;
+
+    Ok(NtupleEventBatch {
+        runnum,
+        luminum,
+        eventnum,
+        jet_is_btag: no_btags(&jets),
+        jets,
+        leptons,
+        met_pt,
+        met_phi,
+        reference: None,
+        reference_error: None,
+    })
 }
 
 /// Reads all entries of the `"Events"` TTree from a local CMS NanoAOD `.root`
@@ -1475,24 +1109,8 @@ pub fn read_nanoaod_file_with_selection(
     path: impl AsRef<Path>,
     selection: NanoAodSelection,
 ) -> Result<NtupleEventBatch, RjrError> {
-    let source = LocalFile::open(path.as_ref())
-        .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
-    let file = RootFile::open(source).map_err(|e| {
-        root_err(
-            &format!("parsing ROOT file '{}'", path.as_ref().display()),
-            e,
-        )
-    })?;
-    let tree = file
-        .tree("Events")
-        .map_err(|e| root_err("opening tree 'Events'", e))?;
-    let entries = u64::try_from(tree.entries).map_err(|_| {
-        io_err(format!(
-            "tree 'Events': negative entry count {}",
-            tree.entries
-        ))
-    })?;
-    read_nanoaod_range_with_selection(&file, "Events", 0, entries, selection)
+    let file = open_local(path.as_ref())?;
+    read_nanoaod(&TreeSlice::open(&file, "Events", None)?, selection)
 }
 
 /// Reads entries `first..last` of the `"Events"` TTree from a local CMS NanoAOD
@@ -1525,14 +1143,7 @@ pub fn read_nanoaod_file_range_with_selection(
     last: u64,
     selection: NanoAodSelection,
 ) -> Result<NtupleEventBatch, RjrError> {
-    let source = LocalFile::open(path.as_ref())
-        .map_err(|e| root_err(&format!("opening '{}'", path.as_ref().display()), e))?;
-    let file = RootFile::open(source).map_err(|e| {
-        root_err(
-            &format!("parsing ROOT file '{}'", path.as_ref().display()),
-            e,
-        )
-    })?;
+    let file = open_local(path.as_ref())?;
     read_nanoaod_range_with_selection(&file, "Events", first, last, selection)
 }
 

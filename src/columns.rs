@@ -187,7 +187,7 @@ impl Column for Jagged<i32> {
 }
 
 /// A columnar table filled row by row from per-event outputs.
-trait Table: Sized {
+pub(crate) trait Table: Sized {
     type Output;
 
     fn with_rows(capacity: usize) -> Self;
@@ -513,7 +513,7 @@ table_of! {
 // ---------------------------------------------------------------------------
 
 /// A row solver that can run over a columnar batch.
-trait Topology: Default {
+pub(crate) trait Topology: Default {
     type Output: Default;
     type Columns: Table<Output = Self::Output> + Send;
 
@@ -566,7 +566,7 @@ struct Scratch<T: Topology> {
 }
 
 #[derive(Clone, Copy)]
-enum Met<'a, F: Float> {
+pub(crate) enum Met<'a, F: Float> {
     /// `(met_pt, met_phi)` columns.
     Polar(&'a [F], &'a [F]),
     Transverse(&'a [Transverse]),
@@ -584,7 +584,7 @@ impl<F: Float> Met<'_, F> {
 /// Borrowed inputs and options of one columnar batch. By default there are no b-tags, no mask,
 /// and the first failing event aborts the batch.
 #[derive(Clone, Copy)]
-struct Batch<'a, F: Float> {
+pub(crate) struct Batch<'a, F: Float> {
     jets: Particles<'a, F>,
     leptons: Particles<'a, F>,
     met: Met<'a, F>,
@@ -594,7 +594,7 @@ struct Batch<'a, F: Float> {
 }
 
 impl<'a, F: Float> Batch<'a, F> {
-    fn new(jets: Particles<'a, F>, leptons: Particles<'a, F>, met: Met<'a, F>) -> Self {
+    pub(crate) fn new(jets: Particles<'a, F>, leptons: Particles<'a, F>, met: Met<'a, F>) -> Self {
         Self {
             jets,
             leptons,
@@ -605,7 +605,7 @@ impl<'a, F: Float> Batch<'a, F> {
         }
     }
 
-    fn btags(self, jet_is_btag: Option<JaggedSlice<'a, bool>>) -> Self {
+    pub(crate) fn btags(self, jet_is_btag: Option<JaggedSlice<'a, bool>>) -> Self {
         Self {
             jet_is_btag,
             ..self
@@ -616,7 +616,7 @@ impl<'a, F: Float> Batch<'a, F> {
         Self { mask, ..self }
     }
 
-    fn policy(self, policy: BatchErrorPolicy) -> Self {
+    pub(crate) fn policy(self, policy: BatchErrorPolicy) -> Self {
         Self { policy, ..self }
     }
 
@@ -656,7 +656,7 @@ impl<'a, F: Float> Batch<'a, F> {
         Ok(())
     }
 
-    fn solve<T: Topology>(&self) -> Result<T::Columns, RjrError> {
+    pub(crate) fn solve<T: Topology>(&self) -> Result<T::Columns, RjrError> {
         self.validate_shapes()?;
         self.solve_rows::<T>(0..self.jets.events(), &mut Scratch::default())
     }
@@ -664,7 +664,7 @@ impl<'a, F: Float> Batch<'a, F> {
     /// Solves short runs of rows in parallel and joins them in order, so results and the
     /// reported error are identical to [`Self::solve`].
     #[cfg(feature = "rayon")]
-    fn solve_par<T: Topology + Send>(&self) -> Result<T::Columns, RjrError>
+    pub(crate) fn solve_par<T: Topology + Send>(&self) -> Result<T::Columns, RjrError>
     where
         T::Output: Send,
     {
