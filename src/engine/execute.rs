@@ -597,9 +597,9 @@ impl Executor<'_> {
         let mut assignments = vec![0usize; inputs.len()];
         for (side, members) in split.members.iter().enumerate() {
             let child = self.store.get_mut(j.child_states[side]);
-            child.clear_elements();
+            child.elements.clear();
             for &i in members {
-                child.push_element_unchecked(inputs[i]);
+                child.elements.push(inputs[i]);
                 assignments[i] = side;
             }
         }
@@ -1368,12 +1368,10 @@ pub(crate) fn apply_assignments(
     store: &mut StateStore,
 ) {
     for &sid in &j.child_states {
-        store.get_mut(sid).clear_elements();
+        store.get_mut(sid).elements.clear();
     }
     for (&elem, part) in inputs.iter().zip(parts) {
-        store
-            .get_mut(j.child_states[part])
-            .push_element_unchecked(elem);
+        store.get_mut(j.child_states[part]).elements.push(elem);
     }
 }
 

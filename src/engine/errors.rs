@@ -49,3 +49,15 @@ pub(crate) fn ensure_topology(
         Err(invalid_topology(message()))
     }
 }
+
+/// [`RjrError::InvalidInput`] with `message` unless `condition` holds.
+pub(crate) fn ensure_input(
+    condition: bool,
+    message: impl FnOnce() -> String,
+) -> Result<(), RjrError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(invalid_input(message()))
+    }
+}

@@ -440,7 +440,7 @@ impl Group {
 
         // Initialize parent state covering all frames of the group.
         let parent_state = store.allocate(format!("{}_parent", self.name()), state_kind);
-        store.get_mut(parent_state).add_frames(self.frames());
+        store.get_mut(parent_state).frames = self.frames().to_vec();
 
         // Single-child jigsaws (e.g. SetMassInv, SetRapidityInv) automatically
         // apply to all frames of the group (Group.cc:208-213).
@@ -489,7 +489,7 @@ impl Group {
                 let child = store.allocate(format!("{}_{c}", j.name), state_kind);
                 let child_state = store.get_mut(child);
                 child_state.parent_jigsaw = Some(jid);
-                child_state.add_frames(frames);
+                child_state.frames.clone_from(frames);
                 j.child_states.push(child);
                 states.push(child);
             }

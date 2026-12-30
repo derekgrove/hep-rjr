@@ -6,6 +6,7 @@ use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::engine::errors::{ensure_input, invalid_input, invalid_override};
 use crate::engine::execute::{Executor, JigsawTraceSink};
 use crate::engine::frame::{FrameId, FrameKind, LabTree};
 use crate::engine::group::{Group, GroupId};
@@ -41,9 +42,6 @@ impl EventData {
     /// Clears all stored inputs while retaining allocated vector capacities for reuse.
     pub fn clear(&mut self) -> &mut Self {
         self.visible_inputs.clear();
-        for (_, items) in &mut self.combinatoric_inputs {
-            items.clear();
-        }
         self.combinatoric_inputs.clear();
         self.invisible_inputs.clear();
         self
@@ -52,13 +50,7 @@ impl EventData {
     /// Sets the lab-frame four-vector of an ungrouped visible frame, preserving
     /// any static charge configured via [`TreeBuilder::set_visible_charge`](crate::engine::TreeBuilder::set_visible_charge).
     pub fn set_visible(&mut self, frame: FrameId, p: FourVector) -> &mut Self {
-        if let Some(entry) = self.visible_inputs.iter_mut().find(|(f, _, _)| *f == frame) {
-            entry.1 = p;
-            entry.2 = None;
-        } else {
-            self.visible_inputs.push((frame, p, None));
-        }
-        self
+        self.put_visible(frame, p, None)
     }
 
     /// Sets the lab-frame four-vector and electric charge of an ungrouped visible
@@ -69,14 +61,7 @@ impl EventData {
         p: FourVector,
         charge: impl Into<Charge>,
     ) -> &mut Self {
-        let q = Some(charge.into());
-        if let Some(entry) = self.visible_inputs.iter_mut().find(|(f, _, _)| *f == frame) {
-            entry.1 = p;
-            entry.2 = q;
-        } else {
-            self.visible_inputs.push((frame, p, q));
-        }
-        self
+        self.put_visible(frame, p, Some(charge.into()))
     }
 
     /// Appends a neutral, untagged lab-frame four-vector to a combinatoric group.
@@ -115,34 +100,16 @@ impl EventData {
         charge: impl Into<Charge>,
         tags: u64,
     ) -> &mut Self {
-        let obj = CombinatoricObject::with_charge_and_tags(p, charge, tags);
-        if let Some((_, list)) = self
-            .combinatoric_inputs
-            .iter_mut()
-            .find(|(g, _)| *g == group)
-        {
-            list.push(obj);
-        } else {
-            self.combinatoric_inputs.push((group, vec![obj]));
-        }
+        let object = CombinatoricObject::with_charge_and_tags(p, charge, tags);
+        self.objects_mut(group).push(object);
         self
     }
 
     /// Replaces the lab-frame four-vectors of a combinatoric group (neutral, untagged).
     pub fn set_combinatoric(&mut self, group: GroupId, vectors: &[FourVector]) -> &mut Self {
-        let items: Vec<CombinatoricObject> = vectors
-            .iter()
-            .map(|&v| CombinatoricObject::new(v))
-            .collect();
-        if let Some((_, list)) = self
-            .combinatoric_inputs
-            .iter_mut()
-            .find(|(g, _)| *g == group)
-        {
-            *list = items;
-        } else {
-            self.combinatoric_inputs.push((group, items));
-        }
+        let objects = self.objects_mut(group);
+        objects.clear();
+        objects.extend(vectors.iter().copied().map(CombinatoricObject::new));
         self
     }
 
@@ -152,49 +119,60 @@ impl EventData {
         group: GroupId,
         objects: &[CombinatoricObject],
     ) -> &mut Self {
-        if let Some((_, list)) = self
-            .combinatoric_inputs
-            .iter_mut()
-            .find(|(g, _)| *g == group)
-        {
-            list.clear();
-            list.extend_from_slice(objects);
-        } else {
-            self.combinatoric_inputs.push((group, objects.to_vec()));
-        }
+        let stored = self.objects_mut(group);
+        stored.clear();
+        stored.extend_from_slice(objects);
         self
     }
 
     /// Sets an invisible group's missing three-momentum (mass `0`, matching
     /// `InvisibleGroup::SetLabFrameThreeVector` after `ClearEvent`).
     pub fn set_invisible_met(&mut self, group: GroupId, met: Vec3) -> &mut Self {
-        let p = FourVector::from_vect_m(met, 0.0);
-        self.set_invisible_four_vector(group, p)
+        self.set_invisible_four_vector(group, FourVector::from_vect_m(met, 0.0))
     }
 
     /// Sets an invisible group's lab-frame four-vector
     /// (`InvisibleGroup::SetLabFrameFourVector`, clamping mass to `>= 0`).
     pub fn set_invisible_four_vector(&mut self, group: GroupId, p: FourVector) -> &mut Self {
-        let clamped = p.state_clamped();
-        if let Some(entry) = self.invisible_inputs.iter_mut().find(|(g, _)| *g == group) {
-            entry.1 = clamped;
-        } else {
-            self.invisible_inputs.push((group, clamped));
-        }
-        self
+        self.put_invisible(group, p.state_clamped())
     }
 
     /// Updates an invisible group's mass while preserving its spatial momentum
     /// (`InvisibleGroup::SetMass`).
     pub fn set_invisible_mass(&mut self, group: GroupId, mass: f64) -> &mut Self {
-        let m = clamp_nonneg(mass);
-        if let Some(entry) = self.invisible_inputs.iter_mut().find(|(g, _)| *g == group) {
-            entry.1 = FourVector::from_vect_m(entry.1.vect(), m);
-        } else {
-            self.invisible_inputs
-                .push((group, FourVector::from_vect_m(Vec3::ZERO, m)));
+        let stored = self.invisible_inputs.iter().find(|(g, _)| *g == group);
+        let momentum = stored.map_or(Vec3::ZERO, |(_, p)| p.vect());
+        self.put_invisible(group, FourVector::from_vect_m(momentum, clamp_nonneg(mass)))
+    }
+
+    fn put_visible(&mut self, frame: FrameId, p: FourVector, charge: Option<Charge>) -> &mut Self {
+        let input = (frame, p, charge);
+        match self.visible_inputs.iter_mut().find(|(f, ..)| *f == frame) {
+            Some(stored) => *stored = input,
+            None => self.visible_inputs.push(input),
         }
         self
+    }
+
+    fn put_invisible(&mut self, group: GroupId, p: FourVector) -> &mut Self {
+        match self.invisible_inputs.iter_mut().find(|(g, _)| *g == group) {
+            Some(stored) => stored.1 = p,
+            None => self.invisible_inputs.push((group, p)),
+        }
+        self
+    }
+
+    /// Objects of `group`, starting an empty list if there is none.
+    fn objects_mut(&mut self, group: GroupId) -> &mut Vec<CombinatoricObject> {
+        let inputs = &mut self.combinatoric_inputs;
+        let index = inputs
+            .iter()
+            .position(|(g, _)| *g == group)
+            .unwrap_or_else(|| {
+                inputs.push((group, Vec::new()));
+                inputs.len() - 1
+            });
+        &mut inputs[index].1
     }
 }
 
@@ -348,8 +326,7 @@ impl LabTree {
         ws: &mut EngineWorkspace,
         event: &EventData,
     ) -> Result<SolvedTree, RjrError> {
-        let (solved, _) = self.analyze_internal(ws, event, &[], None)?;
-        Ok(solved)
+        self.analyze_internal(ws, event, &[], None)
     }
 
     /// Analyzes a single event and returns both the [`SolvedTree`] and a full
@@ -371,8 +348,7 @@ impl LabTree {
         event: &EventData,
         options: EngineTraceOptions,
     ) -> Result<(SolvedTree, EngineTrace), RjrError> {
-        let (solved, trace_opt) = self.analyze_internal(ws, event, &[], Some(options))?;
-        Ok((solved, trace_opt.expect("trace requested")))
+        self.analyze_with_override_in(ws, event, &[], options)
     }
 
     /// Analyzes a single event while overriding one or more combinatoric jigsaws
@@ -397,18 +373,50 @@ impl LabTree {
         options: EngineTraceOptions,
     ) -> Result<(SolvedTree, EngineTrace), RjrError> {
         for ov in overrides {
-            let j = self
-                .jigsaws
-                .get(ov.jigsaw.0)
-                .ok_or(RjrError::UnknownJigsaw { id: ov.jigsaw.0 })?;
+            let j = self.jigsaw(ov.jigsaw)?;
             if !j.is_combinatoric() {
-                return Err(RjrError::InvalidOverride {
-                    message: format!("jigsaw '{}' is not a combinatoric jigsaw", j.name),
-                });
+                return Err(invalid_override(format!(
+                    "jigsaw '{}' is not a combinatoric jigsaw",
+                    j.name()
+                )));
             }
         }
-        let (solved, trace_opt) = self.analyze_internal(ws, event, overrides, Some(options))?;
-        Ok((solved, trace_opt.expect("trace requested")))
+
+        let mut sink = JigsawTraceSink {
+            include_nested_trials: options.include_nested_trials,
+            ..JigsawTraceSink::default()
+        };
+        let solved = self.analyze_internal(ws, event, overrides, Some(&mut sink))?;
+        let frames = solved
+            .frames()
+            .iter()
+            .map(|sf| {
+                let (boost_from_parent, gamma_from_parent) = solved.edge_boost(sf.id)?;
+                Ok(FrameTraceNode {
+                    id: sf.id,
+                    name: sf.name.clone(),
+                    title: sf.title.clone(),
+                    kind: sf.kind,
+                    parent: sf.parent,
+                    children: sf.children.clone(),
+                    prod_frame: sf.prod_frame,
+                    is_generated: sf.is_generated,
+                    p_in_prod: sf.p_in_prod,
+                    p_in_lab: solved.four_vector(sf.id)?,
+                    mass: sf.p_in_prod.m(),
+                    boost_from_parent,
+                    gamma_from_parent,
+                    charge: sf.charge,
+                })
+            })
+            .collect::<Result<_, RjrError>>()?;
+        let trace = EngineTrace {
+            execution_order: self.execution_order.clone(),
+            combinatoric_jigsaws: sink.combinatoric_traces,
+            invisible_jigsaws: sink.invisible_traces,
+            frames,
+        };
+        Ok((solved, trace))
     }
 
     /// Analyzes a slice of events serially using a single reused [`EngineWorkspace`].
@@ -417,14 +425,11 @@ impl LabTree {
     /// Returns the first failing event's error annotated with [`RjrError::in_event`].
     pub fn analyze_batch(&self, events: &[EventData]) -> Result<Vec<SolvedTree>, RjrError> {
         let mut ws = self.new_workspace();
-        let mut out = Vec::with_capacity(events.len());
-        for (ev_idx, event) in events.iter().enumerate() {
-            let solved = self
-                .analyze_with(&mut ws, event)
-                .map_err(|e| e.in_event(ev_idx))?;
-            out.push(solved);
-        }
-        Ok(out)
+        events
+            .iter()
+            .enumerate()
+            .map(|event| self.analyze_in_batch(&mut ws, event))
+            .collect()
     }
 
     /// Analyzes a slice of events serially, collecting per-event results without
@@ -434,10 +439,7 @@ impl LabTree {
         events
             .iter()
             .enumerate()
-            .map(|(ev_idx, event)| {
-                self.analyze_with(&mut ws, event)
-                    .map_err(|e| e.in_event(ev_idx))
-            })
+            .map(|event| self.analyze_in_batch(&mut ws, event))
             .collect()
     }
 
@@ -446,15 +448,7 @@ impl LabTree {
     /// [`RjrError::in_event`].
     #[cfg(feature = "rayon")]
     pub fn analyze_batch_par(&self, events: &[EventData]) -> Result<Vec<SolvedTree>, RjrError> {
-        let results: Vec<Result<SolvedTree, RjrError>> = events
-            .par_iter()
-            .map_init(|| self.new_workspace(), |ws, ev| self.analyze_with(ws, ev))
-            .collect();
-        results
-            .into_iter()
-            .enumerate()
-            .map(|(ev_idx, res)| res.map_err(|e| e.in_event(ev_idx)))
-            .collect()
+        self.analyze_batch_par_lenient(events).into_iter().collect()
     }
 
     /// Analyzes a slice of events in parallel using Rayon, returning every event's
@@ -469,9 +463,17 @@ impl LabTree {
             .enumerate()
             .map_init(
                 || self.new_workspace(),
-                |ws, (ev_idx, ev)| self.analyze_with(ws, ev).map_err(|e| e.in_event(ev_idx)),
+                |ws, event| self.analyze_in_batch(ws, event),
             )
             .collect()
+    }
+
+    fn analyze_in_batch(
+        &self,
+        ws: &mut EngineWorkspace,
+        (index, event): (usize, &EventData),
+    ) -> Result<SolvedTree, RjrError> {
+        self.analyze_with(ws, event).map_err(|e| e.in_event(index))
     }
 
     fn analyze_internal(
@@ -479,151 +481,13 @@ impl LabTree {
         ws: &mut EngineWorkspace,
         event: &EventData,
         overrides: &[JigsawOverride],
-        trace_options: Option<EngineTraceOptions>,
-    ) -> Result<(SolvedTree, Option<EngineTrace>), RjrError> {
-        // Validate input IDs, visible-frame eligibility, and finiteness.
-        for &(fid, p, _) in &event.visible_inputs {
-            let f = self
-                .frames
-                .get(fid.0)
-                .ok_or(RjrError::UnknownFrame { id: fid.0 })?;
-            if !f.kind.is_visible() {
-                return Err(RjrError::InvalidInput {
-                    message: format!(
-                        "set_visible target '{}' ({:?}) is not a Visible frame",
-                        f.name, f.kind
-                    ),
-                });
-            }
-            if f.group.is_some() {
-                return Err(RjrError::InvalidInput {
-                    message: format!(
-                        "frame '{}' belongs to a CombinatoricGroup; pass its inputs via the group rather than set_visible",
-                        f.name
-                    ),
-                });
-            }
-            if !p.is_finite() {
-                return Err(RjrError::InvalidInput {
-                    message: format!("non-finite visible four-vector for frame '{}'", f.name),
-                });
-            }
-        }
-        for (gid, items) in &event.combinatoric_inputs {
-            let g = self
-                .groups
-                .get(gid.0)
-                .ok_or(RjrError::UnknownGroup { id: gid.0 })?;
-            if g.as_combinatoric().is_none() {
-                return Err(RjrError::InvalidInput {
-                    message: format!("group '{}' is not a combinatoric group", g.name()),
-                });
-            }
-            for (idx, obj) in items.iter().enumerate() {
-                if !obj.p.is_finite() {
-                    return Err(RjrError::InvalidInput {
-                        message: format!(
-                            "non-finite four-vector at index {idx} in combinatoric group '{}'",
-                            g.name()
-                        ),
-                    });
-                }
-            }
-        }
-        for &(gid, p) in &event.invisible_inputs {
-            let g = self
-                .groups
-                .get(gid.0)
-                .ok_or(RjrError::UnknownGroup { id: gid.0 })?;
-            if g.as_invisible().is_none() {
-                return Err(RjrError::InvalidInput {
-                    message: format!("group '{}' is not an invisible group", g.name()),
-                });
-            }
-            if !p.is_finite() {
-                return Err(RjrError::InvalidInput {
-                    message: format!("non-finite four-vector for invisible group '{}'", g.name()),
-                });
-            }
-        }
-
-        // Reset workspace state store in place from template (zero heap reallocs when warm).
+        trace: Option<&mut JigsawTraceSink>,
+    ) -> Result<SolvedTree, RjrError> {
+        self.validate_event(event)?;
         ws.reset_for(self);
+        let group_element_states = self.fill_states(&mut ws.store, event)?;
 
-        // 1. Populate ungrouped visible states; every ungrouped visible frame must be explicitly supplied.
-        for &sid in &self.ungrouped_visible_states {
-            let fid = ws.store.get(sid).frames[0];
-            let Some(&(_, p, q_opt)) = event.visible_inputs.iter().find(|(f, _, _)| *f == fid)
-            else {
-                return Err(RjrError::InvalidInput {
-                    message: format!(
-                        "missing input for ungrouped visible frame '{}' (supply FourVector::ZERO explicitly if empty)",
-                        self.frames[fid.0].name
-                    ),
-                });
-            };
-            ws.store.set_four_vector(sid, p);
-            if let Some(q) = q_opt {
-                ws.store.get_mut(sid).charge = q;
-            }
-        }
-
-        // 2. Populate groups in tree group order (LabRecoFrame.cc:262-270).
-        let mut group_element_states: Vec<Vec<StateId>> = vec![Vec::new(); self.groups.len()];
-        for &g_idx in &self.tree_group_order {
-            let gid = GroupId(g_idx);
-            match &self.groups[g_idx] {
-                Group::Combinatoric(cg) => {
-                    let parent_sid =
-                        cg.parent_state
-                            .ok_or_else(|| RjrError::InvalidConfiguration {
-                                message: format!(
-                                    "combinatoric group '{}' not initialized",
-                                    cg.name
-                                ),
-                            })?;
-                    ws.store.get_mut(parent_sid).clear_elements();
-                    if let Some((_, items)) =
-                        event.combinatoric_inputs.iter().find(|(g, _)| *g == gid)
-                    {
-                        let mut elems = Vec::with_capacity(items.len());
-                        for (idx, obj) in items.iter().enumerate() {
-                            // CombinatoricGroup::AddLabFrameFourVector (CombinatoricGroup.cc:158-164):
-                            // negative input mass is set to 0 first, then State::SetFourVector.
-                            let p = if obj.p.m() < 0.0 {
-                                FourVector::from_vect_m(obj.p.vect(), 0.0)
-                            } else {
-                                obj.p
-                            };
-                            let elem_sid =
-                                ws.store.allocate_element(gid, idx, p, obj.charge, obj.tags);
-                            elems.push(elem_sid);
-                        }
-                        ws.store.get_mut(parent_sid).add_elements(&elems);
-                        group_element_states[g_idx] = elems;
-                    }
-                }
-                Group::Invisible(ig) => {
-                    let parent_sid =
-                        ig.parent_state
-                            .ok_or_else(|| RjrError::InvalidConfiguration {
-                                message: format!("invisible group '{}' not initialized", ig.name),
-                            })?;
-                    let lab_p = event
-                        .invisible_inputs
-                        .iter()
-                        .find(|(g, _)| *g == gid)
-                        .map_or(FourVector::ZERO, |&(_, p)| p);
-                    ws.store.set_four_vector(parent_sid, lab_p);
-                }
-            }
-        }
-
-        // 3. Execute top-level jigsaws in scheduled order (LabRecoFrame.cc:271-279).
-        let mut trace_sink = trace_options.map(|options| JigsawTraceSink {
-            include_nested_trials: options.include_nested_trials,
-            ..JigsawTraceSink::default()
-        });
+        // Execute top-level jigsaws in scheduled order (LabRecoFrame.cc:271-279).
         let mut executor = Executor {
             frames: &self.frames,
             jigsaws: &self.jigsaws,
@@ -631,98 +495,143 @@ impl LabTree {
             max_trials: self.max_combinatoric_trials,
             store: &mut ws.store,
             input_buffers: &mut ws.input_buffers,
-            trace: trace_sink.as_mut(),
+            trace,
             outer_trial_code: None,
         };
         for &jid in &self.execution_order {
             executor.execute(jid)?;
         }
 
-        // 4. Recursively reconstruct frames using reusable workspace buffers.
-        let solved_frames = reconstruct_tree(self, &mut ws.store, &mut ws.reconstruction)?;
+        let frames = reconstruct_tree(self, &mut ws.store, &mut ws.reconstruction)?;
 
-        // Extract compact element-assignment maps from ws.store without cloning StateStore.
-        let mut group_element_frames: Vec<Vec<Option<FrameId>>> =
-            Vec::with_capacity(self.groups.len());
-        let mut group_frame_elements: Vec<Vec<(FrameId, Vec<usize>)>> =
-            Vec::with_capacity(self.groups.len());
-
-        for (g_idx, g) in self.groups.iter().enumerate() {
-            let elem_sids = &group_element_states[g_idx];
-            let mut elem_to_frame = Vec::with_capacity(elem_sids.len());
-            for &esid in elem_sids {
-                let mut found = None;
-                for &sid in g.states().iter().rev() {
-                    let st = ws.store.get(sid);
-                    if st.elements.contains(&esid) {
-                        found = st.frames.first().copied();
-                        break;
-                    }
+        let mut group_element_frames = Vec::with_capacity(self.groups.len());
+        let mut group_frame_elements = Vec::with_capacity(self.groups.len());
+        for (g, elements) in self.groups.iter().zip(&group_element_states) {
+            let mut element_frames = vec![None; elements.len()];
+            let mut frame_elements = Vec::with_capacity(g.frames().len());
+            for &frame in g.frames() {
+                let state = g
+                    .get_child_state_for_frame(frame, &ws.store)
+                    .expect("every grouped frame has its own state");
+                let indices: Vec<usize> = ws
+                    .store
+                    .get(state)
+                    .elements
+                    .iter()
+                    .filter_map(|&element| ws.store.get(element).source_index)
+                    .collect();
+                for &i in &indices {
+                    element_frames[i] = Some(frame);
                 }
-                elem_to_frame.push(found);
+                frame_elements.push((frame, indices));
             }
-            group_element_frames.push(elem_to_frame);
-
-            let mut per_frame = Vec::new();
-            for &fid in g.frames() {
-                let mut indices = Vec::new();
-                for &sid in g.states().iter().rev() {
-                    let st = ws.store.get(sid);
-                    if st.is_single_frame(fid) {
-                        indices = st
-                            .elements
-                            .iter()
-                            .filter_map(|&esid| ws.store.get(esid).source_index)
-                            .collect();
-                        break;
-                    }
-                }
-                per_frame.push((fid, indices));
-            }
-            group_frame_elements.push(per_frame);
+            group_element_frames.push(element_frames);
+            group_frame_elements.push(frame_elements);
         }
 
-        let solved = SolvedTree {
+        Ok(SolvedTree {
             lab_frame: self.lab_frame,
-            frames: solved_frames,
+            frames,
             group_element_states,
             group_element_frames,
             group_frame_elements,
-        };
+        })
+    }
 
-        // 5. Assemble EngineTrace if requested.
-        let engine_trace = if let Some(sink) = trace_sink {
-            let mut frame_nodes = Vec::with_capacity(solved.frames.len());
-            for sf in &solved.frames {
-                let p_in_lab = solved.four_vector(sf.id)?;
-                let (boost_from_parent, gamma_from_parent) = solved.edge_boost(sf.id)?;
-                frame_nodes.push(FrameTraceNode {
-                    id: sf.id,
-                    name: sf.name.clone(),
-                    title: sf.title.clone(),
-                    kind: sf.kind,
-                    parent: sf.parent,
-                    children: sf.children.clone(),
-                    prod_frame: sf.prod_frame,
-                    is_generated: sf.is_generated,
-                    p_in_prod: sf.p_in_prod,
-                    p_in_lab,
-                    mass: sf.p_in_prod.m(),
-                    boost_from_parent,
-                    gamma_from_parent,
-                    charge: sf.charge,
-                });
+    /// Checks that the inputs are finite and belong to suitable frames and groups.
+    fn validate_event(&self, event: &EventData) -> Result<(), RjrError> {
+        for &(frame, p, _) in &event.visible_inputs {
+            let f = self.frame(frame)?;
+            ensure_input(f.kind().is_visible(), || {
+                format!(
+                    "set_visible target '{}' ({:?}) is not a Visible frame",
+                    f.name(),
+                    f.kind()
+                )
+            })?;
+            ensure_input(f.group().is_none(), || {
+                format!(
+                    "frame '{}' belongs to a CombinatoricGroup; pass its inputs via the group rather than set_visible",
+                    f.name()
+                )
+            })?;
+            ensure_input(p.is_finite(), || {
+                format!("non-finite visible four-vector for frame '{}'", f.name())
+            })?;
+        }
+        for (group, objects) in &event.combinatoric_inputs {
+            let g = self.group(*group)?;
+            ensure_input(g.as_combinatoric().is_some(), || {
+                format!("group '{}' is not a combinatoric group", g.name())
+            })?;
+            for (idx, object) in objects.iter().enumerate() {
+                ensure_input(object.p.is_finite(), || {
+                    format!(
+                        "non-finite four-vector at index {idx} in combinatoric group '{}'",
+                        g.name()
+                    )
+                })?;
             }
-            Some(EngineTrace {
-                execution_order: self.execution_order.clone(),
-                combinatoric_jigsaws: sink.combinatoric_traces,
-                invisible_jigsaws: sink.invisible_traces,
-                frames: frame_nodes,
-            })
-        } else {
-            None
-        };
+        }
+        for &(group, p) in &event.invisible_inputs {
+            let g = self.group(group)?;
+            ensure_input(g.as_invisible().is_some(), || {
+                format!("group '{}' is not an invisible group", g.name())
+            })?;
+            ensure_input(p.is_finite(), || {
+                format!("non-finite four-vector for invisible group '{}'", g.name())
+            })?;
+        }
+        Ok(())
+    }
 
-        Ok((solved, engine_trace))
+    /// Stores the inputs in the states of ungrouped visible frames, which must all
+    /// be supplied, and in the root states of the groups, in tree order
+    /// (`LabRecoFrame.cc:262-270`). Returns the object states of each group.
+    fn fill_states(
+        &self,
+        store: &mut StateStore,
+        event: &EventData,
+    ) -> Result<Vec<Vec<StateId>>, RjrError> {
+        for &sid in &self.ungrouped_visible_states {
+            let frame = store.get(sid).frames[0];
+            let input = event.visible_inputs.iter().find(|(f, ..)| *f == frame);
+            let &(_, p, charge) = input.ok_or_else(|| {
+                invalid_input(format!(
+                    "missing input for ungrouped visible frame '{}' (supply FourVector::ZERO explicitly if empty)",
+                    self.frames[frame.0].name
+                ))
+            })?;
+            store.set_four_vector(sid, p);
+            if let Some(charge) = charge {
+                store.get_mut(sid).charge = charge;
+            }
+        }
+
+        let mut element_states = vec![Vec::new(); self.groups.len()];
+        for &g_idx in &self.tree_group_order {
+            let group = GroupId(g_idx);
+            let root = self.groups[g_idx]
+                .parent_state()
+                .expect("every group of a built tree has a root state");
+            match &self.groups[g_idx] {
+                Group::Combinatoric(_) => {
+                    let input = event.combinatoric_inputs.iter().find(|(g, _)| *g == group);
+                    let objects = input.map_or(&[][..], |(_, objects)| objects);
+                    element_states[g_idx] = objects
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, object)| store.allocate_element(group, idx, object))
+                        .collect();
+                    store.get_mut(root).add_elements(&element_states[g_idx]);
+                }
+                Group::Invisible(_) => {
+                    let input = event.invisible_inputs.iter().find(|(g, _)| *g == group);
+                    let p = input.map_or(FourVector::ZERO, |&(_, p)| p);
+                    store.set_four_vector(root, p);
+                }
+            }
+        }
+        Ok(element_states)
     }
 }

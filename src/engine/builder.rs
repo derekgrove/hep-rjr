@@ -992,7 +992,7 @@ impl TreeBuilder {
                 let name = format!("{lab_name}_{}", ungrouped.len() + 1);
                 let sid = states.allocate(name, StateKind::Visible);
                 let state = states.get_mut(sid);
-                state.add_frame(frame);
+                state.frames.push(frame);
                 state.charge = f.charge;
                 ungrouped.push(sid);
             }
