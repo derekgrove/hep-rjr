@@ -12,6 +12,7 @@ mod errors;
 mod execute;
 pub mod frame;
 pub mod group;
+pub(crate) mod isr_trees;
 pub mod jigsaw;
 mod query;
 mod reconstruct;

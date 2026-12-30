@@ -18,7 +18,8 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{FrameId, GroupId, JigsawId, LabTree, TreeBuilder};
+use crate::engine::isr_trees::InvisiblePair;
+use crate::engine::{FrameId, GroupId, JigsawId, JigsawKind, LabTree, TreeBuilder};
 use crate::error::RjrError;
 
 pub use crate::engine::{JetsLepsIsrHandles, LepsIsrHandles};
@@ -221,7 +222,7 @@ pub struct GluinoPairHandles {
 fn build_pair_production(
     min_mass_ia: f64,
     min_mass_ib: f64,
-    use_contraboost: bool,
+    split: JigsawKind,
 ) -> Result<(LabTree, PairProductionHandles), RjrError> {
     let mut b = TreeBuilder::new("LAB");
     let lab = b.lab_frame();
@@ -236,25 +237,13 @@ fn build_pair_production(
     b.set_invisible_min_mass(ia, min_mass_ia)?;
     b.set_invisible_min_mass(ib, min_mass_ib)?;
 
-    let inv = b.add_invisible_group("INV");
-    b.add_frame_to_group(inv, ia)?;
-    b.add_frame_to_group(inv, ib)?;
+    let InvisiblePair {
+        inv,
+        inv_m,
+        inv_eta,
+        inv_split,
+    } = b.add_invisible_pair(x, split, [(va, ia), (vb, ib)])?;
 
-    let inv_m = b.add_set_mass_inv_jigsaw("InvM", inv)?;
-    let inv_eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv)?;
-    b.add_inv_visible_frame(inv_eta, x, 0)?;
-
-    let inv_split = if use_contraboost {
-        b.add_contra_boost_inv_jigsaw("InvSplit", inv)?
-    } else {
-        b.add_min_masses_sq_inv_jigsaw("InvSplit", inv, 2)?
-    };
-    b.add_inv_visible_frame(inv_split, va, 0)?;
-    b.add_inv_visible_frame(inv_split, vb, 1)?;
-    b.add_inv_invisible_frame(inv_split, ia, 0)?;
-    b.add_inv_invisible_frame(inv_split, ib, 1)?;
-
-    let tree = b.build()?;
     let handles = PairProductionHandles {
         lab,
         x,
@@ -269,7 +258,7 @@ fn build_pair_production(
         inv_eta,
         inv_split,
     };
-    Ok((tree, handles))
+    Ok((b.build()?, handles))
 }
 
 /// Constructs a symmetric pair-production decay tree
@@ -283,7 +272,7 @@ pub fn pair_production_contraboost(
     min_mass_ia: f64,
     min_mass_ib: f64,
 ) -> Result<(LabTree, PairProductionHandles), RjrError> {
-    build_pair_production(min_mass_ia, min_mass_ib, true)
+    build_pair_production(min_mass_ia, min_mass_ib, JigsawKind::ContraBoostInv)
 }
 
 /// Constructs a symmetric pair-production decay tree
@@ -293,7 +282,8 @@ pub fn pair_production_min_masses_sq(
     min_mass_ia: f64,
     min_mass_ib: f64,
 ) -> Result<(LabTree, PairProductionHandles), RjrError> {
-    build_pair_production(min_mass_ia, min_mass_ib, false)
+    let split = JigsawKind::MinMassesSqInv { n_pairs: 2 };
+    build_pair_production(min_mass_ia, min_mass_ib, split)
 }
 
 /// Constructs the dileptonic `t tbar` decay tree:
@@ -327,55 +317,25 @@ pub fn di_top_dileptonic(
     let nub = b.add_invisible_frame("Nub", wb)?;
 
     // Lepton combinatoric group (exactly 1 lepton per W).
-    let l_comb = b.add_combinatoric_group("L_COMB");
-    b.add_frame_to_group(l_comb, la)?;
-    b.set_min_elements(l_comb, la, 1, true)?;
-    b.add_frame_to_group(l_comb, lb)?;
-    b.set_min_elements(l_comb, lb, 1, true)?;
-
-    let comb_l = b.add_min_masses_sq_comb_jigsaw("CombL", l_comb, 2, 2)?;
-    b.add_comb_frame(comb_l, la, 0)?;
-    b.add_comb_frame(comb_l, lb, 1)?;
-    b.add_object_frame(comb_l, la, 0)?;
-    b.add_object_frame(comb_l, lb, 1)?;
+    let l_comb = b.add_combinatoric_group_of("L_COMB", &[(la, 1), (lb, 1)], true)?;
+    let comb_l = b.add_hemisphere_comb_jigsaw("CombL", l_comb, [la, lb], [la, lb])?;
     if use_charge_constraints {
         b.set_comb_charge(comb_l, 0, 1)?;
         b.set_comb_charge(comb_l, 1, -1)?;
     }
 
     // b-jet combinatoric group (exactly 1 b-jet per top; pairs b with lepton by M(b l)^2).
-    let b_comb = b.add_combinatoric_group("B_COMB");
-    b.add_frame_to_group(b_comb, ba)?;
-    b.set_min_elements(b_comb, ba, 1, true)?;
-    b.add_frame_to_group(b_comb, bb)?;
-    b.set_min_elements(b_comb, bb, 1, true)?;
-
-    let comb_b = b.add_min_masses_sq_comb_jigsaw("CombB", b_comb, 2, 2)?;
-    b.add_comb_frame(comb_b, ba, 0)?;
-    b.add_comb_frame(comb_b, bb, 1)?;
-    for f in b.visible_descendants(ta)? {
-        b.add_object_frame(comb_b, f, 0)?;
-    }
-    for f in b.visible_descendants(tb)? {
-        b.add_object_frame(comb_b, f, 1)?;
-    }
+    let b_comb = b.add_combinatoric_group_of("B_COMB", &[(ba, 1), (bb, 1)], true)?;
+    let comb_b = b.add_hemisphere_comb_jigsaw("CombB", b_comb, [ba, bb], [ta, tb])?;
 
     // Neutrino invisible group.
-    let inv = b.add_invisible_group("INV");
-    b.add_frame_to_group(inv, nua)?;
-    b.add_frame_to_group(inv, nub)?;
+    let InvisiblePair {
+        inv,
+        inv_m,
+        inv_eta,
+        inv_split,
+    } = b.add_invisible_pair(tt, JigsawKind::ContraBoostInv, [(ta, nua), (tb, nub)])?;
 
-    let inv_m = b.add_set_mass_inv_jigsaw("InvM", inv)?;
-    let inv_eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv)?;
-    b.add_inv_visible_frame(inv_eta, tt, 0)?;
-
-    let inv_split = b.add_contra_boost_inv_jigsaw("InvSplit", inv)?;
-    b.add_inv_visible_frame(inv_split, ta, 0)?;
-    b.add_inv_visible_frame(inv_split, tb, 1)?;
-    b.add_inv_invisible_frame(inv_split, nua, 0)?;
-    b.add_inv_invisible_frame(inv_split, nub, 1)?;
-
-    let tree = b.build()?;
     let handles = DiTopDileptonicHandles {
         lab,
         tt,
@@ -398,7 +358,7 @@ pub fn di_top_dileptonic(
         inv_eta,
         inv_split,
     };
-    Ok((tree, handles))
+    Ok((b.build()?, handles))
 }
 
 /// Constructs the semileptonic `t tbar` decay tree:
@@ -435,12 +395,8 @@ pub fn di_top_semileptonic() -> Result<(LabTree, DiTopSemileptonicHandles), RjrE
     b.add_inv_visible_frame(inv_eta, w_lep, 0)?;
 
     // Four-jet combinatoric group resolved by mass chi^2 on (W_had, T_had, T_lep).
-    let j_comb = b.add_combinatoric_group("J_COMB");
-    for f in [b_had, b_lep, j1, j2] {
-        b.add_frame_to_group(j_comb, f)?;
-        b.set_min_elements(j_comb, f, 1, true)?;
-    }
-
+    let jets = [(b_had, 1), (b_lep, 1), (j1, 1), (j2, 1)];
+    let j_comb = b.add_combinatoric_group_of("J_COMB", &jets, true)?;
     let comb_j = b.add_min_mass_chi2_comb_jigsaw(
         "CombJ",
         j_comb,
@@ -457,7 +413,6 @@ pub fn di_top_semileptonic() -> Result<(LabTree, DiTopSemileptonicHandles), RjrE
     b.add_object_frame(comb_j, t_had, 1)?;
     b.add_object_frame(comb_j, t_lep, 2)?;
 
-    let tree = b.build()?;
     let handles = DiTopSemileptonicHandles {
         lab,
         tt,
@@ -477,7 +432,7 @@ pub fn di_top_semileptonic() -> Result<(LabTree, DiTopSemileptonicHandles), RjrE
         inv_m,
         inv_eta,
     };
-    Ok((tree, handles))
+    Ok((b.build()?, handles))
 }
 
 /// Constructs the `H -> tau_a(Va Ia) + tau_b(Vb Ib)` decay tree, optionally
@@ -507,21 +462,14 @@ pub fn higgs_to_tautau(with_isr: bool) -> Result<(LabTree, HiggsToTauTauHandles)
     let vb = b.add_visible_frame("Vb", tau_b)?;
     let ib = b.add_invisible_frame("Ib", tau_b)?;
 
-    let inv = b.add_invisible_group("INV");
-    b.add_frame_to_group(inv, ia)?;
-    b.add_frame_to_group(inv, ib)?;
+    let min_masses_sq = JigsawKind::MinMassesSqInv { n_pairs: 2 };
+    let InvisiblePair {
+        inv,
+        inv_m,
+        inv_eta,
+        inv_split,
+    } = b.add_invisible_pair(h, min_masses_sq, [(va, ia), (vb, ib)])?;
 
-    let inv_m = b.add_set_mass_inv_jigsaw("InvM", inv)?;
-    let inv_eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv)?;
-    b.add_inv_visible_frame(inv_eta, h, 0)?;
-
-    let inv_split = b.add_min_masses_sq_inv_jigsaw("InvSplit", inv, 2)?;
-    b.add_inv_visible_frame(inv_split, va, 0)?;
-    b.add_inv_visible_frame(inv_split, vb, 1)?;
-    b.add_inv_invisible_frame(inv_split, ia, 0)?;
-    b.add_inv_invisible_frame(inv_split, ib, 1)?;
-
-    let tree = b.build()?;
     let handles = HiggsToTauTauHandles {
         lab,
         cm,
@@ -538,7 +486,7 @@ pub fn higgs_to_tautau(with_isr: bool) -> Result<(LabTree, HiggsToTauTauHandles)
         inv_eta,
         inv_split,
     };
-    Ok((tree, handles))
+    Ok((b.build()?, handles))
 }
 
 /// Constructs the 4-jet gluino pair-production topology:
@@ -568,33 +516,16 @@ pub fn gluino_pair_4jet(min_lsp_mass: f64) -> Result<(LabTree, GluinoPairHandles
     b.set_invisible_min_mass(xa, min_lsp_mass)?;
     b.set_invisible_min_mass(xb, min_lsp_mass)?;
 
-    let j_comb = b.add_combinatoric_group("J_COMB");
-    b.add_frame_to_group(j_comb, ja)?;
-    b.set_min_elements(j_comb, ja, 2, false)?;
-    b.add_frame_to_group(j_comb, jb)?;
-    b.set_min_elements(j_comb, jb, 2, false)?;
+    let j_comb = b.add_combinatoric_group_of("J_COMB", &[(ja, 2), (jb, 2)], false)?;
+    let comb_j = b.add_hemisphere_comb_jigsaw("CombJ", j_comb, [ja, jb], [ja, jb])?;
 
-    let comb_j = b.add_min_masses_sq_comb_jigsaw("CombJ", j_comb, 2, 2)?;
-    b.add_comb_frame(comb_j, ja, 0)?;
-    b.add_comb_frame(comb_j, jb, 1)?;
-    b.add_object_frame(comb_j, ja, 0)?;
-    b.add_object_frame(comb_j, jb, 1)?;
+    let InvisiblePair {
+        inv,
+        inv_m,
+        inv_eta,
+        inv_split,
+    } = b.add_invisible_pair(x, JigsawKind::ContraBoostInv, [(s_ja, xa), (s_jb, xb)])?;
 
-    let inv = b.add_invisible_group("INV");
-    b.add_frame_to_group(inv, xa)?;
-    b.add_frame_to_group(inv, xb)?;
-
-    let inv_m = b.add_set_mass_inv_jigsaw("InvM", inv)?;
-    let inv_eta = b.add_set_rapidity_inv_jigsaw("InvEta", inv)?;
-    b.add_inv_visible_frame(inv_eta, x, 0)?;
-
-    let inv_split = b.add_contra_boost_inv_jigsaw("InvSplit", inv)?;
-    b.add_inv_visible_frame(inv_split, s_ja, 0)?;
-    b.add_inv_visible_frame(inv_split, s_jb, 1)?;
-    b.add_inv_invisible_frame(inv_split, xa, 0)?;
-    b.add_inv_invisible_frame(inv_split, xb, 1)?;
-
-    let tree = b.build()?;
     let handles = GluinoPairHandles {
         lab,
         x,
@@ -613,7 +544,7 @@ pub fn gluino_pair_4jet(min_lsp_mass: f64) -> Result<(LabTree, GluinoPairHandles
         inv_eta,
         inv_split,
     };
-    Ok((tree, handles))
+    Ok((b.build()?, handles))
 }
 
 /// Convenience re-export of [`LabTree::jets_leps_isr`] (`JetsLeps_ISR` recoil topology).
