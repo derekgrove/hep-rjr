@@ -2,8 +2,69 @@
 //! multiplicities and momenta, unsatisfiable constraints, search limits, corrupted
 //! JSON, batch error reporting and workspace reuse.
 
-use hep_rjr::engine::{InvisibleRule, InvisibleRuleContext, JigsawId, LabTree, TreeBuilder};
-use hep_rjr::{FourVector, RjrError};
+use hep_rjr::engine::{
+    CombinatoricSearchMode, EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext,
+    JigsawId, LabTree, SolvedTree, TreeBuilder,
+};
+use hep_rjr::gen::SeededRng;
+use hep_rjr::{FourVector, RjrError, Vec3};
+
+/// A lab frame decaying to `A` and `B`, which share one combinatoric group.
+struct TwoBins {
+    tree: LabTree,
+    group: GroupId,
+    a: FrameId,
+    b: FrameId,
+}
+
+/// Splits objects between `A` and `B` by minimizing `M(A)^2 + M(B)^2`, with the
+/// given `(min_elements, exclusive)` constraints.
+fn two_bins(
+    constraints: [(usize, bool); 2],
+    search_mode: CombinatoricSearchMode,
+) -> Result<TwoBins, RjrError> {
+    let mut builder = TreeBuilder::new("LAB");
+    let x = builder.add_decay_frame("X", builder.lab_frame())?;
+    let a = builder.add_visible_frame("A", x)?;
+    let b = builder.add_visible_frame("B", x)?;
+    let group = builder.add_combinatoric_group("OBJECTS");
+    let split = builder.add_min_masses_sq_comb_jigsaw("SPLIT", group, 2, 2)?;
+    for (slot, (frame, (min_elements, exclusive))) in
+        [a, b].into_iter().zip(constraints).enumerate()
+    {
+        builder.add_frame_to_group(group, frame)?;
+        builder.set_min_elements(group, frame, min_elements, exclusive)?;
+        builder.add_comb_frame(split, frame, slot)?;
+        builder.add_object_frame(split, frame, slot)?;
+    }
+    builder.set_comb_search_mode(split, search_mode)?;
+    let tree = builder.build()?;
+    Ok(TwoBins { tree, group, a, b })
+}
+
+impl TwoBins {
+    fn event(&self, objects: &[FourVector]) -> EventData {
+        let mut event = EventData::new();
+        event.set_combinatoric(self.group, objects);
+        event
+    }
+
+    /// Indices of the objects assigned to `A` and to `B`.
+    fn assignment(&self, solved: &SolvedTree) -> [Vec<usize>; 2] {
+        [self.a, self.b].map(|frame| solved.frame_elements(self.group, frame).unwrap())
+    }
+}
+
+/// `n` objects of energies up to about `scale`, in random directions.
+fn random_objects(rng: &mut SeededRng, n: usize, scale: f64) -> Vec<FourVector> {
+    let mut component = |max: f64| rng.uniform(-max, max);
+    (0..n)
+        .map(|_| {
+            let p = Vec3::new(component(scale), component(scale), component(scale));
+            FourVector::from_vect_m(p, component(scale).abs() * 0.1)
+        })
+        .collect()
+}
 
 // ----------------------------------------------------------------------
 // Scheduling
@@ -76,13 +137,31 @@ fn cyclic_invisible_dependencies_are_an_error_not_a_stack_overflow() {
 }
 
 // ----------------------------------------------------------------------
+// Combinatoric searches
+// ----------------------------------------------------------------------
+
+/// Overflowing objects score NaN next to finite ones, which made the beam's sort
+/// panic for want of a total order.
+#[test]
+fn beam_search_ranks_overflowing_partitions_last() {
+    let bins = two_bins([(0, false); 2], CombinatoricSearchMode::Beam { width: 64 }).unwrap();
+    let mut rng = SeededRng::new(7);
+    for _ in 0..400 {
+        let event = bins.event(&random_objects(&mut rng, 9, 4e153));
+        let solved = bins.tree.analyze(&event).unwrap();
+        let mut assigned = bins.assignment(&solved).concat();
+        assigned.sort_unstable();
+        assert_eq!(assigned, Vec::from_iter(0..9));
+    }
+}
+
+// ----------------------------------------------------------------------
 // JSON
 // ----------------------------------------------------------------------
 
 #[cfg(feature = "serde")]
 mod json {
-    use hep_rjr::engine::{EventData, LabTree};
-    use hep_rjr::FourVector;
+    use super::{EventData, FourVector, LabTree, Vec3};
     use serde_json::{json, Value};
 
     /// Every node of `value`, as the path of keys and indices leading to it.
@@ -232,7 +311,7 @@ mod json {
                 FourVector::new(12.0, -14.0, 40.0, 44.1),
             ],
         );
-        event.set_invisible_met(h.inv, hep_rjr::Vec3::new(100.0, -30.0, 0.0));
+        event.set_invisible_met(h.inv, Vec3::new(100.0, -30.0, 0.0));
         tree.analyze(&event).unwrap();
         damage_every_node(&tree, &event);
     }

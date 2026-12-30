@@ -1,6 +1,8 @@
 //! Per-event execution of invisible and combinatoric jigsaws
 //! (`Jigsaw::AnalyzeEvent`), including nested trials, overrides and tracing.
 
+use core::cmp::Ordering;
+
 use crate::engine::errors::{invalid_input, invalid_override};
 use crate::engine::frame::FrameSpec;
 use crate::engine::group::frame_set_equal;
@@ -810,11 +812,7 @@ impl Executor<'_> {
                 )));
             }
             if remaining_after > 0 {
-                next.sort_by(|a, b| {
-                    a.0.partial_cmp(&b.0)
-                        .unwrap_or(core::cmp::Ordering::Equal)
-                        .then_with(|| a.1.cmp(&b.1))
-                });
+                next.sort_by(|a, b| compare_scores(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
                 next.truncate(width.max(1));
             }
             beam = next
@@ -939,6 +937,13 @@ impl Executor<'_> {
             outer_trial_code: self.outer_trial_code,
         });
     }
+}
+
+/// Order of beam scores: ascending with every NaN last. Like `<`, it does not
+/// distinguish `-0.0` from `0.0`.
+fn compare_scores(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
 fn candidate(code: usize, assignments: Vec<usize>, metric: f64) -> CombinatoricCandidateTrace {
