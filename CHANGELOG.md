@@ -4,10 +4,11 @@ All notable changes to `hep-rjr` (both the Rust crate and the Python package) ar
 
 ## [Unreleased]
 
-Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagnostics`. The public API is unchanged, and results on valid input are bit-identical to 0.3.0.
+Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagnostics`. The public API is unchanged, and results on finite input are bit-identical to 0.3.0.
 
 ### Changed
-- **Faster ISR solvers:** `jets_leps_isr` scans each hemisphere assignment and its mirror image once instead of twice (1.2x to 2.5x faster, growing with multiplicity). The parallel columnar runners solve runs of rows per task (about 1.9x faster), as do the parallel Python batches (about 1.3x faster for 100k events).
+- **Faster ISR solvers:** `jets_leps_isr` scans each hemisphere assignment and its mirror image once instead of twice (1.2x to 2.5x faster, growing with multiplicity). The parallel columnar runners solve runs of rows per task (about 1.9x faster).
+- **Faster Python bindings:** batches of 100k events take 1.4x to 2x less time, and single events and `LabTree.analyze` several times less. Parallel batches of fewer than about 100 events cost 10 to 40 us more per call.
 - **Stricter `LabTree` JSON:** `LabTree::from_json_str` and unpickling rebuild the tree with `TreeBuilder` and reject JSON whose stored states, dependencies or schedule do not follow from its frames, groups and jigsaws. Damaged files could previously load and give wrong masses.
 - `NanoAodSelection` ranks an object with NaN `pt` first regardless of the sign of the NaN, so its event is reported as invalid instead of depending on the platform.
 - `GenTreeBuilder::build` rejects a `sqrt_s` whose square overflows (above about 1.3e154). The limits on `pz` and Feynman-x were lost for such values.
@@ -18,8 +19,14 @@ Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagn
   - Beam search panicked when a partial assignment scored NaN, which happens for objects near the overflow threshold.
   - Minimum element counts whose sum exceeds `usize::MAX` panicked in debug builds and wrapped around in release builds.
 - **ISR traces:** `Phase3FrameTree::four_vector_in` panicked or did not return for a deserialized trace with a broken or cyclic parent chain; it now returns `UnknownFrame`.
-- **Kinematics:** `phi_mpi_pi` did not return for very large angles.
+- **Kinematics:**
+  - A NaN or minus infinite mass in `(pt, eta, phi, m)` input became an object with zero energy, and its event was solved with wrong observables. `FourVector::from_pt_eta_phi_m` now gives a NaN energy, so the event is rejected like any other with non-finite input.
+  - `phi_mpi_pi` did not return for very large angles.
 - **Generator:** `set_pp_invariant_mass` panicked if the daughter masses add up to `sqrt_s` within rounding.
+- **Python input:**
+  - Misaligned NumPy arrays, such as fields of packed structured arrays, were read from the wrong memory. They are now copied first.
+  - `ak.Array([])` as a collection, and an empty `mask` or `jet_is_btag` for a batch without events, raised `TypeError`.
+  - Using one `EngineWorkspace` from several threads at once raised `PanicException`; it is now a `RuntimeError`. The type stub no longer declares a constructor for it.
 - **`hep_rjr.diagnostics`:**
   - Missing `valid` flags (masked NumPy, NaN, Arrow integer nulls) counted as valid, and the `valid` flags of per-event results were ignored.
   - `combinatoric_margin` raised `OverflowError` or lost its ties for extreme axis ranges, and `jigsaw_comparison` returned a figure that could not be rendered if its automatic range overflowed.
