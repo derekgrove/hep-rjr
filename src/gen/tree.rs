@@ -5,6 +5,7 @@ use core::fmt;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::engine::errors::{ensure_config, ensure_topology};
 use crate::engine::Charge;
 use crate::error::RjrError;
 use crate::gen::rng::MomentumSpec;
@@ -116,6 +117,34 @@ pub(super) struct GenFrameSpec {
     pub(super) phi: Option<MomentumSpec>,
 }
 
+impl GenFrameSpec {
+    fn new(
+        id: GenFrameId,
+        name: String,
+        kind: GenFrameKind,
+        parent: Option<GenFrameId>,
+        mass: f64,
+        width: f64,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            parent,
+            children: Vec::new(),
+            mass,
+            width,
+            mass_min: None,
+            mass_max: None,
+            min_possible_mass: 0.0,
+            charge: Charge::ZERO,
+            tags: 0,
+            cos_theta: None,
+            phi: None,
+        }
+    }
+}
+
 /// Read-only view of a static frame inside a [`GenTree`].
 #[derive(Debug, Clone, Copy)]
 pub struct GenFrameInfo<'a>(&'a GenFrameSpec);
@@ -208,22 +237,8 @@ impl GenTreeBuilder {
     /// (`RestFrames::LabGenFrame`).
     pub fn new(lab_name: impl Into<String>) -> Self {
         let lab_frame = GenFrameId(0);
-        let root = GenFrameSpec {
-            id: lab_frame,
-            name: lab_name.into(),
-            kind: GenFrameKind::LabGen,
-            parent: None,
-            children: Vec::new(),
-            mass: 0.0,
-            width: 0.0,
-            mass_min: None,
-            mass_max: None,
-            min_possible_mass: 0.0,
-            charge: Charge::ZERO,
-            tags: 0,
-            cos_theta: None,
-            phi: None,
-        };
+        let kind = GenFrameKind::LabGen;
+        let root = GenFrameSpec::new(lab_frame, lab_name.into(), kind, None, 0.0, 0.0);
         Self {
             lab_frame,
             frames: vec![root],
@@ -255,6 +270,27 @@ impl GenTreeBuilder {
         self.lab_frame
     }
 
+    fn frame_mut(&mut self, id: GenFrameId) -> Result<&mut GenFrameSpec, RjrError> {
+        self.frames
+            .get_mut(id.0)
+            .ok_or(RjrError::UnknownFrame { id: id.0 })
+    }
+
+    /// Frame `id`, or the error "cannot {refused} frame ..." if its kind does not
+    /// satisfy `is_allowed`.
+    fn frame_mut_of_kind(
+        &mut self,
+        id: GenFrameId,
+        is_allowed: fn(GenFrameKind) -> bool,
+        refused: &str,
+    ) -> Result<&mut GenFrameSpec, RjrError> {
+        let frame = self.frame_mut(id)?;
+        ensure_config(is_allowed(frame.kind), || {
+            format!("cannot {refused} frame '{}' ({:?})", frame.name, frame.kind)
+        })?;
+        Ok(frame)
+    }
+
     fn push_frame(
         &mut self,
         name: impl Into<String>,
@@ -263,36 +299,18 @@ impl GenTreeBuilder {
         mass: f64,
         width: f64,
     ) -> Result<GenFrameId, RjrError> {
-        let parent_spec = self
-            .frames
-            .get(parent.0)
-            .ok_or(RjrError::UnknownFrame { id: parent.0 })?;
-        if parent_spec.kind.is_terminal() {
-            return Err(RjrError::InvalidTopology {
-                message: format!(
-                    "cannot add child to terminal generator frame '{}' ({:?})",
-                    parent_spec.name, parent_spec.kind
-                ),
-            });
-        }
         let id = GenFrameId(self.frames.len());
-        self.frames.push(GenFrameSpec {
-            id,
-            name: name.into(),
-            kind,
-            parent: Some(parent),
-            children: Vec::new(),
-            mass,
-            width,
-            mass_min: None,
-            mass_max: None,
-            min_possible_mass: 0.0,
-            charge: Charge::ZERO,
-            tags: 0,
-            cos_theta: None,
-            phi: None,
-        });
-        self.frames[parent.0].children.push(id);
+        let parent_spec = self.frame_mut(parent)?;
+        ensure_topology(!parent_spec.kind.is_terminal(), || {
+            format!(
+                "cannot add child to terminal generator frame '{}' ({:?})",
+                parent_spec.name, parent_spec.kind
+            )
+        })?;
+        parent_spec.children.push(id);
+        let name = name.into();
+        self.frames
+            .push(GenFrameSpec::new(id, name, kind, Some(parent), mass, width));
         Ok(id)
     }
 
@@ -303,11 +321,7 @@ impl GenTreeBuilder {
         parent: GenFrameId,
         mass: f64,
     ) -> Result<GenFrameId, RjrError> {
-        if !(mass.is_finite() && mass >= 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("decay frame mass must be finite and >= 0, got {mass}"),
-            });
-        }
+        check_frame_mass("decay", mass)?;
         self.push_frame(name, GenFrameKind::DecayGen, parent, mass, 0.0)
     }
 
@@ -320,16 +334,12 @@ impl GenTreeBuilder {
         pole_mass: f64,
         width: f64,
     ) -> Result<GenFrameId, RjrError> {
-        if !(pole_mass.is_finite() && pole_mass > 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("resonance pole_mass must be finite and > 0, got {pole_mass}"),
-            });
-        }
-        if !(width.is_finite() && width > 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("resonance width must be finite and > 0, got {width}"),
-            });
-        }
+        ensure_config(pole_mass.is_finite() && pole_mass > 0.0, || {
+            format!("resonance pole_mass must be finite and > 0, got {pole_mass}")
+        })?;
+        ensure_config(width.is_finite() && width > 0.0, || {
+            format!("resonance width must be finite and > 0, got {width}")
+        })?;
         self.push_frame(name, GenFrameKind::ResonanceGen, parent, pole_mass, width)
     }
 
@@ -342,30 +352,17 @@ impl GenTreeBuilder {
         min: f64,
         max: f64,
     ) -> Result<&mut Self, RjrError> {
-        if !(min.is_finite() && min >= 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("resonance mass min must be finite and >= 0, got {min}"),
-            });
-        }
-        if max.is_nan() || max < min {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("resonance mass range [{min}, {max}] is invalid"),
-            });
-        }
-        let f = self
-            .frames
-            .get_mut(frame.0)
-            .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
-        if f.kind != GenFrameKind::ResonanceGen {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "cannot set resonance mass range on non-resonance frame '{}' ({:?})",
-                    f.name, f.kind
-                ),
-            });
-        }
+        ensure_config(min.is_finite() && min >= 0.0, || {
+            format!("resonance mass min must be finite and >= 0, got {min}")
+        })?;
+        ensure_config(max >= min, || {
+            format!("resonance mass range [{min}, {max}] is invalid")
+        })?;
+        let is_resonance = |kind| kind == GenFrameKind::ResonanceGen;
+        let refused = "set resonance mass range on non-resonance";
+        let f = self.frame_mut_of_kind(frame, is_resonance, refused)?;
         f.mass_min = Some(min);
-        f.mass_max = if max.is_finite() { Some(max) } else { None };
+        f.mass_max = max.is_finite().then_some(max);
         Ok(self)
     }
 
@@ -376,11 +373,7 @@ impl GenTreeBuilder {
         parent: GenFrameId,
         mass: f64,
     ) -> Result<GenFrameId, RjrError> {
-        if !(mass.is_finite() && mass >= 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("visible frame mass must be finite and >= 0, got {mass}"),
-            });
-        }
+        check_frame_mass("visible", mass)?;
         self.push_frame(name, GenFrameKind::VisibleGen, parent, mass, 0.0)
     }
 
@@ -391,11 +384,7 @@ impl GenTreeBuilder {
         parent: GenFrameId,
         mass: f64,
     ) -> Result<GenFrameId, RjrError> {
-        if !(mass.is_finite() && mass >= 0.0) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("invisible frame mass must be finite and >= 0, got {mass}"),
-            });
-        }
+        check_frame_mass("invisible", mass)?;
         self.push_frame(name, GenFrameKind::InvisibleGen, parent, mass, 0.0)
     }
 
@@ -406,18 +395,8 @@ impl GenTreeBuilder {
         frame: GenFrameId,
         charge: impl Into<Charge>,
     ) -> Result<&mut Self, RjrError> {
-        let f = self
-            .frames
-            .get_mut(frame.0)
-            .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
-        if !f.kind.is_visible() {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "cannot set charge on non-visible generator frame '{}' ({:?})",
-                    f.name, f.kind
-                ),
-            });
-        }
+        let refused = "set charge on non-visible generator";
+        let f = self.frame_mut_of_kind(frame, GenFrameKind::is_visible, refused)?;
         f.charge = charge.into();
         Ok(self)
     }
@@ -429,18 +408,8 @@ impl GenTreeBuilder {
         frame: GenFrameId,
         tags: u64,
     ) -> Result<&mut Self, RjrError> {
-        let f = self
-            .frames
-            .get_mut(frame.0)
-            .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
-        if !f.kind.is_visible() {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "cannot set tags on non-visible generator frame '{}' ({:?})",
-                    f.name, f.kind
-                ),
-            });
-        }
+        let refused = "set tags on non-visible generator";
+        let f = self.frame_mut_of_kind(frame, GenFrameKind::is_visible, refused)?;
         f.tags = tags;
         Ok(self)
     }
@@ -468,24 +437,22 @@ impl GenTreeBuilder {
     /// in `(-pi, pi]`, the default).
     pub fn set_lab_phi(&mut self, phi: Option<f64>) -> Result<&mut Self, RjrError> {
         if let Some(p) = phi {
-            if !p.is_finite() {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!("lab_phi must be finite, got {p}"),
-                });
-            }
+            ensure_config(p.is_finite(), || format!("lab_phi must be finite, got {p}"))?;
         }
         self.lab_phi = phi;
         Ok(self)
     }
 
+    fn check_is_pp(&self, method: &str) -> Result<(), RjrError> {
+        ensure_config(self.pp_sqrt_s.is_some(), || {
+            format!("{method} is only valid on PpLabGen trees")
+        })
+    }
+
     /// Configures a custom rapidity `y` distribution for a [`GenFrameKind::PpLabGen`]
     /// collider frame (sampled values are bounded to the kinematic limit `|y| <= ln(sqrt(s)/M_T)`).
     pub fn set_pp_rapidity(&mut self, spec: MomentumSpec) -> Result<&mut Self, RjrError> {
-        if self.pp_sqrt_s.is_none() {
-            return Err(RjrError::InvalidConfiguration {
-                message: "set_pp_rapidity is only valid on PpLabGen trees".to_owned(),
-            });
-        }
+        self.check_is_pp("set_pp_rapidity")?;
         spec.validate(false, "pp_rapidity")?;
         self.pp_longitudinal = PpLongitudinalSpec::Rapidity(spec);
         Ok(self)
@@ -494,11 +461,7 @@ impl GenTreeBuilder {
     /// Configures a custom Feynman-`x = 2 p_z / sqrt(s)` distribution for a
     /// [`GenFrameKind::PpLabGen`] collider frame.
     pub fn set_pp_feynman_x(&mut self, spec: MomentumSpec) -> Result<&mut Self, RjrError> {
-        if self.pp_sqrt_s.is_none() {
-            return Err(RjrError::InvalidConfiguration {
-                message: "set_pp_feynman_x is only valid on PpLabGen trees".to_owned(),
-            });
-        }
+        self.check_is_pp("set_pp_feynman_x")?;
         spec.validate(false, "pp_feynman_x")?;
         self.pp_longitudinal = PpLongitudinalSpec::FeynmanX(spec);
         Ok(self)
@@ -508,11 +471,7 @@ impl GenTreeBuilder {
     /// on a [`GenFrameKind::PpLabGen`] collider frame, overriding the root
     /// child's fixed mass while enforcing kinematic bounds `[min_children, sqrt(s)]`.
     pub fn set_pp_invariant_mass(&mut self, spec: MomentumSpec) -> Result<&mut Self, RjrError> {
-        if self.pp_sqrt_s.is_none() {
-            return Err(RjrError::InvalidConfiguration {
-                message: "set_pp_invariant_mass is only valid on PpLabGen trees".to_owned(),
-            });
-        }
+        self.check_is_pp("set_pp_invariant_mass")?;
         spec.validate(true, "pp_invariant_mass")?;
         self.pp_invariant_mass = Some(spec);
         Ok(self)
@@ -526,18 +485,8 @@ impl GenTreeBuilder {
         spec: MomentumSpec,
     ) -> Result<&mut Self, RjrError> {
         spec.validate(false, "decay_cos_theta")?;
-        let f = self
-            .frames
-            .get_mut(frame.0)
-            .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
-        if !f.kind.is_decay() {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "cannot set decay angle on non-decay frame '{}' ({:?})",
-                    f.name, f.kind
-                ),
-            });
-        }
+        let refused = "set decay angle on non-decay";
+        let f = self.frame_mut_of_kind(frame, GenFrameKind::is_decay, refused)?;
         f.cos_theta = Some(spec);
         Ok(self)
     }
@@ -550,18 +499,8 @@ impl GenTreeBuilder {
         spec: MomentumSpec,
     ) -> Result<&mut Self, RjrError> {
         spec.validate(false, "decay_phi")?;
-        let f = self
-            .frames
-            .get_mut(frame.0)
-            .ok_or(RjrError::UnknownFrame { id: frame.0 })?;
-        if !f.kind.is_decay() {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "cannot set decay phi on non-decay frame '{}' ({:?})",
-                    f.name, f.kind
-                ),
-            });
-        }
+        let refused = "set decay phi on non-decay";
+        let f = self.frame_mut_of_kind(frame, GenFrameKind::is_decay, refused)?;
         f.phi = Some(spec);
         Ok(self)
     }
@@ -570,58 +509,36 @@ impl GenTreeBuilder {
     /// produces an immutable, thread-safe [`GenTree`].
     pub fn build(mut self) -> Result<GenTree, RjrError> {
         if let Some(ecm) = self.pp_sqrt_s {
-            if !(ecm.is_finite() && ecm > 0.0) {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!("PpLabGen sqrt_s must be finite and > 0, got {ecm}"),
-                });
-            }
-            if !(ecm * ecm).is_finite() {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!("PpLabGen sqrt_s ({ecm}) is too large: s overflows"),
-                });
-            }
+            ensure_config(ecm.is_finite() && ecm > 0.0, || {
+                format!("PpLabGen sqrt_s must be finite and > 0, got {ecm}")
+            })?;
+            ensure_config((ecm * ecm).is_finite(), || {
+                format!("PpLabGen sqrt_s ({ecm}) is too large: s overflows")
+            })?;
         }
 
-        // 1. Validate acyclicity and full reachability from lab root.
-        let mut visited = vec![false; self.frames.len()];
-        validate_gen_dfs(&self.frames, self.lab_frame, &mut visited)?;
-        for (idx, &seen) in visited.iter().enumerate() {
-            if !seen {
-                return Err(RjrError::InvalidTopology {
-                    message: format!(
-                        "generator frame '{}' ({idx}) is unreachable from lab root",
-                        self.frames[idx].name
-                    ),
-                });
-            }
-        }
-
-        // 2. Validate child counts: Lab must have exactly 1 child; non-terminal
-        //    decay/resonance frames must have >= 2 children.
-        let lab_children = self.frames[self.lab_frame.0].children.len();
-        if lab_children != 1 {
-            return Err(RjrError::InvalidTopology {
-                message: format!(
-                    "generator lab frame '{}' must have exactly 1 child, found {lab_children}",
-                    self.frames[self.lab_frame.0].name
-                ),
-            });
-        }
+        // Every frame was added below an existing one, so the tree is connected and
+        // acyclic; only the numbers of children remain to be checked.
+        let lab = &self.frames[self.lab_frame.0];
+        ensure_topology(lab.children.len() == 1, || {
+            format!(
+                "generator lab frame '{}' must have exactly 1 child, found {}",
+                lab.name,
+                lab.children.len()
+            )
+        })?;
+        let root_child = lab.children[0];
         for f in &self.frames {
-            if f.kind.is_decay() && f.children.len() < 2 {
-                return Err(RjrError::InvalidTopology {
-                    message: format!(
-                        "decay/resonance generator frame '{}' must have >= 2 children, found {}",
-                        f.name,
-                        f.children.len()
-                    ),
-                });
-            }
+            ensure_topology(!f.kind.is_decay() || f.children.len() >= 2, || {
+                format!(
+                    "decay/resonance generator frame '{}' must have >= 2 children, found {}",
+                    f.name,
+                    f.children.len()
+                )
+            })?;
         }
 
-        // 3. Compute post-order minimum possible masses and validate fixed-mass kinematics.
-        let root_child = self.frames[self.lab_frame.0].children[0];
-        let root_min = compute_and_validate_min_masses(
+        let root_min = set_min_possible_masses(
             &mut self.frames,
             root_child,
             self.pp_invariant_mass.is_some(),
@@ -629,44 +546,31 @@ impl GenTreeBuilder {
         self.frames[self.lab_frame.0].min_possible_mass = root_min;
 
         if let Some(ecm) = self.pp_sqrt_s {
-            if root_min > ecm + MASS_THRESHOLD_EPS {
-                return Err(RjrError::InvalidConfiguration {
-                    message: format!(
-                        "PpLabGen sqrt_s ({ecm}) is smaller than minimum root child mass ({root_min})"
-                    ),
-                });
-            }
+            ensure_config(root_min <= ecm + MASS_THRESHOLD_EPS, || {
+                format!(
+                    "PpLabGen sqrt_s ({ecm}) is smaller than minimum root child mass ({root_min})"
+                )
+            })?;
             if let Some(spec) = self.pp_invariant_mass {
-                let child_min = if self.frames[root_child.0].children.is_empty() {
-                    self.frames[root_child.0].min_possible_mass
-                } else {
-                    self.frames[root_child.0]
-                        .children
-                        .iter()
-                        .map(|c| self.frames[c.0].min_possible_mass)
-                        .sum()
+                let child_min = min_decay_mass(&self.frames, root_child);
+                let overlaps = |min: f64, max: f64| {
+                    max + MASS_THRESHOLD_EPS >= child_min && min <= ecm + MASS_THRESHOLD_EPS
                 };
                 match spec {
-                    MomentumSpec::Fixed(m)
-                        if m + MASS_THRESHOLD_EPS < child_min || m > ecm + MASS_THRESHOLD_EPS =>
-                    {
-                        return Err(RjrError::InvalidConfiguration {
-                            message: format!(
-                                "pp_invariant_mass Fixed({m}) outside feasible range [{child_min}, {ecm}]"
-                            ),
-                        });
+                    MomentumSpec::Fixed(m) => ensure_config(overlaps(m, m), || {
+                        format!(
+                            "pp_invariant_mass Fixed({m}) outside feasible range [{child_min}, {ecm}]"
+                        )
+                    })?,
+                    MomentumSpec::Uniform { min, max } => {
+                        ensure_config(overlaps(min, max), || {
+                            format!(
+                            "pp_invariant_mass Uniform[{min}, {max}] does not intersect feasible range [{child_min}, {ecm}]"
+                        )
+                        })?
                     }
-                    MomentumSpec::Uniform { min, max }
-                        if max + MASS_THRESHOLD_EPS < child_min
-                            || min > ecm + MASS_THRESHOLD_EPS =>
-                    {
-                        return Err(RjrError::InvalidConfiguration {
-                            message: format!(
-                                "pp_invariant_mass Uniform[{min}, {max}] does not intersect feasible range [{child_min}, {ecm}]"
-                            ),
-                        });
-                    }
-                    _ => {}
+                    // Whether these reach the range shows only when sampling.
+                    MomentumSpec::Exponential { .. } | MomentumSpec::Gaussian { .. } => {}
                 }
             }
         }
@@ -684,74 +588,65 @@ impl GenTreeBuilder {
     }
 }
 
-fn validate_gen_dfs(
-    frames: &[GenFrameSpec],
-    node: GenFrameId,
-    visited: &mut [bool],
-) -> Result<(), RjrError> {
-    if visited[node.0] {
-        return Err(RjrError::InvalidTopology {
-            message: format!(
-                "circular generator frame reference involving '{}'",
-                frames[node.0].name
-            ),
-        });
-    }
-    visited[node.0] = true;
-    for &c in &frames[node.0].children {
-        validate_gen_dfs(frames, c, visited)?;
-    }
-    Ok(())
+fn check_frame_mass(kind: &str, mass: f64) -> Result<(), RjrError> {
+    ensure_config(mass.is_finite() && mass >= 0.0, || {
+        format!("{kind} frame mass must be finite and >= 0, got {mass}")
+    })
 }
 
-fn compute_and_validate_min_masses(
+/// Smallest mass that `node` can decay from: the sum of its children's minimum
+/// masses, or its own mass for a final-state frame.
+pub(super) fn min_decay_mass(frames: &[GenFrameSpec], node: GenFrameId) -> f64 {
+    let f = &frames[node.0];
+    if f.children.is_empty() {
+        return f.min_possible_mass;
+    }
+    f.children
+        .iter()
+        .map(|c| frames[c.0].min_possible_mass)
+        .sum()
+}
+
+/// Sets the minimum mass of every frame from `node` down, checking that fixed
+/// masses and mass windows allow the decays below them. Returns that of `node`,
+/// whose own fixed mass does not count if `is_mass_overridden`.
+fn set_min_possible_masses(
     frames: &mut [GenFrameSpec],
     node: GenFrameId,
-    root_mass_overridden: bool,
+    is_mass_overridden: bool,
 ) -> Result<f64, RjrError> {
-    let children = frames[node.0].children.clone();
-    let mut sum_child_min = 0.0;
-    for c in children {
-        sum_child_min += compute_and_validate_min_masses(frames, c, false)?;
+    let mut children_min = 0.0;
+    for c in frames[node.0].children.clone() {
+        children_min += set_min_possible_masses(frames, c, false)?;
     }
 
     let f = &mut frames[node.0];
-    let min_m = match f.kind {
+    f.min_possible_mass = match f.kind {
         GenFrameKind::VisibleGen | GenFrameKind::InvisibleGen => f.mass,
-        GenFrameKind::DecayGen => {
-            if root_mass_overridden {
-                sum_child_min
-            } else {
-                if f.mass + MASS_THRESHOLD_EPS < sum_child_min {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "DecayGen frame '{}' mass ({}) < minimum sum of child masses ({sum_child_min})",
-                            f.name, f.mass
-                        ),
-                    });
-                }
-                f.mass
-            }
+        GenFrameKind::DecayGen if !is_mass_overridden => {
+            ensure_config(f.mass + MASS_THRESHOLD_EPS >= children_min, || {
+                format!(
+                    "DecayGen frame '{}' mass ({}) < minimum sum of child masses ({children_min})",
+                    f.name, f.mass
+                )
+            })?;
+            f.mass
         }
         GenFrameKind::ResonanceGen => {
-            let eff_min = f.mass_min.unwrap_or(0.0).max(sum_child_min);
+            let required = f.mass_min.unwrap_or(0.0).max(children_min);
             if let Some(hi) = f.mass_max {
-                if hi + MASS_THRESHOLD_EPS < eff_min {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "ResonanceGen frame '{}' mass_max ({hi}) < minimum required mass ({eff_min})",
-                            f.name
-                        ),
-                    });
-                }
+                ensure_config(hi + MASS_THRESHOLD_EPS >= required, || {
+                    format!(
+                        "ResonanceGen frame '{}' mass_max ({hi}) < minimum required mass ({required})",
+                        f.name
+                    )
+                })?;
             }
-            eff_min
+            required
         }
-        GenFrameKind::LabGen | GenFrameKind::PpLabGen => sum_child_min,
+        GenFrameKind::DecayGen | GenFrameKind::LabGen | GenFrameKind::PpLabGen => children_min,
     };
-
-    f.min_possible_mass = min_m;
-    Ok(min_m)
+    Ok(f.min_possible_mass)
 }
 
 /// A validated, immutable RestFrames toy Monte Carlo generator decay tree.

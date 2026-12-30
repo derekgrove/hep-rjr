@@ -8,7 +8,7 @@
 //! phase-by-phase tracing, and combinatoric candidate overrides.
 
 mod builder;
-mod errors;
+pub(crate) mod errors;
 mod execute;
 pub mod frame;
 pub mod group;
