@@ -1,9 +1,10 @@
 use std::fmt::Display;
 
 use hep_rjr::{Charge, FourVector, RjrError, Vec3};
+use numpy::ndarray::Dimension;
 use numpy::{
-    dtype, Element, PyArrayDescrMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
-    PyUntypedArrayMethods,
+    dtype, Element, Ix1, Ix2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray,
+    PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyOSError, PyTypeError, PyValueError};
@@ -624,6 +625,21 @@ impl PyFourVector {
 // Zero-copy NumPy buffer extractors (following hep-columns conventions)
 // ============================================================================
 
+/// Borrows an array of element type `T`, or a copy of it if its elements are misaligned.
+///
+/// Fields of packed structured arrays are misaligned; `ndarray` views would misread them because
+/// they need strides that are multiples of the element size.
+fn borrow_aligned<'py, T: Element, D: Dimension>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<PyReadonlyArray<'py, T, D>> {
+    let array = obj.extract::<PyReadonlyArray<'py, T, D>>()?;
+    let element_size = size_of::<T>() as isize;
+    if array.data().is_aligned() && array.strides().iter().all(|s| s % element_size == 0) {
+        return Ok(array);
+    }
+    obj.call_method0("copy")?.extract()
+}
+
 /// A 1D NumPy buffer borrowed zero-copy when C-contiguous, or an owned copy of its elements.
 pub enum Slice1<'py, T: Element> {
     Borrowed(PyReadonlyArray1<'py, T>),
@@ -633,7 +649,7 @@ pub enum Slice1<'py, T: Element> {
 impl<'py, T: Element + Copy> Slice1<'py, T> {
     /// Borrows a 1D array of element type `T`, copying it when strided.
     fn borrow(array: &Bound<'py, PyAny>) -> PyResult<Self> {
-        let array = array.extract::<PyReadonlyArray1<'py, T>>()?;
+        let array = borrow_aligned::<T, _>(array)?;
         Ok(if array.as_slice().is_ok() {
             Self::Borrowed(array)
         } else {
@@ -646,7 +662,7 @@ impl<'py, T: Element + Copy> Slice1<'py, T> {
         array: &Bound<'py, PyAny>,
         element: impl Fn(S) -> T,
     ) -> PyResult<Self> {
-        let array = array.extract::<PyReadonlyArray1<'py, S>>()?;
+        let array = borrow_aligned::<S, Ix1>(array)?;
         let values = array.as_array().iter().map(|&v| element(v)).collect();
         Ok(Self::Owned(values))
     }
@@ -1220,7 +1236,7 @@ fn four_vectors_from_rows<T: Element + Copy + Into<f64>>(
     array: &Bound<'_, PyAny>,
     cartesian: bool,
 ) -> PyResult<Vec<FourVector>> {
-    let array = array.extract::<PyReadonlyArray2<'_, T>>()?;
+    let array = borrow_aligned::<T, Ix2>(array)?;
     let rows = array.as_array();
     Ok((0..array.shape()[0])
         .map(|i| four_vector([0, 1, 2, 3].map(|j| rows[[i, j]].into()), cartesian))

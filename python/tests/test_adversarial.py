@@ -510,6 +510,39 @@ class TestNumpyLayouts(AdversarialTestCase):
             with self.subTest(name):
                 self.assertEqual(hep_rjr.jets_leps_isr_event(form, [], met), expected)
 
+    def test_misaligned_arrays(self):
+        """Fields of packed records and views into byte buffers at odd addresses."""
+
+        def packed(column):
+            table = np.zeros(len(column), np.dtype([("flag", "u1"), ("value", column.dtype)]))
+            table["value"] = column
+            return table["value"]
+
+        def shifted(array):
+            buffer = np.zeros(array.nbytes + 1, np.uint8)
+            view = buffer[1:].view(array.dtype).reshape(array.shape)
+            view[...] = array
+            return view
+
+        columns = [*self.jets, *self.leptons, *self.met]
+        singles = [c.astype(np.float32 if c.dtype == np.float64 else np.int32) for c in columns]
+        for solver, (_, solve_batch, _) in SOLVERS.items():
+            for form in (packed, shifted):
+                for originals in (columns, singles):
+                    misaligned = [form(column) for column in originals]
+                    self.assertFalse(any(column.flags.aligned for column in misaligned))
+                    with self.subTest(solver=solver, form=form.__name__, dtype=originals[1].dtype):
+                        self.assert_same_results(solve_batch(*misaligned), solve_batch(*originals))
+
+        jets = np.column_stack(self.jets[1:])[:3]
+        met = (150.0, 0.5)
+        expected = hep_rjr.jets_leps_isr_event(jets, [], met)
+        fortran = shifted(jets.T).T
+        for name, table in {"C": shifted(jets), "Fortran": fortran}.items():
+            self.assertFalse(table.flags.aligned)
+            with self.subTest("single event", order=name):
+                self.assertEqual(hep_rjr.jets_leps_isr_event(table, [], met), expected)
+
     def test_btag_layouts(self):
         offsets, *components = self.jets
         btags = np.random.default_rng(2).random(len(components[0])) < 0.5
