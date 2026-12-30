@@ -475,11 +475,12 @@ impl StateStore {
         }
     }
 
-    /// Returns the number of allocated states.
+    /// Clears the state names, which are informative only.
     #[cfg(feature = "serde")]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.states.len()
+    pub fn clear_names(&mut self) {
+        for state in &mut self.states {
+            state.name.clear();
+        }
     }
 
     /// Returns a reference to the state with `id`.
@@ -492,13 +493,6 @@ impl StateStore {
     #[inline]
     pub fn get_mut(&mut self, id: StateId) -> &mut State {
         &mut self.states[id.0]
-    }
-
-    /// Returns a slice of all states.
-    #[cfg(feature = "serde")]
-    #[inline]
-    pub fn as_slice(&self) -> &[State] {
-        &self.states
     }
 
     /// Reads a state's four-vector matching `RestFrames` exact semantics:

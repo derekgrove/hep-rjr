@@ -20,8 +20,8 @@ use crate::lorentz::{clamp_nonneg, Vec3};
 pub struct TreeBuilder {
     lab_frame: FrameId,
     frames: Vec<FrameSpec>,
-    groups: Vec<Group>,
-    jigsaws: Vec<Jigsaw>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) jigsaws: Vec<Jigsaw>,
     max_combinatoric_trials: usize,
 }
 
@@ -81,7 +81,7 @@ impl TreeBuilder {
         Ok(self)
     }
 
-    fn add_frame(
+    pub(crate) fn add_frame(
         &mut self,
         name: impl Into<String>,
         kind: FrameKind,
@@ -303,7 +303,7 @@ impl TreeBuilder {
         Ok(self)
     }
 
-    fn add_jigsaw(
+    pub(crate) fn add_jigsaw(
         &mut self,
         name: impl Into<String>,
         group: GroupId,
@@ -1049,7 +1049,7 @@ impl TreeBuilder {
     }
 }
 
-pub(crate) fn validate_tree_dfs(
+fn validate_tree_dfs(
     frames: &[FrameSpec],
     node: FrameId,
     visited: &mut [bool],

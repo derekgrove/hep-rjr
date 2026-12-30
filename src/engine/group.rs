@@ -253,6 +253,14 @@ impl Group {
         }
     }
 
+    #[cfg(feature = "serde")]
+    pub(crate) fn title_mut(&mut self) -> &mut String {
+        match self {
+            Self::Combinatoric(g) => &mut g.title,
+            Self::Invisible(g) => &mut g.title,
+        }
+    }
+
     /// Returns multiplicity constraints (non-empty for combinatoric groups, empty for invisible groups).
     #[inline]
     pub fn constraints(&self) -> &[ElementConstraint] {
