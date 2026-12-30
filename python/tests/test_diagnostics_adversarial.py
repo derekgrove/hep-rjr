@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import importlib.util
 import math
 from pathlib import Path
+import random
 import sys
 import types
 import unittest
@@ -190,10 +191,11 @@ class RegressionTests(_FigureTestCase):
     def test_valid_flags_of_per_event_results(self) -> None:
         """``valid`` was ignored in a list of events, and explicit observables raised ``AttributeError``."""
         rng = np.random.default_rng(4)
-        columns = {"pt_isr": rng.uniform(100, 600, 30), "r_isr": rng.normal(0.8, 0.1, 30), "valid": rng.random(30) < 0.6}
+        pt, r = rng.uniform(100, 600, 30), rng.normal(0.8, 0.1, 30)
+        columns = {"pt_isr": pt, "r_isr": r, "valid": rng.random(30) < 0.6}
         rows = [{name: column[i].item() for name, column in columns.items()} for i in range(30)]
         objects = [types.SimpleNamespace(**row) for row in rows]
-        observables = {"a": columns["pt_isr"], "b": columns["r_isr"] ** 2}
+        observables = {"a": pt, "b": r**2}
         for events in (rows, objects, tuple(objects)):
             for builder in (diag.isr_plateau, diag.overview, diag.correlation_matrix):
                 self.assertEqual(self.assert_draws(builder, events).to_svg(), builder(columns).to_svg())
@@ -219,16 +221,16 @@ class RegressionTests(_FigureTestCase):
                 self.assertTrue(boxes[0][0] > 0.0 and boxes[-1][1] < 1.0)
 
 
-def _random_tlatex(rng: np.random.Generator, depth: int = 0) -> str:
+def _random_tlatex(rng: random.Random, depth: int = 0) -> str:
     """Balanced TLatex with commands, scripts, nested groups and plain text."""
-    words = ["M", "p", "jet", "X2a", " ", "#Delta", "#perp", "#minus", "12.5", "(", ")", "Long_name", "#it", "é", "..."]
+    words = ["M", "jet", "X2a", " ", "#Delta", "#perp", "#minus", "12.5", "(", ")", "Long_name", "#it", "é", "..."]
     text = ""
-    for _ in range(int(rng.integers(1, 7))):
+    for _ in range(rng.randint(1, 6)):
         if depth < 4 and rng.random() < 0.45:
-            opener = str(rng.choice(["_{", "^{", "#bf{", "#it{", "{"]))
+            opener = rng.choice(["_{", "^{", "#bf{", "#it{", "{"])
             text += opener + _random_tlatex(rng, depth + 1) + "}"
         else:
-            text += str(rng.choice(words))
+            text += rng.choice(words)
     return text
 
 
@@ -255,11 +257,11 @@ class LabelTests(unittest.TestCase):
             self.assertNotRegex(stem, r"#[A-Za-z]+$", (original, shortened))
 
     def test_truncation_keeps_tlatex_intact(self) -> None:
-        rng = np.random.default_rng(1)
+        rng = random.Random(1)
         n_truncated = 0
         for _ in range(20000):
             text = _random_tlatex(rng)
-            limit = int(rng.integers(5, 45))
+            limit = rng.randint(5, 44)
             shortened = diag._truncate_label(text, limit)
             if len(text) <= limit:
                 self.assertEqual(shortened, text)
@@ -269,17 +271,17 @@ class LabelTests(unittest.TestCase):
         self.assertGreater(n_truncated, 5000)
 
     def test_frame_and_edge_labels_keep_tlatex_intact(self) -> None:
-        rng = np.random.default_rng(2)
+        rng = random.Random(2)
         for _ in range(5000):
             parent, child = _random_tlatex(rng), _random_tlatex(rng)
-            limit = int(rng.integers(1, 40))
+            limit = rng.randint(1, 39)
             self.assertTrue(_is_balanced(diag._format_frame_tlatex(parent, max_chars=limit)))
             label = diag._truncate_edge_label(f"{parent} #rightarrow {child}", limit)
             self.assertTrue(_is_balanced(label), label)
             self.assertEqual(label.count(" #rightarrow "), 1)
 
     def test_truncation_of_hopeless_labels(self) -> None:
-        for text in ("{" * 50 + "}" * 50, "#" * 50, "_" * 50, "#bf{" * 12 + "x" + "}" * 12, " " * 50, "}" * 5 + "{" * 60):
+        for text in ("{" * 50 + "}" * 50, "#" * 50, "_" * 50, " " * 50, "}" * 5 + "{" * 60, "#bf{" * 12 + "x" * 9):
             for limit in range(4, 40):
                 self.assertIn("...", diag._truncate_label(text, limit))
         self.assertEqual(diag._truncate_label("#bf{VeryLongRuleName}", 14), "#bf{VeryLo...}")
@@ -362,11 +364,9 @@ class BinomialIntervalTests(unittest.TestCase):
 
 class BinSpecTests(unittest.TestCase):
     def test_hostile_bins_and_ranges_are_rejected(self) -> None:
-        bad_bins = [
-            0, -3, True, 2.5, "12", b"12", None, [], [1.0], [1.0, 1.0], [0.0, 2.0, 1.0], [3.0, 2.0, 1.0], [0.0, NAN], [0.0, INF],
-            np.zeros((2, 2)), np.array(3), np.float64(4.0), {"a": 1}, ["a", "b"],
-        ]  # fmt: skip
-        for bins in bad_bins:
+        bad_counts = [0, -3, True, 2.5, "12", b"12", None, np.array(3), np.float64(4.0), {"a": 1}]
+        bad_edges = [[], [1.0], [1.0, 1.0], [0.0, 2.0, 1.0], [3.0, 2.0, 1.0], [0.0, NAN], [0.0, INF], ["a", "b"]]
+        for bins in [*bad_counts, *bad_edges, np.zeros((2, 2))]:
             with self.subTest(bins=bins), self.assertRaises(ValueError):
                 diag._resolve_1d_edges(bins, None)
         for axis_range in [(1.0, 0.0), (1.0, 1.0), (NAN, 1.0), (0.0, INF), (1.0,), (1.0, 2.0, 3.0)]:
@@ -533,9 +533,7 @@ class ColumnTests(unittest.TestCase):
 
 @unittest.skipIf(hep_fig is None, "hep-fig is not installed")
 class DegenerateInputTests(_FigureTestCase):
-    FIELDS = (
-        "pt_isr", "r_isr", "m_perp", "gamma_t", "cos_cm", "cos_s", "dphi_cm_i", "m_x2a", "m_x2b"
-    )  # fmt: skip
+    FIELDS = ("pt_isr", "r_isr", "m_perp", "gamma_t", "cos_cm", "cos_s", "dphi_cm_i", "m_x2a", "m_x2b")
 
     def _hostile_columns(self):
         rng = np.random.default_rng(11)
@@ -571,7 +569,12 @@ class DegenerateInputTests(_FigureTestCase):
                     self.assert_draws(diag.resolution_profile, values, np.zeros(len(values)), x=values, mode=mode)
 
     def test_trace_builders(self) -> None:
-        observables = [_Observables(r_isr=NAN), _Observables(m_perp=0.0), _Observables(m_perp=-1.0), _Observables(1e9, 5.0)]
+        observables = [
+            _Observables(r_isr=NAN),
+            _Observables(m_perp=0.0),
+            _Observables(m_perp=-1.0),
+            _Observables(1e9, 5.0),
+        ]
         traces = [
             _Trace(margin, m_i, rank, beta, gamma, winner, runner_up)
             for margin, m_i, rank, beta, gamma, winner, runner_up in zip(
@@ -597,10 +600,10 @@ class DegenerateInputTests(_FigureTestCase):
             diag.boost_ladder(traces, frames=("CM", "MISSING"))
 
     def test_hostile_text_never_breaks_a_figure(self) -> None:
-        rng = np.random.default_rng(12)
+        rng, labels_rng = np.random.default_rng(12), random.Random(12)
         x = np.linspace(0.0, 1.0, 12)
         for _ in range(25):
-            labels = [_random_tlatex(rng) + str(i) for i in range(int(rng.integers(1, 9)))]
+            labels = [_random_tlatex(labels_rng) + str(i) for i in range(int(rng.integers(1, 9)))]
             self.assert_draws(diag.jigsaw_comparison, dict.fromkeys(labels, x), reference_lines={labels[0]: 0.5})
             self.assert_draws(diag.correlation_matrix, None, observables={label: rng.random(12) for label in labels})
             self.assert_draws(diag.combinatoric_margin, groups=dict.fromkeys(labels, [_Trace()]))
@@ -614,13 +617,21 @@ class DrawnValueTests(_FigureTestCase):
     def test_isr_plateau_profile_and_heatmap(self) -> None:
         rng = np.random.default_rng(13)
         pt, r = rng.exponential(300.0, 500), rng.normal(0.8, 0.4, 500)
-        pt_edges, r_edges = np.array([0.0, 100.0, 250.0, 700.0]), np.array([0.5, 0.8, 1.1])
-        figure = self.assert_draws(diag.isr_plateau, {"pt_isr": pt, "r_isr": r}, bins=(pt_edges, r_edges), profile_bins=pt_edges)
+        pt_edges, r_edges = np.array([0.0, 100.0, 250.0, 700.0]), np.array([0.7, 0.8, 0.9])
+        figure = self.assert_draws(
+            diag.isr_plateau, {"pt_isr": pt, "r_isr": r}, bins=(pt_edges, r_edges), profile_bins=pt_edges
+        )
         heatmap = _layers(figure, "heatmap")[0]["values"]
-        np.testing.assert_array_equal(np.nan_to_num(np.array(heatmap, float)), np.histogram2d(pt, r, (pt_edges, r_edges))[0].T)
-        # The medians come from all events of a column, also from those outside the visible R_ISR range.
-        medians = [np.median(r[(pt >= lo) & (pt < hi)]) for lo, hi in zip(pt_edges, pt_edges[1:])]
-        np.testing.assert_allclose(_layers(figure, "curve", label="Bin median")[0]["y"], medians)
+        counts, *_ = np.histogram2d(pt, r, (pt_edges, r_edges))
+        np.testing.assert_array_equal(np.nan_to_num(np.array(heatmap, float)), counts.T)
+        # The profile uses all events of a column, also those outside the visible R_ISR range.
+        columns = [r[(pt >= lo) & (pt < hi)] for lo, hi in zip(pt_edges, pt_edges[1:])]
+        band = _layers(figure, "band", label="IQR")[0]
+        np.testing.assert_allclose(band["y_lo"], [np.percentile(column, 25.0) for column in columns])
+        np.testing.assert_allclose(band["y_hi"], [np.percentile(column, 75.0) for column in columns])
+        np.testing.assert_allclose(
+            _layers(figure, "curve", label="Bin median")[0]["y"], [np.median(column) for column in columns]
+        )
 
     def test_resolution_profile_bands(self) -> None:
         rng = np.random.default_rng(14)
@@ -635,6 +646,8 @@ class DrawnValueTests(_FigureTestCase):
         for key, percentile in (("y_lo", 15.865525393145708), ("y_hi", 84.1344746068543)):
             np.testing.assert_allclose(band[key], [np.percentile(column, percentile) for column in columns])
         np.testing.assert_allclose(_layers(figure, "curve")[0]["y"], [np.median(column) for column in columns])
+        y_lo, y_hi = figure.to_dict()["panels"][0]["y_axis"]["range"]
+        self.assertTrue(y_lo < min(band["y_lo"]) and max(band["y_hi"]) < y_hi)
         self.assertIn("Dropped truth=0: 2", _texts(figure))
         self.assertIn(f"x Underflow: {np.sum(x < 0.5)}, Overflow: {np.sum(x > 3.0)}", _texts(figure))
 
@@ -665,24 +678,29 @@ class DrawnValueTests(_FigureTestCase):
         drawn = [layer["values"] for layer in _layers(figure, "hist") if layer["draw"] == "step"]
         np.testing.assert_allclose(drawn, counts)
         ratio = _layers(figure, "curve", panel=1)[0]
-        points = [point for segment in ratio.get("segments", [zip(ratio.get("x", ()), ratio.get("y", ()))]) for point in segment]
+        segments = ratio["segments"] if "segments" in ratio else [zip(ratio["x"], ratio["y"])]
+        points = [point for segment in segments for point in segment]
         self.assertAlmostEqual(min(x for x, _ in points), 0.2)
         np.testing.assert_allclose([y for _, y in points][::2], counts[1][1:] / counts[0][1:])
 
     def test_event_order_and_invalid_events_do_not_matter(self) -> None:
         rng = np.random.default_rng(17)
         n = 200
-        names = ("pt_isr", "r_isr", "m_perp", "gamma_t", "cos_cm", "cos_s", "dphi_cm_i", "m_x2a", "m_x2b")
-        result = {name: rng.random(n) + 0.1 for name in names}
+        result = {name: rng.random(n) + 0.1 for name in DegenerateInputTests.FIELDS}
         order = rng.permutation(n + 50)
-        dirty = {name: np.append(column, rng.choice([NAN, INF, -1e300, 0.0], 50))[order] for name, column in result.items()}
+        garbage = rng.choice([NAN, INF, -1e300, 0.0], 50)
+        dirty = {name: np.append(column, garbage)[order] for name, column in result.items()}
         dirty["valid"] = (np.arange(n + 50) < n)[order]
         for builder in (diag.isr_plateau, diag.overview):
             self.assert_same_figure(self.assert_draws(builder, result), self.assert_draws(builder, dirty))
         x, passed = result["pt_isr"], result["r_isr"] > 0.5
-        order = rng.permutation(n)
-        self.assert_same_figure(diag.combinatoric_efficiency(passed, x), diag.combinatoric_efficiency(passed[order], x[order]))
-        self.assert_same_figure(diag.resolution_profile(passed + x, x, x=x), diag.resolution_profile((passed + x)[order], x[order], x=x[order]))
+        reco, order = passed + x, rng.permutation(n)
+        self.assert_same_figure(
+            diag.combinatoric_efficiency(passed, x), diag.combinatoric_efficiency(passed[order], x[order])
+        )
+        self.assert_same_figure(
+            diag.resolution_profile(reco, x, x=x), diag.resolution_profile(reco[order], x[order], x=x[order])
+        )
 
 
 @unittest.skipIf(hep_fig is None, "hep-fig is not installed")
@@ -690,8 +708,9 @@ class TreeTopologyTests(_FigureTestCase):
     @staticmethod
     def _topology(children, *, kinds=None, groups=(), jigsaws=(), **extra):
         """Topology mapping from ``{frame: [children]}``; names are ``F<id>``."""
+        kinds = kinds or {}
         frames = [
-            {"id": i, "name": f"F{i}", "kind": (kinds or {}).get(i, "Decay"), "children": below, "group": None, "min_mass": 0.0}
+            {"id": i, "name": f"F{i}", "kind": kinds.get(i, "Decay"), "children": below, "group": None, "min_mass": 0.0}
             for i, below in children.items()
         ]
         for group in groups:
@@ -721,7 +740,8 @@ class TreeTopologyTests(_FigureTestCase):
         trees += [self._random_tree(rng, int(rng.integers(2, 45))) for _ in range(40)]
         for children in trees:
             leaves = [i for i, below in children.items() if not below]
-            group = {"id": 0, "name": "G", "kind": "Combinatoric", "frames": leaves, "constraints": [{"min_elements": 1}] * len(leaves)}
+            constraints = [{"min_elements": 1}] * len(leaves)
+            group = {"id": 0, "name": "G", "kind": "Combinatoric", "frames": leaves, "constraints": constraints}
             figure = self.assert_draws(diag.tree_diagram, self._topology(children, groups=[group]))
             for boxes in self._boxes(figure).values():
                 boxes.sort()
@@ -733,20 +753,24 @@ class TreeTopologyTests(_FigureTestCase):
             self.assertEqual(len(_layers(figure, "arrow")), len(children) - 1)
 
     def test_parents_are_centred_above_their_children(self) -> None:
-        figure = self.assert_draws(diag.tree_diagram, self._topology({0: [1, 2], 1: [3, 4, 5], 2: [], 3: [], 4: [], 5: []}))
+        children = {0: [1, 2], 1: [3, 4, 5], 2: [], 3: [], 4: [], 5: []}
+        figure = self.assert_draws(diag.tree_diagram, self._topology(children))
         x = {layer["text"]: layer["x"] for layer in _layers(figure, "annotation")}
         self.assertAlmostEqual(x["#bf{F_{1}}"], x["#bf{F_{4}}"])
         self.assertAlmostEqual(x["#bf{F_{0}}"], 0.5 * (x["#bf{F_{1}}"] + x["#bf{F_{2}}"]))
 
     def test_cyclic_jigsaws_unknown_references_and_options(self) -> None:
+        slots = [[1, 2, 3, 4, 99]] * 3
         jigsaws = [
-            {"id": 0, "name": "A", "kind": "SetMassInv", "group": 0, "child_frames": [[1], [2]], "execute_jigsaws": [1]},
-            {"id": 1, "name": "B", "kind": "MinMassesComb", "group": 7, "child_frames": [[1, 2, 3, 4, 99]] * 3, "execute_jigsaws": [0, 1, 55]},
+            {"id": 0, "name": "A", "kind": "Mass", "group": 0, "child_frames": [[1], [2]], "execute_jigsaws": [1, 3]},
+            {"id": 1, "name": "B", "kind": "Comb", "group": 7, "child_frames": slots, "execute_jigsaws": [0, 1, 3, 9]},
             {"id": 2, "name": "C" * 60, "kind": "", "transverse": True, "group": None, "child_frames": [[]]},
+            {"id": 3, "name": "Shared", "kind": "SetMassInv", "group": 0},
         ]
+        exactly_two = [{"min_elements": 2, "exclusive": True}]
         groups = [
             {"id": 0, "name": "INV", "kind": "Invisible", "frames": [1, 2], "constraints": []},
-            {"id": 1, "name": "#bf{" + "x" * 50 + "}", "kind": "Combinatoric", "frames": [3, 4], "constraints": [{"min_elements": 2, "exclusive": True}]},
+            {"id": 1, "name": "x" * 50, "kind": "Combinatoric", "frames": [3, 4], "constraints": exactly_two},
             {"id": 2, "name": "EMPTY", "kind": "Combinatoric", "frames": [], "constraints": []},
         ]
         topology = self._topology(
@@ -763,8 +787,11 @@ class TreeTopologyTests(_FigureTestCase):
             notes = "\n".join(block.get("text", "") for block in figure.to_dict()["sidebar"]["blocks"])
             self.assertTrue(_is_balanced(notes))
             self.assertEqual("Other registered: 1" in notes, show["show_jigsaws"])
+            self.assertEqual(notes.count("#rightarrow Shared"), 2 if show["show_jigsaws"] else 0)  # Once per caller.
             self.assertEqual("(empty)" in notes, show["show_groups"])
-            self.assertEqual("(= 2)" in notes and "(m#geq12.5)" in notes, show["show_groups"] and show["show_constraints"])
+            conditions_shown = show["show_groups"] and show["show_constraints"]
+            for condition in ("(= 2)", "(m#geq12.5)", "(m<0)"):
+                self.assertEqual(condition in notes, conditions_shown)
             self.assertEqual("Topology Summary" in notes, not (show["show_groups"] or show["show_jigsaws"]))
 
     def test_malformed_topologies(self) -> None:
