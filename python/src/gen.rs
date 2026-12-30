@@ -5,12 +5,13 @@ use hep_rjr::gen::{
     EventMapping, GenFrameId, GenFrameKind, GenTree, GenTreeBuilder, GeneratedEvent, MappedEvent,
     MomentumSpec, SeededRng,
 };
+use hep_rjr::{FourVector, RjrError};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use crate::convert::{
-    extract_charge, rjr_err_to_py, rjr_value_err, unknown_id_err, PyCharge, PyFourVector, PyVec3,
+    extract_charge, rjr_err_to_py, rjr_value_err, NameOrId, PyCharge, PyFourVector, PyVec3,
 };
 use crate::engine::{PyEventData, PyLabTree, PySolvedTree};
 
@@ -24,6 +25,38 @@ fn gen_frame_kind_str(kind: GenFrameKind) -> &'static str {
         GenFrameKind::InvisibleGen => "InvisibleGen",
         _ => "Unknown",
     }
+}
+
+/// Extracts an `int` generator frame ID or a `str` frame name.
+fn extract_frame_key(obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<NameOrId> {
+    obj.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{arg_name}: expected int generator frame ID or str frame name"
+        ))
+    })
+}
+
+fn resolve_frame_key(
+    key: &NameOrId,
+    by_name: impl FnOnce(&str) -> Option<GenFrameId>,
+) -> PyResult<GenFrameId> {
+    key.resolve("generator frame", GenFrameId, by_name)
+}
+
+/// Iterates over the 2-tuples in argument `arg_name`; `pair` describes one of them in errors.
+fn iter_pairs<'py>(
+    pairs: &Bound<'py, PyAny>,
+    arg_name: &'static str,
+    pair: &'static str,
+) -> PyResult<impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>> {
+    let items = pairs.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!("{arg_name}: expected iterable of {pair} 2-tuples"))
+    })?;
+    Ok(items.enumerate().map(move |(idx, item)| {
+        item?.extract().map_err(|_| {
+            PyTypeError::new_err(format!("{arg_name}[{idx}]: expected {pair} 2-tuple"))
+        })
+    }))
 }
 
 // ============================================================================
@@ -192,75 +225,53 @@ fn extract_momentum_spec(obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<Mom
     if let Ok(spec) = obj.extract::<PyRef<'_, PyMomentumSpec>>() {
         return Ok(spec.inner);
     }
-    if !obj.is_instance_of::<pyo3::types::PyBool>() {
-        if let Ok(v) = obj.extract::<f64>() {
-            return Ok(MomentumSpec::Fixed(v));
+    if !obj.is_instance_of::<PyBool>() {
+        if let Ok(value) = obj.extract::<f64>() {
+            return Ok(MomentumSpec::Fixed(value));
         }
     }
-    if let Ok(tup) = obj.cast::<PyTuple>() {
-        return parse_momentum_spec_seq(&tup.iter().collect::<Vec<_>>(), arg_name);
+    if let Ok(items) = obj.cast::<PyTuple>() {
+        return parse_momentum_spec(&items.iter().collect::<Vec<_>>(), arg_name);
     }
-    if let Ok(lst) = obj.cast::<PyList>() {
-        return parse_momentum_spec_seq(&lst.iter().collect::<Vec<_>>(), arg_name);
+    if let Ok(items) = obj.cast::<PyList>() {
+        return parse_momentum_spec(&items.iter().collect::<Vec<_>>(), arg_name);
     }
     Err(PyTypeError::new_err(format!(
         "{arg_name}: expected MomentumSpec, float, or ('fixed'|'exponential'|'uniform'|'gaussian', ...)"
     )))
 }
 
-fn parse_momentum_spec_seq(items: &[Bound<'_, PyAny>], arg_name: &str) -> PyResult<MomentumSpec> {
-    let Some(first) = items.first() else {
-        return Err(rjr_value_err(format!("{arg_name}: empty momentum spec")));
+/// Parses `(kind, *parameters)`.
+fn parse_momentum_spec(items: &[Bound<'_, PyAny>], arg_name: &str) -> PyResult<MomentumSpec> {
+    let error = |message: &str| Err(rjr_value_err(format!("{arg_name}: {message}")));
+    let [kind, parameters @ ..] = items else {
+        return error("empty momentum spec");
     };
-    let kind: String = first.extract().map_err(|_| {
+    let kind: String = kind.extract().map_err(|_| {
         PyTypeError::new_err(format!(
             "{arg_name}: tuple spec first element must be distribution name str"
         ))
     })?;
-    match kind.to_ascii_lowercase().as_str() {
-        "fixed" => {
-            if items.len() != 2 {
-                return Err(rjr_value_err(format!(
-                    "{arg_name}: 'fixed' spec requires (kind, value)"
-                )));
-            }
-            Ok(MomentumSpec::Fixed(items[1].extract::<f64>()?))
-        }
-        "exponential" | "exp" => {
-            if items.len() != 2 {
-                return Err(rjr_value_err(format!(
-                    "{arg_name}: 'exponential' spec requires (kind, mean)"
-                )));
-            }
-            Ok(MomentumSpec::Exponential {
-                mean: items[1].extract::<f64>()?,
-            })
-        }
-        "uniform" => {
-            if items.len() != 3 {
-                return Err(rjr_value_err(format!(
-                    "{arg_name}: 'uniform' spec requires (kind, min, max)"
-                )));
-            }
-            Ok(MomentumSpec::Uniform {
-                min: items[1].extract::<f64>()?,
-                max: items[2].extract::<f64>()?,
-            })
-        }
-        "gaussian" | "normal" => {
-            if items.len() != 3 {
-                return Err(rjr_value_err(format!(
-                    "{arg_name}: 'gaussian' spec requires (kind, mean, sigma)"
-                )));
-            }
-            Ok(MomentumSpec::Gaussian {
-                mean: items[1].extract::<f64>()?,
-                sigma: items[2].extract::<f64>()?,
-            })
-        }
-        other => Err(rjr_value_err(format!(
-            "{arg_name}: unknown MomentumSpec kind {other:?}; expected 'fixed', 'exponential', 'uniform', or 'gaussian'"
-        ))),
+    match (kind.to_ascii_lowercase().as_str(), parameters) {
+        ("fixed", [value]) => Ok(MomentumSpec::Fixed(value.extract()?)),
+        ("fixed", _) => error("'fixed' spec requires (kind, value)"),
+        ("exponential" | "exp", [mean]) => Ok(MomentumSpec::Exponential {
+            mean: mean.extract()?,
+        }),
+        ("exponential" | "exp", _) => error("'exponential' spec requires (kind, mean)"),
+        ("uniform", [min, max]) => Ok(MomentumSpec::Uniform {
+            min: min.extract()?,
+            max: max.extract()?,
+        }),
+        ("uniform", _) => error("'uniform' spec requires (kind, min, max)"),
+        ("gaussian" | "normal", [mean, sigma]) => Ok(MomentumSpec::Gaussian {
+            mean: mean.extract()?,
+            sigma: sigma.extract()?,
+        }),
+        ("gaussian" | "normal", _) => error("'gaussian' spec requires (kind, mean, sigma)"),
+        (other, _) => error(&format!(
+            "unknown MomentumSpec kind {other:?}; expected 'fixed', 'exponential', 'uniform', or 'gaussian'"
+        )),
     }
 }
 
@@ -272,32 +283,51 @@ fn parse_momentum_spec_seq(items: &[Bound<'_, PyAny>], arg_name: &str) -> PyResu
 /// generator decay tree (`GenTree`).
 #[pyclass(module = "hep_rjr.gen", name = "GenTreeBuilder")]
 pub struct PyGenTreeBuilder {
+    /// `None` once built.
     inner: Option<GenTreeBuilder>,
-    frame_names: Vec<(String, GenFrameId)>,
+    /// Frame names, indexed by frame ID.
+    frame_names: Vec<String>,
 }
 
 impl PyGenTreeBuilder {
     fn builder_mut(&mut self) -> PyResult<&mut GenTreeBuilder> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| rjr_value_err("GenTreeBuilder has already been built"))
+        self.inner.as_mut().ok_or_else(already_built)
     }
 
     fn resolve_frame(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<GenFrameId> {
-        if let Ok(name) = obj.extract::<String>() {
+        resolve_frame_key(&extract_frame_key(obj, arg_name)?, |name| {
             self.frame_names
                 .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, id)| *id)
-                .ok_or_else(|| unknown_id_err(format!("unknown generator frame name {name:?}")))
-        } else if let Ok(id) = obj.extract::<usize>() {
-            Ok(GenFrameId(id))
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int generator frame ID or str frame name"
-            )))
-        }
+                .position(|n| n == name)
+                .map(GenFrameId)
+        })
     }
+
+    /// Adds a frame below `parent` and returns its ID.
+    fn add_frame(
+        &mut self,
+        name: String,
+        parent: &Bound<'_, PyAny>,
+        add: impl FnOnce(&mut GenTreeBuilder, String, GenFrameId) -> Result<GenFrameId, RjrError>,
+    ) -> PyResult<usize> {
+        let parent = self.resolve_frame(parent, "parent")?;
+        let frame = add(self.builder_mut()?, name.clone(), parent).map_err(rjr_err_to_py)?;
+        self.frame_names.push(name);
+        Ok(frame.0)
+    }
+
+    /// Applies a setter and returns the Python builder for chaining.
+    fn configure<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        set: impl FnOnce(&mut GenTreeBuilder) -> Result<&mut GenTreeBuilder, RjrError>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        set(slf.builder_mut()?).map_err(rjr_err_to_py)?;
+        Ok(slf)
+    }
+}
+
+fn already_built() -> PyErr {
+    rjr_value_err("GenTreeBuilder has already been built")
 }
 
 #[pymethods]
@@ -309,19 +339,16 @@ impl PyGenTreeBuilder {
             Some(s) => GenTreeBuilder::new_pp(lab_name, s),
             None => GenTreeBuilder::new(lab_name),
         };
-        let lab_id = builder.lab_frame();
         Self {
             inner: Some(builder),
-            frame_names: vec![(lab_name.to_owned(), lab_id)],
+            frame_names: vec![lab_name.to_owned()],
         }
     }
 
     #[getter]
     fn lab_frame(&self) -> PyResult<usize> {
-        self.inner
-            .as_ref()
-            .map(|b| b.lab_frame().0)
-            .ok_or_else(|| rjr_value_err("GenTreeBuilder has already been built"))
+        let builder = self.inner.as_ref().ok_or_else(already_built)?;
+        Ok(builder.lab_frame().0)
     }
 
     fn add_decay_frame(
@@ -330,13 +357,9 @@ impl PyGenTreeBuilder {
         parent: &Bound<'_, PyAny>,
         mass: f64,
     ) -> PyResult<usize> {
-        let pid = self.resolve_frame(parent, "parent")?;
-        let id = self
-            .builder_mut()?
-            .add_decay_frame(name.clone(), pid, mass)
-            .map_err(rjr_err_to_py)?;
-        self.frame_names.push((name, id));
-        Ok(id.0)
+        self.add_frame(name, parent, |builder, name, parent| {
+            builder.add_decay_frame(name, parent, mass)
+        })
     }
 
     fn add_resonance_frame(
@@ -346,27 +369,22 @@ impl PyGenTreeBuilder {
         pole_mass: f64,
         width: f64,
     ) -> PyResult<usize> {
-        let pid = self.resolve_frame(parent, "parent")?;
-        let id = self
-            .builder_mut()?
-            .add_resonance_frame(name.clone(), pid, pole_mass, width)
-            .map_err(rjr_err_to_py)?;
-        self.frame_names.push((name, id));
-        Ok(id.0)
+        self.add_frame(name, parent, |builder, name, parent| {
+            builder.add_resonance_frame(name, parent, pole_mass, width)
+        })
     }
 
     #[pyo3(signature = (frame, min, max = f64::INFINITY))]
     fn set_resonance_mass_range<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         frame: &Bound<'_, PyAny>,
         min: f64,
         max: f64,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let fid = slf.resolve_frame(frame, "frame")?;
-        slf.builder_mut()?
-            .set_resonance_mass_range(fid, min, max)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let frame = slf.resolve_frame(frame, "frame")?;
+        Self::configure(slf, |builder| {
+            builder.set_resonance_mass_range(frame, min, max)
+        })
     }
 
     #[pyo3(signature = (name, parent, mass = 0.0))]
@@ -376,13 +394,9 @@ impl PyGenTreeBuilder {
         parent: &Bound<'_, PyAny>,
         mass: f64,
     ) -> PyResult<usize> {
-        let pid = self.resolve_frame(parent, "parent")?;
-        let id = self
-            .builder_mut()?
-            .add_visible_frame(name.clone(), pid, mass)
-            .map_err(rjr_err_to_py)?;
-        self.frame_names.push((name, id));
-        Ok(id.0)
+        self.add_frame(name, parent, |builder, name, parent| {
+            builder.add_visible_frame(name, parent, mass)
+        })
     }
 
     #[pyo3(signature = (name, parent, mass = 0.0))]
@@ -392,130 +406,99 @@ impl PyGenTreeBuilder {
         parent: &Bound<'_, PyAny>,
         mass: f64,
     ) -> PyResult<usize> {
-        let pid = self.resolve_frame(parent, "parent")?;
-        let id = self
-            .builder_mut()?
-            .add_invisible_frame(name.clone(), pid, mass)
-            .map_err(rjr_err_to_py)?;
-        self.frame_names.push((name, id));
-        Ok(id.0)
+        self.add_frame(name, parent, |builder, name, parent| {
+            builder.add_invisible_frame(name, parent, mass)
+        })
     }
 
     fn set_visible_charge<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         frame: &Bound<'_, PyAny>,
         charge: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let fid = slf.resolve_frame(frame, "frame")?;
-        let q = extract_charge(charge, "charge")?;
-        slf.builder_mut()?
-            .set_visible_charge(fid, q)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let frame = slf.resolve_frame(frame, "frame")?;
+        let charge = extract_charge(charge, "charge")?;
+        Self::configure(slf, |builder| builder.set_visible_charge(frame, charge))
     }
 
     fn set_visible_tags<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         frame: &Bound<'_, PyAny>,
         tags: u64,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let fid = slf.resolve_frame(frame, "frame")?;
-        slf.builder_mut()?
-            .set_visible_tags(fid, tags)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let frame = slf.resolve_frame(frame, "frame")?;
+        Self::configure(slf, |builder| builder.set_visible_tags(frame, tags))
     }
 
     fn set_lab_pt<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?.set_lab_pt(ms).map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_lab_pt(spec))
     }
 
     fn set_lab_pz<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?.set_lab_pz(ms).map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_lab_pz(spec))
     }
 
     fn set_lab_phi<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         phi: Option<f64>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.builder_mut()?.set_lab_phi(phi).map_err(rjr_err_to_py)?;
-        Ok(slf)
+        Self::configure(slf, |builder| builder.set_lab_phi(phi))
     }
 
     fn set_pp_rapidity<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?
-            .set_pp_rapidity(ms)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_pp_rapidity(spec))
     }
 
     fn set_pp_feynman_x<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?
-            .set_pp_feynman_x(ms)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_pp_feynman_x(spec))
     }
 
     fn set_pp_invariant_mass<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?
-            .set_pp_invariant_mass(ms)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_pp_invariant_mass(spec))
     }
 
     fn set_decay_cos_theta<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         frame: &Bound<'_, PyAny>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let fid = slf.resolve_frame(frame, "frame")?;
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?
-            .set_decay_cos_theta(fid, ms)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let frame = slf.resolve_frame(frame, "frame")?;
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_decay_cos_theta(frame, spec))
     }
 
     fn set_decay_phi<'py>(
-        mut slf: PyRefMut<'py, Self>,
+        slf: PyRefMut<'py, Self>,
         frame: &Bound<'_, PyAny>,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let fid = slf.resolve_frame(frame, "frame")?;
-        let ms = extract_momentum_spec(spec, "spec")?;
-        slf.builder_mut()?
-            .set_decay_phi(fid, ms)
-            .map_err(rjr_err_to_py)?;
-        Ok(slf)
+        let frame = slf.resolve_frame(frame, "frame")?;
+        let spec = extract_momentum_spec(spec, "spec")?;
+        Self::configure(slf, |builder| builder.set_decay_phi(frame, spec))
     }
 
     fn build(&mut self) -> PyResult<PyGenTree> {
-        let builder = self
-            .inner
-            .take()
-            .ok_or_else(|| rjr_value_err("GenTreeBuilder has already been built"))?;
+        let builder = self.inner.take().ok_or_else(already_built)?;
         let tree = builder.build().map_err(rjr_err_to_py)?;
         Ok(PyGenTree {
             inner: Arc::new(tree),
@@ -542,22 +525,10 @@ pub struct PyGenTree {
 }
 
 impl PyGenTree {
-    pub(crate) fn resolve_frame(
-        &self,
-        obj: &Bound<'_, PyAny>,
-        arg_name: &str,
-    ) -> PyResult<GenFrameId> {
-        if let Ok(name) = obj.extract::<String>() {
-            self.inner
-                .frame_by_name(&name)
-                .ok_or_else(|| unknown_id_err(format!("unknown generator frame name {name:?}")))
-        } else if let Ok(id) = obj.extract::<usize>() {
-            Ok(GenFrameId(id))
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int generator frame ID or str frame name"
-            )))
-        }
+    fn resolve_frame(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<GenFrameId> {
+        resolve_frame_key(&extract_frame_key(obj, arg_name)?, |name| {
+            self.inner.frame_by_name(name)
+        })
     }
 }
 
@@ -606,7 +577,7 @@ impl PyGenTree {
         d.set_item("pole_mass", info.pole_mass())?;
         d.set_item("width", info.width())?;
         d.set_item("mass_range", info.mass_range())?;
-        d.set_item("charge", Py::new(py, PyCharge::from(info.charge()))?)?;
+        d.set_item("charge", PyCharge::from(info.charge()))?;
         d.set_item("tags", info.tags())?;
         Ok(d)
     }
@@ -659,13 +630,11 @@ impl PyGenTree {
         })
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let json = self.to_json(false)?;
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, (String,))> {
         let unpickle = py
             .import("hep_rjr._hep_rjr")?
             .getattr("_unpickle_gen_tree")?;
-        let args = PyTuple::new(py, [json])?;
-        PyTuple::new(py, [unpickle.into_any(), args.into_any()])
+        Ok((unpickle.unbind(), (self.to_json(false)?,)))
     }
 
     fn __repr__(&self) -> String {
@@ -688,50 +657,11 @@ fn _unpickle_gen_tree(json_str: &str) -> PyResult<PyGenTree> {
 // EventMapping
 // ============================================================================
 
-#[derive(Debug, Clone)]
-enum PyGenFrameKey {
-    Id(GenFrameId),
-    Name(String),
-}
-
-impl PyGenFrameKey {
-    fn extract(
-        obj: &Bound<'_, PyAny>,
-        gen_tree: Option<&GenTree>,
-        arg_name: &str,
-    ) -> PyResult<Self> {
-        if let Ok(name) = obj.extract::<String>() {
-            if let Some(gt) = gen_tree {
-                let fid = gt.frame_by_name(&name).ok_or_else(|| {
-                    unknown_id_err(format!("unknown generator frame name {name:?}"))
-                })?;
-                Ok(Self::Id(fid))
-            } else {
-                Ok(Self::Name(name))
-            }
-        } else if let Ok(id) = obj.extract::<usize>() {
-            Ok(Self::Id(GenFrameId(id)))
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int generator frame ID or str frame name"
-            )))
-        }
-    }
-
-    fn resolve_event(&self, ev: &GeneratedEvent) -> PyResult<GenFrameId> {
-        match self {
-            Self::Id(id) => Ok(*id),
-            Self::Name(name) => ev
-                .frame_by_name(name)
-                .ok_or_else(|| unknown_id_err(format!("unknown generator frame name {name:?}"))),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct PyCombMapSpec {
+/// Generator frame -> reconstruction frame entries of one combinatoric group.
+#[derive(Debug)]
+struct CombinatoricMap {
     group: GroupId,
-    entries: Vec<(PyGenFrameKey, FrameId)>,
+    entries: Vec<(NameOrId, FrameId)>,
     sort_by_pt: bool,
 }
 
@@ -745,14 +675,23 @@ struct PyCombMapSpec {
 pub struct PyEventMapping {
     gen_tree: Option<Arc<GenTree>>,
     reco_tree: Option<Py<PyLabTree>>,
-    visible_maps: Vec<(PyGenFrameKey, FrameId)>,
-    combinatoric_maps: Vec<PyCombMapSpec>,
-    invisible_maps: Vec<(GroupId, Vec<PyGenFrameKey>)>,
+    // Without a `gen_tree`, generator frame names are looked up in each generated event.
+    visible_maps: Vec<(NameOrId, FrameId)>,
+    combinatoric_maps: Vec<CombinatoricMap>,
+    invisible_maps: Vec<(GroupId, Vec<NameOrId>)>,
 }
 
 impl PyEventMapping {
-    fn resolve_gen_key(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<PyGenFrameKey> {
-        PyGenFrameKey::extract(obj, self.gen_tree.as_deref(), arg_name)
+    /// Extracts a generator frame, already resolved to its ID if there is a `gen_tree`.
+    fn gen_frame_key(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<NameOrId> {
+        let key = extract_frame_key(obj, arg_name)?;
+        match &self.gen_tree {
+            Some(tree) => {
+                let frame = resolve_frame_key(&key, |name| tree.frame_by_name(name))?;
+                Ok(NameOrId::Id(frame.0))
+            }
+            None => Ok(key),
+        }
     }
 
     fn resolve_reco_frame(
@@ -761,19 +700,9 @@ impl PyEventMapping {
         obj: &Bound<'_, PyAny>,
         arg_name: &str,
     ) -> PyResult<FrameId> {
-        if let Some(rt) = &self.reco_tree {
-            return rt.bind(py).borrow().resolve_frame(obj, arg_name);
-        }
-        if let Ok(id) = obj.extract::<usize>() {
-            Ok(FrameId(id))
-        } else if obj.extract::<String>().is_ok() {
-            Err(rjr_value_err(format!(
-                "{arg_name}: str reconstruction frame name requires passing reco_tree=... to EventMapping(...), or pass an int FrameId"
-            )))
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int FrameId or str frame name"
-            )))
+        match &self.reco_tree {
+            Some(tree) => tree.bind(py).borrow().resolve_frame(obj, arg_name),
+            None => extract_reco_id(obj, arg_name, "frame", "FrameId").map(FrameId),
         }
     }
 
@@ -783,42 +712,63 @@ impl PyEventMapping {
         obj: &Bound<'_, PyAny>,
         arg_name: &str,
     ) -> PyResult<GroupId> {
-        if let Some(rt) = &self.reco_tree {
-            return rt.bind(py).borrow().resolve_group(obj, arg_name);
-        }
-        if let Ok(id) = obj.extract::<usize>() {
-            Ok(GroupId(id))
-        } else if obj.extract::<String>().is_ok() {
-            Err(rjr_value_err(format!(
-                "{arg_name}: str reconstruction group name requires passing reco_tree=... to EventMapping(...), or pass an int GroupId"
-            )))
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int GroupId or str group name"
-            )))
+        match &self.reco_tree {
+            Some(tree) => tree.bind(py).borrow().resolve_group(obj, arg_name),
+            None => extract_reco_id(obj, arg_name, "group", "GroupId").map(GroupId),
         }
     }
 
-    fn to_rust_for_event(&self, ev: &GeneratedEvent) -> PyResult<EventMapping> {
-        let mut out = EventMapping::new();
-        for (gk, rf) in &self.visible_maps {
-            out.map_visible(gk.resolve_event(ev)?, *rf);
+    /// Returns the map of a combinatoric group, creating an empty one if needed.
+    fn combinatoric_map(&mut self, group: GroupId) -> &mut CombinatoricMap {
+        let index = self.combinatoric_maps.iter().position(|m| m.group == group);
+        let index = index.unwrap_or_else(|| {
+            self.combinatoric_maps.push(CombinatoricMap {
+                group,
+                entries: Vec::new(),
+                sort_by_pt: false,
+            });
+            self.combinatoric_maps.len() - 1
+        });
+        &mut self.combinatoric_maps[index]
+    }
+
+    fn resolve_for_event(&self, event: &GeneratedEvent) -> PyResult<EventMapping> {
+        let gen_frame = |key| resolve_frame_key(key, |name| event.frame_by_name(name));
+        let mut mapping = EventMapping::new();
+        for (key, reco_frame) in &self.visible_maps {
+            mapping.map_visible(gen_frame(key)?, *reco_frame);
         }
-        for spec in &self.combinatoric_maps {
-            let mut entries = Vec::with_capacity(spec.entries.len());
-            for (gk, rf) in &spec.entries {
-                entries.push((gk.resolve_event(ev)?, *rf));
-            }
-            out.map_combinatoric(spec.group, &entries, spec.sort_by_pt);
+        for map in &self.combinatoric_maps {
+            let entries = map
+                .entries
+                .iter()
+                .map(|(key, reco_frame)| Ok((gen_frame(key)?, *reco_frame)))
+                .collect::<PyResult<Vec<_>>>()?;
+            mapping.map_combinatoric(map.group, &entries, map.sort_by_pt);
         }
-        for (grp, gks) in &self.invisible_maps {
-            let mut gids = Vec::with_capacity(gks.len());
-            for gk in gks {
-                gids.push(gk.resolve_event(ev)?);
-            }
-            out.map_invisible(*grp, &gids);
+        for (group, keys) in &self.invisible_maps {
+            let gen_frames = keys.iter().map(gen_frame).collect::<PyResult<Vec<_>>>()?;
+            mapping.map_invisible(*group, &gen_frames);
         }
-        Ok(out)
+        Ok(mapping)
+    }
+}
+
+/// Extracts an `int` reconstruction frame or group ID when no tree is available to look up names.
+fn extract_reco_id(
+    obj: &Bound<'_, PyAny>,
+    arg_name: &str,
+    kind: &str,
+    id_type: &str,
+) -> PyResult<usize> {
+    match obj.extract() {
+        Ok(NameOrId::Id(id)) => Ok(id),
+        Ok(NameOrId::Name(_)) => Err(rjr_value_err(format!(
+            "{arg_name}: str reconstruction {kind} name requires passing reco_tree=... to EventMapping(...), or pass an int {id_type}"
+        ))),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "{arg_name}: expected int {id_type} or str {kind} name"
+        ))),
     }
 }
 
@@ -842,12 +792,11 @@ impl PyEventMapping {
         gen_frame: &Bound<'_, PyAny>,
         reco_frame: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let gk = slf.resolve_gen_key(gen_frame, "gen_frame")?;
-        let rf = slf.resolve_reco_frame(py, reco_frame, "reco_frame")?;
-        if let Some(entry) = slf.visible_maps.iter_mut().find(|(_, r)| *r == rf) {
-            entry.0 = gk;
-        } else {
-            slf.visible_maps.push((gk, rf));
+        let gen_key = slf.gen_frame_key(gen_frame, "gen_frame")?;
+        let reco_frame = slf.resolve_reco_frame(py, reco_frame, "reco_frame")?;
+        match slf.visible_maps.iter_mut().find(|(_, r)| *r == reco_frame) {
+            Some((existing_key, _)) => *existing_key = gen_key,
+            None => slf.visible_maps.push((gen_key, reco_frame)),
         }
         Ok(slf)
     }
@@ -860,37 +809,20 @@ impl PyEventMapping {
         entries: &Bound<'_, PyAny>,
         sort_by_pt: bool,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let gid = slf.resolve_reco_group(py, group, "group")?;
-        let mut parsed = Vec::new();
-        for (idx, item) in entries
-            .try_iter()
-            .map_err(|_| {
-                PyTypeError::new_err(
-                    "entries: expected iterable of (gen_frame, reco_frame) 2-tuples",
-                )
-            })?
+        let group = slf.resolve_reco_group(py, group, "group")?;
+        let entries = iter_pairs(entries, "entries", "(gen_frame, reco_frame)")?
             .enumerate()
-        {
-            let item = item?;
-            let pair: (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "entries[{idx}]: expected (gen_frame, reco_frame) 2-tuple"
-                ))
-            })?;
-            let gk = slf.resolve_gen_key(&pair.0, &format!("entries[{idx}][0]"))?;
-            let rf = slf.resolve_reco_frame(py, &pair.1, &format!("entries[{idx}][1]"))?;
-            parsed.push((gk, rf));
-        }
-        if let Some(existing) = slf.combinatoric_maps.iter_mut().find(|m| m.group == gid) {
-            existing.entries = parsed;
-            existing.sort_by_pt = sort_by_pt;
-        } else {
-            slf.combinatoric_maps.push(PyCombMapSpec {
-                group: gid,
-                entries: parsed,
-                sort_by_pt,
-            });
-        }
+            .map(|(idx, pair)| {
+                let (gen_frame, reco_frame) = pair?;
+                let gen_key = slf.gen_frame_key(&gen_frame, &format!("entries[{idx}][0]"))?;
+                let reco_frame =
+                    slf.resolve_reco_frame(py, &reco_frame, &format!("entries[{idx}][1]"))?;
+                Ok((gen_key, reco_frame))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let map = slf.combinatoric_map(group);
+        map.entries = entries;
+        map.sort_by_pt = sort_by_pt;
         Ok(slf)
     }
 
@@ -901,18 +833,12 @@ impl PyEventMapping {
         gen_frame: &Bound<'_, PyAny>,
         reco_frame: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let gid = slf.resolve_reco_group(py, group, "group")?;
-        let gk = slf.resolve_gen_key(gen_frame, "gen_frame")?;
-        let rf = slf.resolve_reco_frame(py, reco_frame, "reco_frame")?;
-        if let Some(existing) = slf.combinatoric_maps.iter_mut().find(|m| m.group == gid) {
-            existing.entries.push((gk, rf));
-        } else {
-            slf.combinatoric_maps.push(PyCombMapSpec {
-                group: gid,
-                entries: vec![(gk, rf)],
-                sort_by_pt: false,
-            });
-        }
+        let group = slf.resolve_reco_group(py, group, "group")?;
+        let gen_key = slf.gen_frame_key(gen_frame, "gen_frame")?;
+        let reco_frame = slf.resolve_reco_frame(py, reco_frame, "reco_frame")?;
+        slf.combinatoric_map(group)
+            .entries
+            .push((gen_key, reco_frame));
         Ok(slf)
     }
 
@@ -922,16 +848,8 @@ impl PyEventMapping {
         group: &Bound<'_, PyAny>,
         sort_by_pt: bool,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let gid = slf.resolve_reco_group(py, group, "group")?;
-        if let Some(existing) = slf.combinatoric_maps.iter_mut().find(|m| m.group == gid) {
-            existing.sort_by_pt = sort_by_pt;
-        } else {
-            slf.combinatoric_maps.push(PyCombMapSpec {
-                group: gid,
-                entries: Vec::new(),
-                sort_by_pt,
-            });
-        }
+        let group = slf.resolve_reco_group(py, group, "group")?;
+        slf.combinatoric_map(group).sort_by_pt = sort_by_pt;
         Ok(slf)
     }
 
@@ -941,22 +859,18 @@ impl PyEventMapping {
         group: &Bound<'_, PyAny>,
         gen_frames: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let gid = slf.resolve_reco_group(py, group, "group")?;
-        let mut gks = Vec::new();
-        for (idx, item) in gen_frames
+        let group = slf.resolve_reco_group(py, group, "group")?;
+        let gen_keys = gen_frames
             .try_iter()
             .map_err(|_| {
                 PyTypeError::new_err("gen_frames: expected iterable of gen frame IDs or names")
             })?
             .enumerate()
-        {
-            let item = item?;
-            gks.push(slf.resolve_gen_key(&item, &format!("gen_frames[{idx}]"))?);
-        }
-        if let Some(existing) = slf.invisible_maps.iter_mut().find(|(g, _)| *g == gid) {
-            existing.1 = gks;
-        } else {
-            slf.invisible_maps.push((gid, gks));
+            .map(|(idx, item)| slf.gen_frame_key(&item?, &format!("gen_frames[{idx}]")))
+            .collect::<PyResult<Vec<_>>>()?;
+        match slf.invisible_maps.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, existing_keys)) => *existing_keys = gen_keys,
+            None => slf.invisible_maps.push((group, gen_keys)),
         }
         Ok(slf)
     }
@@ -984,18 +898,27 @@ pub struct PyGeneratedEvent {
 
 impl PyGeneratedEvent {
     fn resolve_frame(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<GenFrameId> {
-        if let Ok(name) = obj.extract::<String>() {
-            self.inner
-                .frame_by_name(&name)
-                .ok_or_else(|| unknown_id_err(format!("unknown generator frame name {name:?}")))
-        } else if let Ok(id) = obj.extract::<usize>() {
-            Ok(GenFrameId(id))
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int generator frame ID or str frame name"
-            )))
-        }
+        resolve_frame_key(&extract_frame_key(obj, arg_name)?, |name| {
+            self.inner.frame_by_name(name)
+        })
     }
+
+    /// Evaluates a quantity of one frame.
+    fn eval<T>(
+        &self,
+        quantity: impl Fn(&GeneratedEvent, GenFrameId) -> Result<T, RjrError>,
+        frame: &Bound<'_, PyAny>,
+    ) -> PyResult<T> {
+        let frame = self.resolve_frame(frame, "frame")?;
+        quantity(&self.inner, frame).map_err(rjr_err_to_py)
+    }
+}
+
+fn four_vectors_by_frame(vectors: Vec<(GenFrameId, FourVector)>) -> Vec<(usize, PyFourVector)> {
+    vectors
+        .into_iter()
+        .map(|(id, p)| (id.0, p.into()))
+        .collect()
 }
 
 #[pymethods]
@@ -1030,11 +953,8 @@ impl PyGeneratedEvent {
     }
 
     fn four_vector(&self, frame: &Bound<'_, PyAny>) -> PyResult<PyFourVector> {
-        let fid = self.resolve_frame(frame, "frame")?;
-        self.inner
-            .four_vector(fid)
+        self.eval(GeneratedEvent::four_vector, frame)
             .map(PyFourVector::from)
-            .map_err(rjr_err_to_py)
     }
 
     fn four_vector_in(
@@ -1042,30 +962,24 @@ impl PyGeneratedEvent {
         frame: &Bound<'_, PyAny>,
         ref_frame: &Bound<'_, PyAny>,
     ) -> PyResult<PyFourVector> {
-        let fid = self.resolve_frame(frame, "frame")?;
-        let rid = self.resolve_frame(ref_frame, "ref_frame")?;
+        let frame = self.resolve_frame(frame, "frame")?;
+        let ref_frame = self.resolve_frame(ref_frame, "ref_frame")?;
         self.inner
-            .four_vector_in(fid, rid)
+            .four_vector_in(frame, ref_frame)
             .map(PyFourVector::from)
             .map_err(rjr_err_to_py)
     }
 
     fn mass(&self, frame: &Bound<'_, PyAny>) -> PyResult<f64> {
-        let fid = self.resolve_frame(frame, "frame")?;
-        self.inner.mass(fid).map_err(rjr_err_to_py)
+        self.eval(GeneratedEvent::mass, frame)
     }
 
     fn charge(&self, frame: &Bound<'_, PyAny>) -> PyResult<PyCharge> {
-        let fid = self.resolve_frame(frame, "frame")?;
-        self.inner
-            .charge(fid)
-            .map(PyCharge::from)
-            .map_err(rjr_err_to_py)
+        self.eval(GeneratedEvent::charge, frame).map(PyCharge::from)
     }
 
     fn tags(&self, frame: &Bound<'_, PyAny>) -> PyResult<u64> {
-        let fid = self.resolve_frame(frame, "frame")?;
-        self.inner.tags(fid).map_err(rjr_err_to_py)
+        self.eval(GeneratedEvent::tags, frame)
     }
 
     fn met(&self) -> PyVec3 {
@@ -1077,29 +991,20 @@ impl PyGeneratedEvent {
     }
 
     fn visible_four_vectors(&self) -> Vec<(usize, PyFourVector)> {
-        self.inner
-            .visible_four_vectors()
-            .into_iter()
-            .map(|(id, p)| (id.0, PyFourVector::from(p)))
-            .collect()
+        four_vectors_by_frame(self.inner.visible_four_vectors())
     }
 
     fn invisible_four_vectors(&self) -> Vec<(usize, PyFourVector)> {
-        self.inner
-            .invisible_four_vectors()
-            .into_iter()
-            .map(|(id, p)| (id.0, PyFourVector::from(p)))
-            .collect()
+        four_vectors_by_frame(self.inner.invisible_four_vectors())
     }
 
     fn cos_decay_angle(&self, frame: &Bound<'_, PyAny>) -> PyResult<f64> {
-        let fid = self.resolve_frame(frame, "frame")?;
-        self.inner.cos_decay_angle(fid).map_err(rjr_err_to_py)
+        self.eval(GeneratedEvent::cos_decay_angle, frame)
     }
 
     fn to_event_data(&self, mapping: PyRef<'_, PyEventMapping>) -> PyResult<PyMappedEvent> {
-        let rust_map = mapping.to_rust_for_event(&self.inner)?;
-        let mapped = self.inner.to_event_data(&rust_map).map_err(rjr_err_to_py)?;
+        let mapping = mapping.resolve_for_event(&self.inner)?;
+        let mapped = self.inner.to_event_data(&mapping).map_err(rjr_err_to_py)?;
         Ok(PyMappedEvent { inner: mapped })
     }
 
@@ -1161,24 +1066,16 @@ impl PyMappedEvent {
         swap_pairs: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let gid = solved.resolve_group(group, "group")?;
-        let mut pairs: Vec<(FrameId, FrameId)> = Vec::new();
-        for (idx, item) in swap_pairs
-            .try_iter()
-            .map_err(|_| {
-                PyTypeError::new_err("swap_pairs: expected iterable of (frame_a, frame_b) 2-tuples")
-            })?
+        let pairs = iter_pairs(swap_pairs, "swap_pairs", "(frame_a, frame_b)")?
             .enumerate()
-        {
-            let item = item?;
-            let pair: (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "swap_pairs[{idx}]: expected (frame_a, frame_b) 2-tuple"
+            .map(|(idx, pair)| {
+                let (a, b) = pair?;
+                Ok((
+                    solved.resolve_frame(&a, &format!("swap_pairs[{idx}][0]"))?,
+                    solved.resolve_frame(&b, &format!("swap_pairs[{idx}][1]"))?,
                 ))
-            })?;
-            let fa = solved.resolve_frame(&pair.0, &format!("swap_pairs[{idx}][0]"))?;
-            let fb = solved.resolve_frame(&pair.1, &format!("swap_pairs[{idx}][1]"))?;
-            pairs.push((fa, fb));
-        }
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         self.inner
             .matches_group_up_to_swap(&solved.inner, gid, &pairs)
             .map_err(rjr_err_to_py)
