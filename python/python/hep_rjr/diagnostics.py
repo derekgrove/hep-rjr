@@ -16,7 +16,7 @@ provided.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import itertools
 import math
 import os
@@ -52,8 +52,11 @@ _PALETTE: tuple[str, ...] = (
     "#6CA3A8",
     "#A96B59",
 )
-
 _LINE_STYLES: tuple[str, ...] = ("solid", "dashed", "dashdot", "dotted", "longdash")
+
+# Text-card looks: neutral under/overflow notes and notes that flag a problem.
+_NOTE_STYLE: dict[str, Any] = {"color": "#333333", "border": "#CCCCCC", "rx": 3.0}
+_ALERT_STYLE: dict[str, Any] = {"color": "#8B1A00", "border": "#E2B4AC", "rx": 3.0}
 
 # Canonical parent -> child TLatex labels for ISR recoil trees.
 _CANONICAL_EDGE_LABELS: dict[str, str] = {
@@ -74,7 +77,7 @@ _CANONICAL_EDGE_LABELS: dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
-# Lazy dependency import & common figure helpers
+# Lazy dependency import & figure creation
 # ---------------------------------------------------------------------------
 
 
@@ -131,23 +134,9 @@ def _maybe_save(fig: Any, out: PathLike | None, dpi: float) -> Any:
     return fig
 
 
-def _validate_range(
-    name: str,
-    bounds: tuple[float, float],
-    *,
-    strictly_positive: bool = False,
-) -> tuple[float, float]:
-    """Validate an explicit ``(lo, hi)`` axis range."""
-    if len(bounds) != 2:
-        raise ValueError(f"{name} must be a 2-tuple (lo, hi)")
-    lo, hi = float(bounds[0]), float(bounds[1])
-    if not (math.isfinite(lo) and math.isfinite(hi)):
-        raise ValueError(f"{name} bounds must be finite (got {bounds!r})")
-    if hi <= lo:
-        raise ValueError(f"{name} must satisfy lo < hi (got {bounds!r})")
-    if strictly_positive and lo <= 0.0:
-        raise ValueError(f"{name} must satisfy lo > 0 for log scale (got {bounds!r})")
-    return (lo, hi)
+# ---------------------------------------------------------------------------
+# TLatex labels
+# ---------------------------------------------------------------------------
 
 
 def _strip_dangling_tlatex(prefix: str, next_char: str = "") -> str:
@@ -242,117 +231,93 @@ def _format_frame_tlatex(name: str, *, max_chars: int = 16) -> str:
     return name
 
 
-def _should_use_sidebar_legend(
-    labels: Sequence[str],
-    *,
-    compact: bool = False,
-    max_in_frame: int = 5,
-    max_label_chars: int = 38,
-) -> bool:
-    """Decide whether a standalone figure's legend should move to a right sidebar."""
-    if compact:
-        return False
-    n = len(labels)
-    if n > max_in_frame:
-        return True
-    if n >= 4 and any(len(s) > max_label_chars for s in labels):
-        return True
-    return False
+# ---------------------------------------------------------------------------
+# Optional numbers, axis ranges and bin edges
+# ---------------------------------------------------------------------------
 
 
-def _dynamic_headroom(
-    n_legend_rows: int,
-    *,
-    compact: bool = False,
-    has_left_badge: bool = False,
-) -> float:
-    """Compute a vertical headroom multiplier that keeps histogram peaks below the legend."""
-    rows = max(1, int(n_legend_rows))
-    if compact:
-        base = 1.48 if has_left_badge else 1.34
-        return min(2.65, base + 0.15 * rows)
-    base = 1.24 if has_left_badge else 1.18
-    return min(2.35, base + 0.12 * rows)
+def _finite_or_none(value: Any) -> float | None:
+    """Return an optional number as ``float``, or ``None`` if it is missing or not finite."""
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _validate_range(name: str, bounds: tuple[float, float], *, strictly_positive: bool = False) -> tuple[float, float]:
+    """Validate a ``(lo, hi)`` axis range."""
+    if len(bounds) != 2:
+        raise ValueError(f"{name} must be a 2-tuple (lo, hi)")
+    lo, hi = float(bounds[0]), float(bounds[1])
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError(f"{name} bounds must be finite (got {bounds!r})")
+    if hi <= lo:
+        raise ValueError(f"{name} must satisfy lo < hi (got {bounds!r})")
+    if strictly_positive and lo <= 0.0:
+        raise ValueError(f"{name} must satisfy lo > 0 for log scale (got {bounds!r})")
+    return (lo, hi)
+
+
+def _is_bin_count(obj: Any) -> bool:
+    return isinstance(obj, (int, np.integer)) and not isinstance(obj, bool)
 
 
 def _validate_bin_count(bins: Any, *, name: str = "bins") -> int:
     """Validate a positive integer bin count, rejecting booleans, floats, and non-positives."""
-    if isinstance(bins, bool) or not isinstance(bins, (int, np.integer)):
-        raise ValueError(
-            f"{name} must be a positive int or 1D sequence of bin edges (got {bins!r})"
-        )
-    n_bins = int(bins)
-    if n_bins < 1:
+    if not _is_bin_count(bins):
+        raise ValueError(f"{name} must be a positive int or 1D sequence of bin edges (got {bins!r})")
+    if bins < 1:
         raise ValueError(f"{name} must be >= 1 (got {bins!r})")
-    return n_bins
+    return int(bins)
 
 
 def _is_edge_sequence(obj: Any) -> bool:
     """Return True if *obj* is a non-string 1D sequence / ndarray of bin edges."""
-    if isinstance(obj, (str, bytes, Mapping)):
-        return False
     if isinstance(obj, np.ndarray):
         return obj.ndim == 1
-    return isinstance(obj, Sequence)
-
-
-def _validate_edges(edges_like: Any, *, name: str = "bins", strictly_positive: bool = False) -> np.ndarray:
-    edges = np.asarray(edges_like, dtype=np.float64)
-    if edges.ndim != 1 or len(edges) < 2:
-        raise ValueError(f"{name} edge sequence must be 1D with at least 2 bin edges")
-    if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0.0):
-        raise ValueError(f"{name} edge sequence must be finite and strictly increasing")
-    if strictly_positive and float(edges[0]) <= 0.0:
-        raise ValueError(f"{name} edges must be strictly positive for log scale (got min={edges[0]})")
-    return edges
+    return isinstance(obj, Sequence) and not isinstance(obj, (str, bytes))
 
 
 def _validate_1d_bin_spec(spec: Any, *, name: str = "bins", strictly_positive: bool = False) -> int | np.ndarray:
     """Validate a single-axis bin spec: either a positive int count or 1D explicit bin edges."""
-    if _is_edge_sequence(spec):
-        return _validate_edges(spec, name=name, strictly_positive=strictly_positive)
-    return _validate_bin_count(spec, name=name)
+    if not _is_edge_sequence(spec):
+        return _validate_bin_count(spec, name=name)
+    edges = np.asarray(spec, dtype=np.float64)
+    if edges.ndim != 1 or len(edges) < 2:
+        raise ValueError(f"{name} edge sequence must be 1D with at least 2 bin edges")
+    if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0.0):
+        raise ValueError(f"{name} edge sequence must be finite and strictly increasing")
+    if strictly_positive and edges[0] <= 0.0:
+        raise ValueError(f"{name} edges must be strictly positive for log scale (got min={edges[0]})")
+    return edges
 
 
 def _resolve_1d_edges(
     bins: int | Sequence[float],
     axis_range: tuple[float, float] | None,
+    default_range: tuple[float, float] = (0.0, 1.0),
     *,
-    default_range: tuple[float, float],
     log: bool = False,
     bins_name: str = "bins",
     range_name: str = "x_range",
 ) -> tuple[np.ndarray, tuple[float, float]]:
-    """Resolve an integer count or explicit edge sequence into ``(edges, (lo, hi))``."""
-    if _is_edge_sequence(bins):
-        edges = _validate_edges(bins, name=bins_name, strictly_positive=log)
-        eff_range = (
-            _validate_range(range_name, axis_range, strictly_positive=log)
-            if axis_range is not None
-            else (float(edges[0]), float(edges[-1]))
-        )
-        return edges, eff_range
+    """Resolve an integer count or explicit edge sequence into ``(edges, (lo, hi))``.
 
-    n_bins = _validate_bin_count(bins, name=bins_name)
-    eff_range = (
-        _validate_range(range_name, axis_range, strictly_positive=log)
-        if axis_range is not None
-        else default_range
-    )
-    lo, hi = eff_range
-    if log:
-        if lo <= 0.0 or hi <= lo:
-            raise ValueError(f"{range_name} must satisfy 0 < lo < hi for log scale (got {eff_range!r})")
-        edges = np.geomspace(lo, hi, n_bins + 1)
-    else:
-        edges = np.linspace(lo, hi, n_bins + 1)
-    return edges, eff_range
+    Without an explicit *axis_range* the axis spans the given edges, or *default_range* for a bin count.
+    """
+    spec = _validate_1d_bin_spec(bins, name=bins_name, strictly_positive=log)
+    has_edges = isinstance(spec, np.ndarray)
+    if axis_range is None:
+        axis_range = (float(spec[0]), float(spec[-1])) if has_edges else default_range
+    lo, hi = _validate_range(range_name, axis_range, strictly_positive=log)
+    if has_edges:
+        return spec, (lo, hi)
+    make_edges = np.geomspace if log else np.linspace
+    return make_edges(lo, hi, spec + 1), (lo, hi)
 
 
 def _resolve_pair_bins_spec(
     bins: int | Sequence[float] | tuple[Any, Any],
-    *,
-    names: tuple[str, str] = ("bins[0]", "bins[1]"),
 ) -> tuple[int | np.ndarray, int | np.ndarray]:
     """Unified 2-axis / pair bin-spec parser.
 
@@ -363,28 +328,62 @@ def _resolve_pair_bins_spec(
       - A ``list`` or 1D ``np.ndarray`` (or any non-2-tuple edge sequence) of
         length >= 2 specifies explicit shared bin edges applied to both axes/panels.
     """
-    if isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
-        n = _validate_bin_count(bins, name="bins")
-        return n, n
     if isinstance(bins, tuple) and len(bins) == 2:
-        rx = _validate_1d_bin_spec(bins[0], name=names[0])
-        ry = _validate_1d_bin_spec(bins[1], name=names[1])
-        return rx, ry
-    if _is_edge_sequence(bins):
-        edges = _validate_edges(bins, name="bins")
-        return edges, edges
+        return _validate_1d_bin_spec(bins[0], name="bins[0]"), _validate_1d_bin_spec(bins[1], name="bins[1]")
+    if _is_bin_count(bins) or _is_edge_sequence(bins):
+        shared = _validate_1d_bin_spec(bins)
+        return shared, shared
     raise ValueError(
         "bins must be a positive int, a 2-tuple (bx, by) of per-axis counts/edges, "
         f"or a list/ndarray of >= 2 explicit bin edges (got {bins!r})"
     )
 
 
-def _fraction_hist(
-    values: Any,
-    edges: np.ndarray,
+def _auto_range(
+    values: np.ndarray,
     *,
-    clip: bool = True,
-) -> tuple[np.ndarray, int, int]:
+    percentiles: tuple[float, float] = (1.0, 99.0),
+    pad_frac: float,
+    min_half_width: float = 1.0,
+    clamp_min: float | None = None,
+    fallback: tuple[float, float] = (0.0, 1.0),
+) -> tuple[float, float]:
+    """Compute a robust ``(lo, hi)`` axis range from finite values, or *fallback* if there are none.
+
+    Constant data gets a window of at least *min_half_width* on each side.
+    """
+    if len(values) == 0:
+        return fallback
+    if len(values) <= 8:
+        lo, hi = float(np.min(values)), float(np.max(values))
+    else:
+        lo, hi = np.percentile(values, percentiles).tolist()
+    padding = pad_frac * (hi - lo) if hi > lo else max(abs(lo) * 0.15, min_half_width)
+    lo -= padding
+    hi += padding
+    if clamp_min is not None:
+        lo = max(clamp_min, lo)
+        if hi <= lo:
+            hi = lo + max(abs(lo) * 0.2, 1.0)
+    return (lo, hi)
+
+
+def _include_zero(lo: float, hi: float) -> tuple[float, float]:
+    """Extend an automatic range so that the reference at zero stays visible with a small margin."""
+    return min(lo, -0.05 * max(abs(hi), 1.0)), max(hi, 0.05 * max(abs(lo), 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Binned statistics
+# ---------------------------------------------------------------------------
+
+
+def _count_outside(values: np.ndarray, edges: np.ndarray) -> tuple[int, int]:
+    """Return the numbers of underflow and overflow values."""
+    return int(np.count_nonzero(values < edges[0])), int(np.count_nonzero(values > edges[-1]))
+
+
+def _fraction_hist(values: Any, edges: np.ndarray, *, clip: bool = True) -> tuple[np.ndarray, int, int]:
     """Histogram as a fraction of all finite values. Returns ``(frac, n_under, n_over)``.
 
     Denominator is always the total number of finite values in *values* (never the
@@ -394,43 +393,71 @@ def _fraction_hist(
     """
     v = np.asarray(values, dtype=np.float64).ravel()
     v = v[np.isfinite(v)]
-    n_under = int(np.count_nonzero(v < edges[0]))
-    n_over = int(np.count_nonzero(v > edges[-1]))
-    if len(v) == 0:
-        return np.zeros(len(edges) - 1, dtype=np.float64), 0, 0
-    hist_input = np.clip(v, edges[0], edges[-1]) if clip else v
-    counts, _ = np.histogram(hist_input, bins=edges)
-    return counts.astype(np.float64) / float(len(v)), n_under, n_over
+    counts, _ = np.histogram(np.clip(v, edges[0], edges[-1]) if clip else v, bins=edges)
+    return counts / max(len(v), 1), *_count_outside(v, edges)
 
 
-def _format_under_over_note(
-    n_under: int,
-    n_over: int,
+def _iter_bins(x: np.ndarray, edges: np.ndarray) -> Iterator[tuple[float, float, np.ndarray]]:
+    """Yield ``(lo, hi, in_bin)`` for every bin of *x*; the last bin includes its upper edge."""
+    bounds = edges.tolist()
+    n_bins = len(bounds) - 1
+    for i in range(n_bins):
+        lo, hi = bounds[i], bounds[i + 1]
+        yield lo, hi, (x >= lo) & (x <= hi if i == n_bins - 1 else x < hi)
+
+
+def _binned_percentiles(
+    x: np.ndarray,
+    y: np.ndarray,
+    edges: np.ndarray,
+    percentiles: Sequence[float],
+    min_count: int,
+) -> tuple[list[float], list[list[float]]]:
+    """Profile *y* over the *x* bins holding at least *min_count* events.
+
+    Returns the bin centers and, for each of the *percentiles*, its value in every such bin.
+    """
+    centers: list[float] = []
+    rows: list[np.ndarray] = []
+    for lo, hi, in_bin in _iter_bins(x, edges):
+        values = y[in_bin]
+        if len(values) >= min_count:
+            centers.append(0.5 * (lo + hi))
+            rows.append(np.percentile(values, percentiles))
+    return centers, np.reshape(rows, (-1, len(percentiles))).T.tolist()
+
+
+def _under_over_note(n_under: int, n_over: int, *, compact: bool = False, prefix: str = "") -> str:
+    """Format non-zero underflow/overflow counts for panel annotations (empty if there are none)."""
+    if compact and n_under and n_over:
+        return f"Under/over: {n_under}/{n_over}"
+    suffix = "" if compact else "flow"
+    counts = [(f"Under{suffix}", n_under), (f"Over{suffix}", n_over)]
+    note = ", ".join(f"{name}: {count}" for name, count in counts if count)
+    return prefix + note if note else ""
+
+
+# ---------------------------------------------------------------------------
+# Shared drawing helpers
+# ---------------------------------------------------------------------------
+
+
+def _set_axes(
+    panel: Any,
+    x_title: str,
+    x_range: tuple[float, float],
+    y_title: str = "Fraction of events / bin",
     *,
-    compact: bool = False,
-) -> str | None:
-    """Format non-zero underflow/overflow counts for panel annotations."""
-    if n_under <= 0 and n_over <= 0:
-        return None
-    if n_under > 0 and n_over > 0:
-        return (
-            f"Under/over: {n_under}/{n_over}"
-            if compact
-            else f"Underflow: {n_under}, Overflow: {n_over}"
-        )
-    if n_under > 0:
-        return f"Under: {n_under}" if compact else f"Underflow: {n_under}"
-    return f"Over: {n_over}" if compact else f"Overflow: {n_over}"
+    x_label_size: float | None = None,
+) -> None:
+    panel.set_x_axis(title=x_title, range=x_range, label_size=x_label_size)
+    panel.set_y_axis(title=y_title)
+    panel.set_grid(x=True, y=True, style="dotted")
 
 
-def _choose_quiet_corner(values: np.ndarray, edges: np.ndarray) -> str:
-    """Return ``'top-left'`` or ``'top-right'`` preferring whichever side has lower bin heights."""
-    if values.size < 2:
-        return "top-right"
-    mid = values.size // 2
-    left_peak = float(np.max(values[:mid])) if mid > 0 else 0.0
-    right_peak = float(np.max(values[mid:])) if mid < values.size else 0.0
-    return "top-left" if left_peak < right_peak * 0.92 else "top-right"
+def _series_look(index: int) -> tuple[str, str]:
+    """Return the ``(color, line style)`` of the *index*-th overlaid distribution."""
+    return _PALETTE[index % len(_PALETTE)], _LINE_STYLES[index % len(_LINE_STYLES)]
 
 
 def _add_step_overlay(
@@ -438,58 +465,157 @@ def _add_step_overlay(
     values: np.ndarray,
     edges: np.ndarray,
     *,
-    label: str,
-    color: str,
-    style: str = "solid",
-    fill_alpha: float = 0.16,
+    label: str = "",
+    series: int = 0,
+    color: str | None = None,
+    fill_alpha: float,
     line_width: float = 2.1,
-    zorder: float = 4.0,
 ) -> None:
-    """Draw a semi-transparent filled step histogram with a crisp outline."""
-    vals = values.tolist()
-    edg = edges.tolist()
-    if fill_alpha > 0.0:
-        panel.add_hist(
-            vals,
-            edges=edg,
-            label=None,
-            draw="stepfilled",
-            color=color,
-            alpha=fill_alpha,
-            width=0.0,
-            zorder=zorder - 0.5,
-        )
+    """Draw a semi-transparent filled step histogram with a crisp outline in the look of the given *series*."""
+    series_color, line_style = _series_look(series)
+    color = color or series_color
+    zorder = 4.0 + 0.2 * series
+    vals, edge_list = values.tolist(), edges.tolist()
     panel.add_hist(
-        vals,
-        edges=edg,
-        label=label,
-        draw="step",
-        color=color,
-        style=style,
-        width=line_width,
-        zorder=zorder,
+        vals, edges=edge_list, draw="stepfilled", color=color, alpha=fill_alpha, width=0.0, zorder=zorder - 0.5
+    )
+    panel.add_hist(
+        vals, edges=edge_list, label=label, draw="step", color=color, style=line_style, width=line_width, zorder=zorder
     )
 
 
-def _step_curve_points(
-    edges: np.ndarray,
+def _add_threshold_region(
+    panel: Any, x_range: tuple[float, float], threshold: float, label: str, *, above: bool
+) -> list[str]:
+    """Shade the visible part of *x_range* above or below *threshold* and return the legend labels this adds."""
+    lo, hi = x_range
+    start, stop = (max(threshold, lo), hi) if above else (lo, min(threshold, hi))
+    if start >= stop:
+        return []
+    panel.add_vspan(start, stop, color="#BD1F01", alpha=0.12, label=label, zorder=1.0)
+    if lo < threshold < hi:
+        panel.add_vline(threshold, color="#BD1F01", style="dashed", width=1.6, zorder=7.0)
+    return [label]
+
+
+def _add_text_box(
+    panel: Any,
+    lines: Sequence[str],
+    corner: str = "top-left",
+    *,
+    size: float,
+    inset: float = 0.03,
+    color: str = "#222222",
+    border: str = "#CCCCCC",
+    bg_alpha: float = 0.88,
+    rx: float = 4.0,
+) -> None:
+    """Draw the non-empty *lines*, if any, as a framed card in one corner of the panel."""
+    text = "\n".join(filter(None, lines))
+    if text:
+        panel.add_annotation(
+            text,
+            inset if corner.endswith("left") else 1.0 - inset,
+            0.94 if corner.startswith("top") else 0.06,
+            coords="axes",
+            align=corner,
+            color=color,
+            size=size,
+            bg="#FFFFFF",
+            bg_alpha=bg_alpha,
+            border=border,
+            rx=rx,
+            zorder=15.0,
+        )
+
+
+def _add_center_note(panel: Any, text: str) -> None:
+    """Explain in the middle of the panel why there is nothing to see."""
+    panel.add_annotation(
+        text, 0.5, 0.5, coords="axes", align="center", color="#555555", bg="#FFFFFF", bg_alpha=0.85
+    )
+
+
+def _mark_empty(panel: Any, text: str) -> None:
+    """Give a panel without any data a unit y-axis, no legend, and an explanation."""
+    panel.set_y_axis(range=(0.0, 1.0))
+    panel.legend(pos="none")
+    _add_center_note(panel, text)
+
+
+def _set_legend(panel: Any, pos: str, size: float, *, visible: bool = True) -> None:
+    """Place the framed in-panel legend, or hide it."""
+    if visible:
+        panel.legend(pos=pos, ncol=1, frame=True, bg="#FFFFFF", alpha=0.88, size=size)
+    else:
+        panel.legend(pos="none")
+
+
+def _is_crowded_legend(labels: Sequence[str], max_label_chars: int) -> bool:
+    """Decide whether an in-panel legend needs a smaller font."""
+    return len(labels) >= 5 or any(len(label) > max_label_chars for label in labels)
+
+
+def _needs_sidebar_legend(labels: Sequence[str], max_label_chars: int) -> bool:
+    """Decide whether a standalone figure's legend should move to a right sidebar."""
+    return len(labels) > 5 or (len(labels) >= 4 and any(len(label) > max_label_chars for label in labels))
+
+
+def _add_sidebar_legend(
+    fig: Any,
+    title: str,
+    n_rows: int,
+    *,
+    width_frac: float = 0.33,
+    sizes: tuple[float, float] = (0.023, 0.019),
+) -> None:
+    """Move the first panel's legend to a right sidebar; *sizes* are the fonts for up to and above 10 rows."""
+    fig.sidebar_right(width_frac=width_frac).add_legend(
+        title=title, panel=0, ncol=1 if n_rows <= 14 else 2, frame=True, size=sizes[0] if n_rows <= 10 else sizes[1]
+    )
+
+
+def _dynamic_headroom(n_legend_rows: int, *, compact: bool = False, has_left_badge: bool = False) -> float:
+    """Compute a vertical headroom multiplier that keeps histogram peaks below the legend."""
+    rows = max(1, n_legend_rows)
+    if compact:
+        return min(2.65, (1.48 if has_left_badge else 1.34) + 0.15 * rows)
+    return min(2.35, (1.24 if has_left_badge else 1.18) + 0.12 * rows)
+
+
+def _reference_label(label: str | None, value: float, max_chars: int) -> str:
+    return _truncate_label(f"Reference ({value:.3f})" if label is None else label, max_chars)
+
+
+def _add_summary_histogram(
+    panel: Any,
     values: np.ndarray,
-) -> tuple[list[float], list[float]]:
-    """Build step-like (x, y) vertices with NaN breaks at invalid bins for ``add_curve``."""
-    xs: list[float] = []
-    ys: list[float] = []
-    n = len(values)
-    for i in range(n):
-        v = float(values[i])
-        if math.isfinite(v):
-            xs.append(float(edges[i]))
-            ys.append(v)
-            xs.append(float(edges[i + 1]))
-            ys.append(v)
-        elif xs and math.isfinite(ys[-1]):
-            xs.append(float(edges[i]))
-            ys.append(math.nan)
-    return xs, ys
+    edges: np.ndarray,
+    *,
+    color: str,
+    fill_alpha: float = 0.22,
+    headroom: float,
+    text_size: float,
+    formats: tuple[str, str] = ("+.3f", ".3f"),
+    first_line: str = "",
+    compact: bool = True,
+) -> None:
+    """Draw one distribution with its median and IQR (printed in *formats*) in the emptier upper corner."""
+    frac, n_under, n_over = _fraction_hist(values, edges)
+    _add_step_overlay(panel, frac, edges, color=color, fill_alpha=fill_alpha)
+    panel.set_y_axis(range=(0.0, max(float(np.max(frac)) * headroom, 0.1)))
+
+    mid = len(frac) // 2
+    left_is_quieter = mid > 0 and np.max(frac[:mid]) < np.max(frac[mid:]) * 0.92
+    q25, q50, q75 = np.percentile(values, [25.0, 50.0, 75.0])
+    median_format, iqr_format = formats
+    lines = [
+        first_line,
+        f"med = {q50:{median_format}}",
+        f"IQR = {q75 - q25:{iqr_format}}",
+        _under_over_note(n_under, n_over, compact=compact),
+    ]
+    _add_text_box(panel, lines, "top-left" if left_is_quieter else "top-right", size=text_size, inset=0.04)
 
 
 # ---------------------------------------------------------------------------
@@ -497,221 +623,141 @@ def _step_curve_points(
 # ---------------------------------------------------------------------------
 
 
-def _is_awkward_array(obj: Any) -> bool:
-    ak_mod = sys.modules.get("awkward")
-    if ak_mod is not None:
-        ak_arr = getattr(ak_mod, "Array", None)
-        if ak_arr is not None and isinstance(obj, ak_arr):
-            return True
-    return type(obj).__module__.startswith("awkward")
+def _is_library_object(obj: Any, library: str, *type_names: str) -> bool:
+    """Check for an array type of an optional *library* without importing it."""
+    module = sys.modules.get(library)
+    types = tuple(getattr(module, name) for name in type_names if hasattr(module, name))
+    return isinstance(obj, types) or type(obj).__module__.startswith(library)
 
 
-def _is_arrow_array(obj: Any) -> bool:
-    pa_mod = sys.modules.get("pyarrow")
-    if pa_mod is not None:
-        pa_types = tuple(
-            t for t in (getattr(pa_mod, "Array", None), getattr(pa_mod, "ChunkedArray", None)) if t is not None
-        )
-        if pa_types and isinstance(obj, pa_types):
-            return True
-    return type(obj).__module__.startswith("pyarrow")
+def _unwrap_column(arr: Any) -> Any:
+    """Convert a PyArrow or Awkward column to a (masked) NumPy array; return anything else unchanged."""
+    if _is_library_object(arr, "pyarrow", "Array", "ChunkedArray"):
+        return arr.to_numpy(zero_copy_only=False)
+    if _is_library_object(arr, "awkward", "Array"):
+        import awkward as ak  # type: ignore[import-not-found]
+
+        return ak.to_numpy(arr, allow_missing=True)
+    return arr
 
 
 def _to_1d_float(arr: Any) -> np.ndarray:
-    """Convert a NumPy, Awkward, PyArrow, or Python sequence to 1D float64."""
-    if _is_arrow_array(arr):
-        raw = arr.to_numpy(zero_copy_only=False)
-        return np.asarray(raw, dtype=np.float64).ravel()
-    if _is_awkward_array(arr):
-        try:
-            import awkward as ak  # type: ignore[import-not-found]
-
-            raw = ak.to_numpy(arr, allow_missing=True)
-            if np.ma.isMaskedArray(raw):
-                raw = np.ma.filled(raw.astype(np.float64), np.nan)
-            return np.asarray(raw, dtype=np.float64).ravel()
-        except Exception:
-            pass
-    if np.ma.isMaskedArray(arr):
-        return np.ma.filled(arr.astype(np.float64), np.nan).ravel()
-    return np.asarray(arr, dtype=np.float64).ravel()
+    """Convert a NumPy, Awkward, PyArrow, or Python sequence to 1D float64, with NaN for missing entries."""
+    raw = _unwrap_column(arr)
+    if np.ma.isMaskedArray(raw):
+        raw = np.ma.filled(raw.astype(np.float64), np.nan)
+    return np.asarray(raw, dtype=np.float64).ravel()
 
 
-def _to_1d_bool(arr: Any) -> np.ndarray:
-    """Convert a NumPy, Awkward, PyArrow, or Python sequence to 1D bool."""
-    if _is_arrow_array(arr):
-        raw = arr.to_numpy(zero_copy_only=False)
-        return np.asarray(raw, dtype=np.bool_).ravel()
-    if _is_awkward_array(arr):
-        try:
-            import awkward as ak  # type: ignore[import-not-found]
+def _to_1d_flags(arr: Any, *, binary: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Convert a boolean or numeric column to ``(flags, present)``, where missing and NaN entries are not present.
 
-            raw = ak.to_numpy(arr, allow_missing=False)
-            return np.asarray(raw, dtype=np.bool_).ravel()
-        except Exception:
-            pass
-    return np.asarray(arr, dtype=np.bool_).ravel()
-
-
-def _normalize_result_source(obj: Any) -> Any:
-    """Materialize ``trace.observables()`` once per event for sequences of ``EventTrace`` objects.
-
-    Avoids calling ``trace.observables()`` repeatedly for every field extracted by
-    multi-field builders such as :func:`overview` and :func:`correlation_matrix`.
+    With *binary*, any value other than 0 and 1 is an error.
     """
-    if (
+    raw = _unwrap_column(arr)
+    present = ~np.ma.getmaskarray(raw).ravel()
+    values = np.asarray(np.ma.getdata(raw)).ravel()
+    if values.dtype != np.bool_:
+        values = values.astype(np.float64)
+        present &= np.isfinite(values)
+    flags = values != 0
+    if binary and np.any(flags & present & (values != 1)):
+        raise ValueError("correct_mask must contain boolean or binary (0/1) values")
+    return flags, present
+
+
+def _is_event_sequence(obj: Any) -> bool:
+    """Distinguish a sequence of per-event objects from a columnar result, which may be a ``NamedTuple``."""
+    return (
         isinstance(obj, Sequence)
-        and not isinstance(obj, (str, bytes, Mapping))
-        and len(obj) > 0
+        and not isinstance(obj, (str, bytes))
         and not hasattr(obj, "pt_isr")
         and not hasattr(obj, "valid")
-    ):
-        first = obj[0]
-        if hasattr(first, "observables") and callable(first.observables):
-            return [
-                item.observables() if (hasattr(item, "observables") and callable(item.observables)) else item
-                for item in obj
-            ]
-    return obj
-
-
-def _has_field(obj: Any, name: str) -> bool:
-    if isinstance(obj, Mapping):
-        return name in obj
-    if hasattr(obj, name):
-        return True
-    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)) and len(obj) > 0:
-        first = obj[0]
-        if hasattr(first, "observables") and callable(first.observables):
-            first = first.observables()
-        return hasattr(first, name) or (isinstance(first, Mapping) and name in first)
-    return False
-
-
-def _extract_raw_field(obj: Any, name: str) -> np.ndarray:
-    """Extract a raw 1D float64 array for field *name* without applying ``valid`` yet."""
-    if isinstance(obj, Mapping):
-        if name not in obj:
-            raise KeyError(f"Result mapping does not contain required field {name!r}")
-        return _to_1d_float(obj[name])
-    if hasattr(obj, name):
-        return _to_1d_float(getattr(obj, name))
-    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
-        vals: list[float] = []
-        for item in obj:
-            ev = item.observables() if (hasattr(item, "observables") and callable(item.observables)) else item
-            if isinstance(ev, Mapping):
-                vals.append(float(ev[name]))
-            else:
-                vals.append(float(getattr(ev, name)))
-        return np.asarray(vals, dtype=np.float64)
-    raise TypeError(
-        f"Expected a hep_rjr result, mapping, or event sequence containing {name!r} "
-        f"(got {type(obj).__name__})"
     )
 
 
-def _extract_valid_mask(obj: Any, length: int) -> np.ndarray:
-    """Return a 1D boolean validity mask of length *length*."""
-    if isinstance(obj, Mapping) and "valid" in obj:
-        mask = _to_1d_bool(obj["valid"])
-    elif hasattr(obj, "valid"):
-        mask = _to_1d_bool(obj.valid)
-    else:
-        return np.ones(length, dtype=np.bool_)
-    if len(mask) != length:
-        raise ValueError(
-            f"result.valid length ({len(mask)}) does not match field length ({length})"
-        )
-    return mask
+def _normalize_result_source(result: Any) -> Any:
+    """Evaluate ``trace.observables()`` once per event if *result* is a sequence holding ``EventTrace`` objects."""
+    if not _is_event_sequence(result):
+        return result
+    return [item.observables() if hasattr(item, "observables") else item for item in result]
 
 
-def _extract_valid_1d(result: Any, field: str) -> np.ndarray:
-    """Extract finite valid float64 values for *field* from *result*."""
-    arr = _extract_raw_field(result, field)
-    if len(arr) == 0:
-        return arr
-    mask = _extract_valid_mask(result, len(arr)) & np.isfinite(arr)
-    return arr[mask]
+def _has_field(source: Any, name: str) -> bool:
+    if _is_event_sequence(source):
+        return len(source) > 0 and _has_field(source[0], name)
+    return name in source if isinstance(source, Mapping) else hasattr(source, name)
 
 
-def _extract_valid_pair(result: Any, x_field: str, y_field: str) -> tuple[np.ndarray, np.ndarray]:
-    """Extract aligned finite valid (x, y) arrays from *result*."""
-    src = _normalize_result_source(result)
-    x = _extract_raw_field(src, x_field)
-    y = _extract_raw_field(src, y_field)
-    if len(x) != len(y):
-        raise ValueError(
-            f"Field lengths do not match: {x_field!r} ({len(x)}) vs {y_field!r} ({len(y)})"
-        )
-    if len(x) == 0:
-        return x, y
-    mask = _extract_valid_mask(src, len(x)) & np.isfinite(x) & np.isfinite(y)
-    return x[mask], y[mask]
+def _get_field(source: Any, name: str) -> Any:
+    """Return the column *name* of a normalized result source."""
+    if isinstance(source, Mapping):
+        if name not in source:
+            raise KeyError(f"Result mapping does not contain required field {name!r}")
+        return source[name]
+    if hasattr(source, name):
+        return getattr(source, name)
+    if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
+        return [float(event[name] if isinstance(event, Mapping) else getattr(event, name)) for event in source]
+    raise TypeError(
+        f"Expected a hep_rjr result, mapping, or event sequence containing {name!r} (got {type(source).__name__})"
+    )
 
 
-def _trace_margin_rel(trace: Any) -> float | None:
-    """Return relative outer combinatoric margin ``delta_M_T^2 / M_{T,winner}^2`` or ``None``."""
-    # O(1) native path on EventTrace (avoids serializing thousands of candidates to JSON).
-    fast_margin = getattr(trace, "runner_up_margin", None)
-    if fast_margin is not None:
-        val = float(fast_margin)
-        return val if math.isfinite(val) else None
-    if hasattr(trace, "runner_up_margin"):
-        # Explicitly present property returned None -> fewer than 2 candidates.
+def _valid_flags(source: Any) -> np.ndarray | None:
+    """Return the ``valid`` column of *source* as booleans, or ``None`` without one."""
+    if _is_event_sequence(source) or not _has_field(source, "valid"):
         return None
-    n_cand = getattr(trace, "n_outer_candidates", None)
-    if n_cand is not None and int(n_cand) < 2:
-        return None
-    cands = trace.candidates()
-    if len(cands) < 2:
-        return None
-    c0 = cands[0]
-    c1 = cands[1]
-    winner_metric = float(c0.get("outer_metric", 0.0))
-    if "delta_outer_from_winner" in c1:
-        delta = float(c1["delta_outer_from_winner"])
-    else:
-        delta = float(c1.get("outer_metric", winner_metric)) - winner_metric
-    if not (math.isfinite(winner_metric) and math.isfinite(delta)):
-        return None
-    denom = max(abs(winner_metric), 1e-30)
-    return max(delta, 0.0) / denom
+    return np.asarray(_unwrap_column(_get_field(source, "valid"))).astype(np.bool_).ravel()
 
 
-def _trace_n_recorded_candidates(trace: Any) -> int:
-    """Return number of recorded outer candidates in O(1) when available."""
-    n_rec = getattr(trace, "n_recorded_candidates", None)
-    if n_rec is not None:
-        return int(n_rec)
-    return len(trace.candidates())
+def _valid_columns(source: Any, *names: str) -> list[np.ndarray]:
+    """Extract aligned float64 columns, keeping valid events in which all of them are finite."""
+    columns = [_to_1d_float(_get_field(source, name)) for name in names]
+    n_events = len(columns[0])
+    for name, column in zip(names, columns):
+        if len(column) != n_events:
+            raise ValueError(f"Field lengths do not match: {names[0]!r} ({n_events}) vs {name!r} ({len(column)})")
+    keep = _valid_flags(source)
+    if keep is None:
+        keep = np.ones(n_events, dtype=np.bool_)
+    if len(keep) != n_events:
+        raise ValueError(f"result.valid length ({len(keep)}) does not match field length ({n_events})")
+    for column in columns:
+        keep = keep & np.isfinite(column)
+    return [column[keep] for column in columns]
 
 
-def _trace_n_jets(trace: Any) -> int:
-    """Return total jet multiplicity of a traced ``JetsLeps_ISR`` event."""
-    obs = trace.observables()
-    return int(obs.n_jet_isr) + int(obs.n_jet_s)
+def _solve_tree_series(tree: Any, events: Sequence[Any], frame: Any) -> np.ndarray:
+    """Evaluate a ``LabTree`` across *events* and extract ``solved.mass(frame)`` (or callable)."""
+    group_names = set(tree.group_names())
+    values: list[float] = []
+    for event in events:
+        if hasattr(event, "mass"):
+            solved = event
+        elif isinstance(event, Mapping):
+            solved = tree.analyze(**event)
+        elif isinstance(event, (tuple, list)) and len(event) == 3:
+            solved = tree.analyze(visible=event[0], combinatoric=event[1], invisible_met=event[2])
+        elif isinstance(event, (tuple, list)) and len(event) == 2:
+            objects, invisible_met = event
+            # Objects keyed by group names are combinatoric, objects keyed by frame names are visible.
+            is_combinatoric = isinstance(objects, Mapping) and objects and group_names.issuperset(objects)
+            kind = "combinatoric" if is_combinatoric else "visible"
+            solved = tree.analyze(**{kind: objects}, invisible_met=invisible_met)
+        else:
+            raise TypeError(
+                "Each event in (LabTree, events, frame) must be a kwargs dict, "
+                "(visible, invisible_met), (visible, combinatoric, invisible_met), "
+                "or a pre-solved SolvedTree"
+            )
+        values.append(float(frame(solved) if callable(frame) else solved.mass(frame)))
+    return np.asarray(values, dtype=np.float64)
 
 
-def _trace_m_i(trace: Any) -> float:
-    """Extract invisible system invariant mass ``M_I`` from an ``EventTrace``."""
-    fast_mi = getattr(trace, "m_i", None)
-    if fast_mi is not None and not callable(fast_mi):
-        val = float(fast_mi)
-        return val if math.isfinite(val) else math.nan
-    if hasattr(trace, "to_dict") and callable(trace.to_dict):
-        d = trace.to_dict()
-        p2 = d.get("phase2_invisible_split")
-        if isinstance(p2, Mapping) and "m_i" in p2:
-            val = float(p2["m_i"])
-            return val if math.isfinite(val) else math.nan
-    try:
-        x1a = trace.four_vector_in("X1a", "LAB")
-        x1b = trace.four_vector_in("X1b", "LAB")
-        val = float((x1a + x1b).m)
-        return val if math.isfinite(val) else math.nan
-    except Exception:
-        return math.nan
+# ---------------------------------------------------------------------------
+# Correlations
+# ---------------------------------------------------------------------------
 
 
 def _rankdata_avg(a: np.ndarray) -> np.ndarray:
@@ -775,81 +821,22 @@ def _compute_correlation_matrix(columns: Sequence[np.ndarray], method: str) -> l
     return matrix
 
 
-def _auto_range(
-    values: np.ndarray,
-    *,
-    lo_pct: float = 1.0,
-    hi_pct: float = 99.0,
-    pad_frac: float = 0.06,
-    clamp_min: float | None = None,
-    fallback: tuple[float, float] = (0.0, 1.0),
-) -> tuple[float, float]:
-    """Compute a clean robust (lo, hi) axis range from finite 1D data."""
-    finite = values[np.isfinite(values)]
-    if len(finite) == 0:
-        return fallback
-    if len(finite) <= 8:
-        lo = float(np.min(finite))
-        hi = float(np.max(finite))
-    else:
-        lo = float(np.percentile(finite, lo_pct))
-        hi = float(np.percentile(finite, hi_pct))
-    span = hi - lo
-    if span <= 0.0:
-        half = max(abs(lo) * 0.15, 1.0)
-        lo -= half
-        hi += half
-    else:
-        lo -= pad_frac * span
-        hi += pad_frac * span
-    if clamp_min is not None:
-        lo = max(clamp_min, lo)
-        if hi <= lo:
-            hi = lo + max(abs(lo) * 0.2, 1.0)
-    return (lo, hi)
-
-
-def _solve_tree_series(tree: Any, events: Sequence[Any], frame: Any) -> np.ndarray:
-    """Evaluate a ``LabTree`` across *events* and extract ``solved.mass(frame)`` (or callable)."""
-    vals: list[float] = []
-    group_names: set[str] | None = None
-    for ev in events:
-        if hasattr(ev, "mass") and callable(ev.mass):
-            solved = ev
-        elif isinstance(ev, Mapping):
-            solved = tree.analyze(**ev)
-        elif isinstance(ev, (tuple, list)) and len(ev) == 3:
-            solved = tree.analyze(visible=ev[0], combinatoric=ev[1], invisible_met=ev[2])
-        elif isinstance(ev, (tuple, list)) and len(ev) == 2:
-            first, second = ev
-            if group_names is None and hasattr(tree, "group_names"):
-                group_names = set(tree.group_names())
-            is_comb = (
-                isinstance(first, Mapping)
-                and bool(first)
-                and group_names is not None
-                and all(isinstance(k, str) and k in group_names for k in first)
-            )
-            if is_comb:
-                solved = tree.analyze(combinatoric=first, invisible_met=second)
-            else:
-                solved = tree.analyze(visible=first, invisible_met=second)
-        else:
-            raise TypeError(
-                "Each event in (LabTree, events, frame) must be a kwargs dict, "
-                "(visible, invisible_met), (visible, combinatoric, invisible_met), "
-                "or a pre-solved SolvedTree"
-            )
-        if callable(frame):
-            vals.append(float(frame(solved)))
-        else:
-            vals.append(float(solved.mass(frame)))
-    return np.asarray(vals, dtype=np.float64)
-
-
 # ---------------------------------------------------------------------------
-# Internal reusable panel builders (shared between single figures and overview)
+# Panel builders shared between single figures and `overview` (which draws them `compact`)
 # ---------------------------------------------------------------------------
+
+
+def _auto_risr_range(r_isr: np.ndarray, reference: float | None) -> tuple[float, float]:
+    """Use the compressed-spectrum window, or follow the data if most events or the *reference* lie outside it."""
+    default = lo, hi = (0.45, 1.15)
+    shows_reference = reference is None or lo + 0.03 <= reference <= hi - 0.03
+    if len(r_isr) == 0 or (shows_reference and np.mean((r_isr >= lo) & (r_isr <= hi)) >= 0.45):
+        return default
+    lo, hi = _auto_range(r_isr, pad_frac=0.08)
+    if reference is not None:
+        pad = max(0.05 * (hi - lo), 0.05)
+        lo, hi = min(lo, reference - pad), max(hi, reference + pad)
+    return lo, hi
 
 
 def _populate_isr_plateau(
@@ -859,134 +846,63 @@ def _populate_isr_plateau(
     *,
     pt_range: tuple[float, float] | None = None,
     risr_range: tuple[float, float] | None = None,
-    bins: int | Sequence[float] | tuple[Any, Any] = (36, 36),
-    profile_bins: int | Sequence[float] | None = None,
-    reference_ratio: float | None = None,
+    bins: int | Sequence[float] | tuple[Any, Any],
+    profile_bins: int | Sequence[float] | None,
+    reference_ratio: float | None,
     reference_label: str | None = None,
     show_profile: bool = True,
     show_iqr: bool = True,
     palette: str = "viridis",
-    compact: bool = False,
+    compact: bool,
 ) -> None:
-    bx, by = _resolve_pair_bins_spec(bins, names=("bins[0]", "bins[1]"))
-
-    if pt_range is None:
-        if isinstance(bx, np.ndarray):
-            eff_pt_range = (float(bx[0]), float(bx[-1]))
-        else:
-            eff_pt_range = _auto_range(
-                pt_isr,
-                lo_pct=1.0,
-                hi_pct=99.0,
-                pad_frac=0.05,
-                clamp_min=0.0,
-                fallback=(0.0, 1000.0),
-            )
-    else:
-        eff_pt_range = _validate_range("pt_range", pt_range)
-
-    if risr_range is not None:
-        eff_risr_range = _validate_range("risr_range", risr_range)
-    elif isinstance(by, np.ndarray):
-        eff_risr_range = (float(by[0]), float(by[-1]))
-    else:
-        default_r = (0.45, 1.15)
-        ref_ok = (
-            reference_ratio is None
-            or not math.isfinite(float(reference_ratio))
-            or (default_r[0] + 0.03 <= float(reference_ratio) <= default_r[1] - 0.03)
-        )
-        if len(r_isr) == 0:
-            eff_risr_range = default_r
-        else:
-            in_default = float(np.mean((r_isr >= default_r[0]) & (r_isr <= default_r[1])))
-            if in_default >= 0.45 and ref_ok:
-                eff_risr_range = default_r
-            else:
-                lo_r, hi_r = _auto_range(
-                    r_isr,
-                    lo_pct=1.0,
-                    hi_pct=99.0,
-                    pad_frac=0.08,
-                    fallback=default_r,
-                )
-                if reference_ratio is not None and math.isfinite(float(reference_ratio)):
-                    rv = float(reference_ratio)
-                    pad = max(0.05 * (hi_r - lo_r), 0.05)
-                    lo_r = min(lo_r, rv - pad)
-                    hi_r = max(hi_r, rv + pad)
-                eff_risr_range = (lo_r, hi_r)
-
-    x_edges = bx if isinstance(bx, np.ndarray) else np.linspace(eff_pt_range[0], eff_pt_range[1], bx + 1)
-    y_edges = by if isinstance(by, np.ndarray) else np.linspace(eff_risr_range[0], eff_risr_range[1], by + 1)
-    nx = len(x_edges) - 1
-
-    panel.set_x_axis(
-        title="p_{T}^{ISR} [GeV]",
-        range=eff_pt_range,
-        label_size=0.028 if compact else None,
+    x_bins, y_bins = _resolve_pair_bins_spec(bins)
+    reference = _finite_or_none(reference_ratio)
+    default_pt_range = _auto_range(pt_isr, pad_frac=0.05, clamp_min=0.0, fallback=(0.0, 1000.0))
+    x_edges, (pt_lo, pt_hi) = _resolve_1d_edges(x_bins, pt_range, default_pt_range, range_name="pt_range")
+    y_edges, eff_risr_range = _resolve_1d_edges(
+        y_bins, risr_range, _auto_risr_range(r_isr, reference), range_name="risr_range"
     )
+
+    panel.set_x_axis(title="p_{T}^{ISR} [GeV]", range=(pt_lo, pt_hi), label_size=0.028 if compact else None)
     panel.set_y_axis(title="R_{ISR}", range=eff_risr_range)
     panel.set_grid(x=True, y=True, style="dotted", over_heatmap=False)
 
-    h2d, _, _ = np.histogram2d(
-        pt_isr,
-        r_isr,
-        bins=(x_edges, y_edges),
+    counts, _, _ = np.histogram2d(pt_isr, r_isr, bins=(x_edges, y_edges))
+    has_entries = bool(np.any(counts))
+    panel.add_heatmap(
+        counts.T.tolist(),
+        x_edges=x_edges,
+        y_edges=y_edges,
+        mask_zeros=True,
+        colorbar=True,
+        palette=palette,
+        z_title="Events" if compact else "Events / bin",
+        z_range=None if has_entries else (0.0, 1.0),
+        zorder=1.0,
     )
-    z_max = float(np.max(h2d)) if h2d.size > 0 else 0.0
-    hm_kwargs: dict[str, Any] = {
-        "x_edges": x_edges.tolist(),
-        "y_edges": y_edges.tolist(),
-        "mask_zeros": True,
-        "colorbar": True,
-        "palette": palette,
-        "z_title": "Events" if compact else "Events / bin",
-        "zorder": 1.0,
-    }
-    if z_max <= 0.0:
-        hm_kwargs["z_range"] = (0.0, 1.0)
-    panel.add_heatmap(h2d.T.tolist(), **hm_kwargs)
 
-    legend_count = 0
-    # Compute binned median and IQR (25-75%) profile along pT^ISR.
+    has_legend = False
+    # Binned median and IQR (25-75%) profile along pT^ISR.
     if (show_profile or show_iqr) and len(pt_isr) > 0:
-        if profile_bins is not None:
-            prof_edges, _ = _resolve_1d_edges(
-                profile_bins,
-                eff_pt_range,
-                default_range=eff_pt_range,
-                bins_name="profile_bins",
-                range_name="pt_range",
-            )
-            n_prof = len(prof_edges) - 1
-        else:
-            n_prof = min(nx, 14 if compact else 18)
-            prof_edges = np.linspace(eff_pt_range[0], eff_pt_range[1], n_prof + 1)
-        # Select ONLY on pT^ISR (do NOT truncate r_isr to eff_risr_range before computing percentiles!).
-        in_win = (pt_isr >= eff_pt_range[0]) & (pt_isr <= eff_pt_range[1])
-        pt_in = pt_isr[in_win]
-        r_in = r_isr[in_win]
-
-        min_bin = 3 if len(pt_in) >= 20 else 1
-        px: list[float] = []
-        q25: list[float] = []
-        q50: list[float] = []
-        q75: list[float] = []
-        for i in range(n_prof):
-            lo, hi = prof_edges[i], prof_edges[i + 1]
-            sel = (pt_in >= lo) & (pt_in <= hi if i == n_prof - 1 else pt_in < hi)
-            vals = r_in[sel]
-            if len(vals) >= min_bin:
-                px.append(float(0.5 * (lo + hi)))
-                p25, p50, p75 = np.percentile(vals, [25.0, 50.0, 75.0])
-                q25.append(float(p25))
-                q50.append(float(p50))
-                q75.append(float(p75))
-
-        if show_iqr and len(px) >= 2:
+        default_profile_bins = min(len(x_edges) - 1, 14 if compact else 18)
+        profile_edges, _ = _resolve_1d_edges(
+            default_profile_bins if profile_bins is None else profile_bins,
+            (pt_lo, pt_hi),
+            bins_name="profile_bins",
+            range_name="pt_range",
+        )
+        # Select ONLY on pT^ISR (do NOT truncate r_isr to its axis range before computing percentiles!).
+        in_window = (pt_isr >= pt_lo) & (pt_isr <= pt_hi)
+        centers, (q25, q50, q75) = _binned_percentiles(
+            pt_isr[in_window],
+            r_isr[in_window],
+            profile_edges,
+            [25.0, 50.0, 75.0],
+            min_count=3 if np.count_nonzero(in_window) >= 20 else 1,
+        )
+        if show_iqr and len(centers) >= 2:
             panel.add_band(
-                px,
+                centers,
                 q25,
                 q75,
                 label="IQR (25#minus75%)",
@@ -997,10 +913,10 @@ def _populate_isr_plateau(
                 edge_width=1.0,
                 zorder=6.0,
             )
-            legend_count += 1
-        if show_profile and len(px) >= 1:
+            has_legend = True
+        if show_profile and centers:
             panel.add_curve(
-                px,
+                centers,
                 q50,
                 label="Bin median",
                 color="#111111",
@@ -1013,19 +929,14 @@ def _populate_isr_plateau(
                 glow_alpha=0.55,
                 zorder=8.0,
             )
-            legend_count += 1
+            has_legend = True
 
-    if reference_ratio is not None and math.isfinite(float(reference_ratio)):
-        ref_val = float(reference_ratio)
-        ref_lbl = _truncate_label(
-            str(reference_label) if reference_label is not None else f"Reference ({ref_val:.3f})",
-            max_chars=30 if compact else 42,
-        )
+    if reference is not None:
         # Draw a thin dashed curve spanning the frame so it enters the legend cleanly.
         panel.add_curve(
-            [eff_pt_range[0], eff_pt_range[1]],
-            [ref_val, ref_val],
-            label=ref_lbl,
+            [pt_lo, pt_hi],
+            [reference, reference],
+            label=_reference_label(reference_label, reference, 30 if compact else 42),
             color="#D62728",
             width=2.0,
             style="dashed",
@@ -1033,527 +944,270 @@ def _populate_isr_plateau(
             glow_alpha=0.40,
             zorder=9.0,
         )
-        legend_count += 1
+        has_legend = True
 
-    if z_max <= 0.0:
-        panel.add_annotation(
-            "No valid events in range",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
-
-    if legend_count > 0:
-        panel.legend(
-            pos="bottom-right",
-            ncol=1,
-            frame=True,
-            bg="#FFFFFF",
-            alpha=0.88,
-            size=0.024 if compact else 0.028,
-        )
-    else:
-        panel.legend(pos="none")
+    if not has_entries:
+        _add_center_note(panel, "No valid events in range")
+    _set_legend(panel, "bottom-right", 0.024 if compact else 0.028, visible=has_legend)
 
 
-def _collect_combinatoric_margin_groups(
+def _collect_margin_groups(
     traces: Sequence[Any] | None,
-    groups: Mapping[str, Sequence[Any]] | None,
+    groups: Mapping[str, Sequence[Any]] | None = None,
 ) -> list[tuple[str, np.ndarray]]:
-    grouped_rel: list[tuple[str, np.ndarray]] = []
+    """Collect the relative margins ``Delta M_T^2 / M_{T,winner}^2`` per non-empty group of traces.
+
+    Events with fewer than two outer candidates have no margin.  Without explicit *groups*,
+    events are grouped by jet multiplicity.
+    """
+    collected: dict[Any, tuple[str, list[float]]] = {}
     if groups is not None:
-        for grp_label, grp_traces in groups.items():
-            rels = [r for t in grp_traces if (r := _trace_margin_rel(t)) is not None]
-            if rels:
-                grouped_rel.append((str(grp_label), np.asarray(rels, dtype=np.float64)))
+        for key, members in groups.items():
+            margins = [_finite_or_none(trace.runner_up_margin) for trace in members]
+            collected[key] = (str(key), [margin for margin in margins if margin is not None])
     else:
-        buckets: dict[str, list[float]] = {
-            "N_{jet} = 2": [],
-            "N_{jet} = 3": [],
-            "N_{jet} #geq 4": [],
-        }
-        for t in (traces or ()):
-            rel = _trace_margin_rel(t)
-            if rel is None:
+        collected = {2: ("N_{jet} = 2", []), 3: ("N_{jet} = 3", []), 4: ("N_{jet} #geq 4", [])}
+        for trace in traces or ():
+            margin = _finite_or_none(trace.runner_up_margin)
+            if margin is None:
                 continue
-            nj = _trace_n_jets(t)
-            if nj == 2:
-                buckets["N_{jet} = 2"].append(rel)
-            elif nj == 3:
-                buckets["N_{jet} = 3"].append(rel)
-            elif nj >= 4:
-                buckets["N_{jet} #geq 4"].append(rel)
-        for lbl, vals in buckets.items():
-            if vals:
-                grouped_rel.append((lbl, np.asarray(vals, dtype=np.float64)))
-    return grouped_rel
+            obs = trace.observables()
+            n_jets = min(int(obs.n_jet_isr) + int(obs.n_jet_s), 4)
+            if n_jets >= 2:
+                collected[n_jets][1].append(margin)
+    return [(label, np.asarray(margins, dtype=np.float64)) for label, margins in collected.values() if margins]
 
 
 def _populate_combinatoric_margin(
     panel: Any,
-    traces: Sequence[Any] | None,
+    grouped_margins: Sequence[tuple[str, np.ndarray]],
     *,
-    groups: Mapping[str, Sequence[Any]] | None = None,
-    grouped_rel: list[tuple[str, np.ndarray]] | None = None,
-    bins: int | Sequence[float] = 30,
+    bins: int | Sequence[float],
     x_range: tuple[float, float] | None = None,
-    ambiguous_threshold: float | None = 0.03,
+    threshold: float | None = 0.03,
     compact: bool = False,
     external_legend: bool = False,
-) -> list[str]:
-    edges, (x_lo, x_hi) = _resolve_1d_edges(
-        bins,
-        x_range,
-        default_range=(-4.0, 2.0),
-        log=False,
-        bins_name="bins",
-        range_name="x_range",
-    )
+) -> None:
+    """Draw ``log10`` of the relative margins; events below *threshold* count as ambiguous."""
+    edges, (x_lo, x_hi) = _resolve_1d_edges(bins, x_range, (-4.0, 2.0))
+    _set_axes(panel, "log_{10}(#Delta M_{T}^{2} / M_{T,winner}^{2})", (x_lo, x_hi))
 
-    panel.set_x_axis(
-        title="log_{10}(#Delta M_{T}^{2} / M_{T,winner}^{2})",
-        range=(x_lo, x_hi),
-    )
-    panel.set_y_axis(title="Fraction of events / bin")
-    panel.set_grid(x=True, y=True, style="dotted")
-
-    if grouped_rel is None:
-        grouped_rel = _collect_combinatoric_margin_groups(traces, groups)
-
-    # Shaded ambiguous region below threshold.
     legend_labels: list[str] = []
-    if ambiguous_threshold is not None and math.isfinite(float(ambiguous_threshold)) and float(ambiguous_threshold) > 0.0:
-        thresh_log = math.log10(float(ambiguous_threshold))
-        if thresh_log > x_lo:
-            amb_lbl = f"Ambiguous (<{float(ambiguous_threshold) * 100.0:g}%)"
-            panel.add_vspan(
-                x_lo,
-                min(thresh_log, x_hi),
-                color="#BD1F01",
-                alpha=0.12,
-                label=amb_lbl,
-                zorder=1.0,
-            )
-            legend_labels.append(amb_lbl)
-            if thresh_log < x_hi:
-                panel.add_vline(
-                    thresh_log,
-                    color="#BD1F01",
-                    style="dashed",
-                    width=1.6,
-                    zorder=7.0,
-                )
+    if threshold is not None:
+        legend_labels += _add_threshold_region(
+            panel, (x_lo, x_hi), math.log10(threshold), f"Ambiguous (<{threshold * 100.0:g}%)", above=False
+        )
+    if not grouped_margins:
+        _mark_empty(panel, "No events with #geq 2 ISR candidates")
+        return
 
-    # Map exact ties (rels == 0) strictly below edges[0] so they stay finite in _fraction_hist
+    # Map exact ties (margin == 0) strictly below edges[0] so they stay finite in _fraction_hist
     # and are accurately counted as underflow while remaining in the total-sample denominator.
     under_eps = min(1e-300, 10.0 ** (float(edges[0]) - 2.0))
-    all_rels: list[np.ndarray] = []
+    n_groups = len(grouped_margins)
     max_y = 0.0
     total_under = 0
     total_over = 0
-    max_grp_chars = 24 if compact else (30 if external_legend else 26)
-    for idx, (grp_label, rels) in enumerate(grouped_rel):
-        fin_rels = rels[np.isfinite(rels)]
-        if len(fin_rels) == 0:
-            continue
-        all_rels.append(fin_rels)
-        log_vals = np.log10(np.maximum(fin_rels, under_eps))
-        frac, n_u, n_o = _fraction_hist(log_vals, edges, clip=True)
-        total_under += n_u
-        total_over += n_o
-        if frac.size > 0:
-            max_y = max(max_y, float(np.max(frac)))
-        med_rel = float(np.median(fin_rels))
-        med_str = f"{math.log10(med_rel):+.2f}" if med_rel > 0.0 else f"<{x_lo:.1f}"
-        short_grp = _truncate_label(grp_label, max_chars=max_grp_chars)
-        lbl = f"{short_grp} (med {med_str})" if compact else f"{short_grp} (med {med_str}, n={len(fin_rels)})"
-        legend_labels.append(lbl)
+    for idx, (group, margins) in enumerate(grouped_margins):
+        frac, n_under, n_over = _fraction_hist(np.log10(np.maximum(margins, under_eps)), edges)
+        max_y = max(max_y, float(np.max(frac)))
+        total_under += n_under
+        total_over += n_over
+        median = float(np.median(margins))
+        stats = "med " + (f"{math.log10(median):+.2f}" if median > 0.0 else f"<{x_lo:.1f}")
+        if not compact:
+            stats += f", n={len(margins)}"
+        label = f"{_truncate_label(group, 24 if compact else 30 if external_legend else 26)} ({stats})"
+        legend_labels.append(label)
         _add_step_overlay(
             panel,
             frac,
             edges,
-            label=lbl,
-            color=_PALETTE[idx % len(_PALETTE)],
-            style=_LINE_STYLES[idx % len(_LINE_STYLES)],
-            fill_alpha=0.16 if len(grouped_rel) <= 5 else 0.08,
-            line_width=2.1 if len(grouped_rel) <= 6 else 1.8,
-            zorder=4.0 + 0.2 * idx,
+            label=label,
+            series=idx,
+            fill_alpha=0.16 if n_groups <= 5 else 0.08,
+            line_width=2.1 if n_groups <= 6 else 1.8,
         )
 
-    if all_rels:
-        pooled = np.concatenate(all_rels)
-        has_amb_badge = (
-            ambiguous_threshold is not None
-            and math.isfinite(float(ambiguous_threshold))
-            and float(ambiguous_threshold) > 0.0
-        )
-        uo_note = _format_under_over_note(total_under, total_over, compact=compact)
-        badge_lines: list[str] = []
-        if has_amb_badge:
-            assert ambiguous_threshold is not None
-            n_amb = int(np.sum(pooled < float(ambiguous_threshold)))
-            frac_amb = 100.0 * n_amb / len(pooled)
-            badge_lines.append(
-                f"Amb: {frac_amb:.1f}%"
-                if compact
-                else f"Ambiguous: {frac_amb:.1f}% ({n_amb}/{len(pooled)})"
-            )
-        if uo_note is not None:
-            badge_lines.append(uo_note)
+    badge: list[str] = []
+    if threshold is not None:
+        pooled = np.concatenate([margins for _, margins in grouped_margins])
+        n_ambiguous = int(np.count_nonzero(pooled < threshold))
+        percent = f"{100.0 * n_ambiguous / len(pooled):.1f}%"
+        badge.append(f"Amb: {percent}" if compact else f"Ambiguous: {percent} ({n_ambiguous}/{len(pooled)})")
+    badge.append(_under_over_note(total_under, total_over, compact=compact))
+    _add_text_box(
+        panel,
+        badge,
+        size=0.024 if compact else 0.027,
+        bg_alpha=0.86,
+        **(_NOTE_STYLE if threshold is None else _ALERT_STYLE),
+    )
 
-        has_left_badge = bool(badge_lines)
-        if max_y > 0.0:
-            if external_legend:
-                headroom = 1.28 if has_left_badge else 1.18
-            else:
-                headroom = _dynamic_headroom(
-                    len(legend_labels),
-                    compact=compact,
-                    has_left_badge=has_left_badge,
-                )
-            panel.set_y_axis(range=(0.0, max_y * headroom))
-        else:
-            panel.set_y_axis(range=(0.0, 1.0))
-            panel.add_annotation(
-                "All margins outside x_range",
-                0.5,
-                0.5,
-                coords="axes",
-                align="center",
-                color="#555555",
-                bg="#FFFFFF",
-                bg_alpha=0.85,
-            )
-        if badge_lines:
-            panel.add_annotation(
-                "\n".join(badge_lines),
-                0.03,
-                0.94,
-                coords="axes",
-                align="top-left",
-                color="#8B1A00" if has_amb_badge else "#333333",
-                size=0.024 if compact else 0.027,
-                bg="#FFFFFF",
-                bg_alpha=0.86,
-                border="#E2B4AC" if has_amb_badge else "#CCCCCC",
-                rx=3.0,
-                zorder=15.0,
-            )
+    has_badge = any(badge)
+    if external_legend:
+        headroom = 1.28 if has_badge else 1.18
     else:
-        panel.set_y_axis(range=(0.0, 1.0))
-        panel.add_annotation(
-            "No events with #geq 2 ISR candidates",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
+        headroom = _dynamic_headroom(len(legend_labels), compact=compact, has_left_badge=has_badge)
+    panel.set_y_axis(range=(0.0, max_y * headroom))
 
-    if external_legend or not all_rels:
-        panel.legend(pos="none")
-    else:
-        max_len = max((len(s) for s in legend_labels), default=0)
-        leg_sz = 0.024 if compact else (0.025 if max_len > 36 or len(legend_labels) >= 5 else 0.028)
-        panel.legend(
-            pos="top-right",
-            ncol=1,
-            frame=True,
-            bg="#FFFFFF",
-            alpha=0.88,
-            size=leg_sz,
-        )
-    return legend_labels
+    legend_size = 0.024 if compact else 0.025 if _is_crowded_legend(legend_labels, 36) else 0.028
+    _set_legend(panel, "top-right", legend_size, visible=not external_legend)
 
 
-def _edge_display_label(frame: str, sample_obj: Any | None) -> str:
-    if sample_obj is not None and hasattr(sample_obj, "frame_info") and callable(sample_obj.frame_info):
+def _edge_display_label(frame: str, sample: Any | None) -> str:
+    """Label the production edge of *frame*, with its parent read from a ``SolvedTree`` *sample* if possible."""
+    if hasattr(sample, "frame_info"):
         try:
-            info = sample_obj.frame_info(frame)
-            parent_id = info.get("parent")
-            if parent_id is not None and hasattr(sample_obj, "frame_names"):
-                names = sample_obj.frame_names()
-                if 0 <= int(parent_id) < len(names):
-                    p_fmt = _format_frame_tlatex(names[int(parent_id)], max_chars=24)
-                    c_fmt = _format_frame_tlatex(str(frame), max_chars=24)
-                    return f"{p_fmt} #rightarrow {c_fmt}"
-            elif parent_id is None:
-                return _format_frame_tlatex(str(frame), max_chars=24)
-        except Exception:
-            pass
-    if frame in _CANONICAL_EDGE_LABELS:
-        return _CANONICAL_EDGE_LABELS[frame]
-    return str(frame)
+            parent = sample.frame_info(frame)["parent"]
+        except ValueError:  # The first event does not contain this frame.
+            return _CANONICAL_EDGE_LABELS.get(frame, frame)
+        child_label = _format_frame_tlatex(frame, max_chars=24)
+        if parent is None:
+            return child_label
+        return f"{_format_frame_tlatex(sample.frame_names()[parent], max_chars=24)} #rightarrow {child_label}"
+    return _CANONICAL_EDGE_LABELS.get(frame, frame)
 
 
-def _normalize_frames_arg(frames: str | Sequence[str]) -> tuple[str, ...]:
-    """Normalize ``frames`` so a bare string is treated as a single frame name, not characters."""
-    if isinstance(frames, bytes):
-        raise TypeError("frames must be a frame name string or a sequence of frame name strings (not bytes)")
-    if isinstance(frames, str):
-        return (frames,)
-    return tuple(str(f) for f in frames)
-
-
-def _collect_boost_ladder_data(
+def _collect_edge_boosts(
     traces: Sequence[Any],
     frames: str | Sequence[str],
-    qty: str,
+    quantity: str,
 ) -> tuple[list[tuple[str, np.ndarray]], int]:
-    norm_frames = _normalize_frames_arg(frames)
-    sample_obj = traces[0] if len(traces) > 0 else None
+    """Collect ``gamma`` or ``|beta|`` per frame edge as ``(label, values)`` and count the unusable edges."""
+    if isinstance(frames, bytes):
+        raise TypeError("frames must be a frame name string or a sequence of frame name strings (not bytes)")
+    # A bare string is a single frame name, not a sequence of characters.
+    frame_names = [frames] if isinstance(frames, str) else [str(frame) for frame in frames]
+    sample = traces[0] if len(traces) > 0 else None
     per_frame: list[tuple[str, np.ndarray]] = []
     n_dropped = 0
-    for frame in norm_frames:
-        vals: list[float] = []
-        found_any = False
-        for obj in traces:
+    for frame in frame_names:
+        values: list[float] = []
+        found = False
+        for trace in traces:
             try:
-                beta_vec, gamma = obj.edge_boost(frame)
-                found_any = True
-            except ValueError:
+                beta_vector, gamma = trace.edge_boost(frame)
+            except ValueError:  # This event does not contain the frame.
                 continue
-            beta_mag = float(beta_vec.mag) if hasattr(beta_vec, "mag") else float(beta_vec)
-            gamma_f = float(gamma)
-            if qty == "gamma":
-                if not math.isfinite(gamma_f) or (math.isfinite(beta_mag) and beta_mag >= 1.0):
-                    n_dropped += 1
-                    continue
-                vals.append(gamma_f)
+            found = True
+            beta = float(beta_vector.mag)
+            if quantity == "beta":
+                value, usable = beta, math.isfinite(beta)
             else:
-                if not math.isfinite(beta_mag):
-                    n_dropped += 1
-                    continue
-                vals.append(beta_mag)
-        if len(traces) > 0 and not found_any:
+                value, usable = float(gamma), math.isfinite(gamma) and beta < 1.0
+            if usable:
+                values.append(value)
+            else:
+                n_dropped += 1
+        if sample is not None and not found:
             raise ValueError(f"Frame {frame!r} was not found in any provided trace/SolvedTree")
-        lbl = _edge_display_label(str(frame), sample_obj)
-        per_frame.append((lbl, np.asarray(vals, dtype=np.float64)))
+        per_frame.append((_edge_display_label(frame, sample), np.asarray(values, dtype=np.float64)))
     return per_frame, n_dropped
 
 
 def _populate_boost_ladder(
     panel: Any,
-    traces: Sequence[Any],
+    per_frame: Sequence[tuple[str, np.ndarray]],
+    n_dropped: int,
     *,
-    frames: str | Sequence[str] = ("CM", "S", "X2a", "X2b"),
-    per_frame: list[tuple[str, np.ndarray]] | None = None,
-    n_dropped: int = 0,
     quantity: str = "gamma",
-    bins: int | Sequence[float] = 36,
+    bins: int | Sequence[float],
     x_range: tuple[float, float] | None = None,
     log_x: bool | None = None,
     log_y: bool | None = None,
     warn_gamma: float | None = 20.0,
     compact: bool = False,
     external_legend: bool = False,
-) -> list[str]:
-    qty = quantity.strip().lower()
-    if qty not in ("gamma", "beta"):
-        raise ValueError(f"quantity must be 'gamma' or 'beta' (got {quantity!r})")
+) -> None:
+    is_gamma = quantity == "gamma"
+    log_x = is_gamma if log_x is None else bool(log_x)
+    log_y = is_gamma if log_y is None else bool(log_y)
 
-    eff_log_x = (qty == "gamma") if log_x is None else bool(log_x)
-    eff_log_y = (qty == "gamma") if log_y is None else bool(log_y)
-
-    if per_frame is None:
-        per_frame, n_dropped = _collect_boost_ladder_data(traces, frames, qty)
-
-    non_empty = [arr for _, arr in per_frame if len(arr) > 0]
-    pooled = np.concatenate(non_empty) if non_empty else np.empty(0, dtype=np.float64)
-
-    if _is_edge_sequence(bins):
-        edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins,
-            x_range,
-            default_range=(1.0, 30.0) if qty == "gamma" else (0.0, 1.0),
-            log=eff_log_x,
-            bins_name="bins",
-            range_name="x_range",
-        )
+    if is_gamma:
+        pooled = np.concatenate([np.empty(0), *(values for _, values in per_frame)])
+        gamma_max = float(np.percentile(pooled, 99.5)) * 1.4 if len(pooled) > 0 else 30.0
+        default_range = (1.0, max(gamma_max, 10.0 if warn_gamma is None else warn_gamma * 2.0, 5.0))
     else:
-        if x_range is not None:
-            # Respect the user's explicit positive x_range verbatim in log-x mode.
-            x_lo, x_hi = _validate_range("x_range", x_range, strictly_positive=eff_log_x)
-        elif qty == "gamma":
-            x_lo = 1.0
-            hi_data = float(np.percentile(pooled, 99.5)) * 1.4 if len(pooled) > 0 else 30.0
-            hi_warn = float(warn_gamma) * 2.0 if (warn_gamma is not None and math.isfinite(float(warn_gamma))) else 10.0
-            x_hi = max(hi_data, hi_warn, 5.0)
-            if x_hi <= x_lo:
-                x_hi = x_lo * 10.0 if eff_log_x else x_lo + 1.0
-        else:
-            x_lo, x_hi = (1e-3, 1.0) if eff_log_x else (0.0, 1.0)
-        edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins,
-            (x_lo, x_hi),
-            default_range=(x_lo, x_hi),
-            log=eff_log_x,
-            bins_name="bins",
-            range_name="x_range",
-        )
+        default_range = (1e-3 if log_x else 0.0, 1.0)
+    edges, (x_lo, x_hi) = _resolve_1d_edges(bins, x_range, default_range, log=log_x)
 
-    x_title = "Edge Lorentz factor #gamma" if qty == "gamma" else "Edge boost |#beta|"
-    panel.set_x_axis(title=x_title, range=(x_lo, x_hi), log=eff_log_x)
-    panel.set_y_axis(title="Fraction of events / bin", log=eff_log_y)
+    x_title = "Edge Lorentz factor #gamma" if is_gamma else "Edge boost |#beta|"
+    panel.set_x_axis(title=x_title, range=(x_lo, x_hi), log=log_x)
+    panel.set_y_axis(title="Fraction of events / bin", log=log_y)
     panel.set_grid(x=True, y=True, style="dotted")
 
     legend_labels: list[str] = []
-    if (
-        qty == "gamma"
-        and warn_gamma is not None
-        and math.isfinite(float(warn_gamma))
-        and float(warn_gamma) < x_hi
-    ):
-        wg = float(warn_gamma)
-        w_lbl = f"#gamma > {wg:g}"
-        panel.add_vspan(
-            max(wg, x_lo),
-            x_hi,
-            color="#BD1F01",
-            alpha=0.12,
-            label=w_lbl,
-            zorder=1.0,
+    if is_gamma and warn_gamma is not None:
+        legend_labels += _add_threshold_region(
+            panel, (x_lo, x_hi), warn_gamma, f"#gamma > {warn_gamma:g}", above=True
         )
-        legend_labels.append(w_lbl)
-        if wg > x_lo:
-            panel.add_vline(wg, color="#BD1F01", style="dashed", width=1.6, zorder=7.0)
 
+    n_frames = len(per_frame)
     max_y = 0.0
-    min_pos = math.inf
-    any_plotted = False
+    min_positive = math.inf
     total_under = 0
     total_over = 0
-    max_edge_chars = 22 if compact else (30 if external_legend else 26)
-    for idx, (edge_lbl, arr) in enumerate(per_frame):
-        if len(arr) == 0:
+    for idx, (edge_label, values) in enumerate(per_frame):
+        if len(values) == 0:
             continue
-        any_plotted = True
-        frac, n_u, n_o = _fraction_hist(arr, edges, clip=True)
-        total_under += n_u
-        total_over += n_o
-        if frac.size > 0:
-            max_y = max(max_y, float(np.max(frac)))
-            pos_bins = frac[frac > 0.0]
-            if pos_bins.size > 0:
-                min_pos = min(min_pos, float(np.min(pos_bins)))
-        med = float(np.median(arr))
-        p99 = float(np.percentile(arr, 99.0))
-        short_edge = _truncate_edge_label(edge_lbl, max_chars=max_edge_chars)
-        if qty == "gamma":
-            lbl = (
-                f"{short_edge} ({med:.2f} / {p99:.1f})"
-                if compact
-                else f"{short_edge} (med {med:.2f}, p99 {p99:.1f})"
-            )
-        else:
-            lbl = (
-                f"{short_edge} ({med:.2f} / {p99:.2f})"
-                if compact
-                else f"{short_edge} (med {med:.2f}, p99 {p99:.2f})"
-            )
-        legend_labels.append(lbl)
+        frac, n_under, n_over = _fraction_hist(values, edges)
+        max_y = max(max_y, float(np.max(frac)))
+        min_positive = min(min_positive, float(np.min(frac[frac > 0.0])))
+        total_under += n_under
+        total_over += n_over
+        median = f"{np.median(values):.2f}"
+        p99 = f"{np.percentile(values, 99.0):{'.1f' if is_gamma else '.2f'}}"
+        short_edge = _truncate_edge_label(edge_label, 22 if compact else 30 if external_legend else 26)
+        stats = f"{median} / {p99}" if compact else f"med {median}, p99 {p99}"
+        label = f"{short_edge} ({stats})"
+        legend_labels.append(label)
         _add_step_overlay(
             panel,
             frac,
             edges,
-            label=lbl,
-            color=_PALETTE[idx % len(_PALETTE)],
-            style=_LINE_STYLES[idx % len(_LINE_STYLES)],
-            fill_alpha=0.15 if len(per_frame) <= 5 else 0.08,
-            line_width=2.1 if len(per_frame) <= 6 else 1.8,
-            zorder=4.0 + 0.2 * idx,
+            label=label,
+            series=idx,
+            fill_alpha=0.15 if n_frames <= 5 else 0.08,
+            line_width=2.1 if n_frames <= 6 else 1.8,
         )
 
-    note_lines: list[str] = []
+    note: list[str] = []
     if n_dropped > 0:
-        note_lines.append(
+        note.append(
             f"Dropped: {n_dropped} (#beta #geq 1)"
             if compact
             else f"Dropped {n_dropped} edge(s) (#beta #geq 1 / non-finite)"
         )
-    uo_note = _format_under_over_note(total_under, total_over, compact=compact)
-    if uo_note is not None:
-        note_lines.append(uo_note)
+    note.append(_under_over_note(total_under, total_over, compact=compact))
 
-    if any_plotted and max_y > 0.0:
-        if eff_log_y:
-            # Do not clamp y_lo at 1e-4 so rare high-gamma tails (< 1e-4) stay visible.
-            y_lo = min(0.05, min_pos * 0.4) if math.isfinite(min_pos) else 1e-4
-            if external_legend:
-                log_mult = 4.5
-            else:
-                # Extra decades of headroom so multi-row legends sit cleanly above peaks.
-                log_mult = (22.0 if compact else 14.0) * (1.55 ** max(0, len(legend_labels) - 4))
-            y_hi = max(2.0, max_y * min(log_mult, 250.0))
-            if y_hi <= y_lo * 10.0:
-                y_hi = y_lo * 100.0
-            panel.set_y_axis(range=(y_lo, y_hi), log=True)
-        else:
-            headroom = (
-                1.22
-                if external_legend
-                else _dynamic_headroom(
-                    len(legend_labels),
-                    compact=compact,
-                    has_left_badge=bool(note_lines),
-                )
-            )
-            panel.set_y_axis(range=(0.0, max_y * headroom), log=False)
+    if max_y == 0.0:
+        y_range = (1e-3 if log_y else 0.0, 1.0)
+        _add_center_note(panel, "No boost samples available")
+    elif log_y:
+        # Extra decades of headroom so multi-row legends sit cleanly above peaks.
+        headroom = 4.5 if external_legend else (22.0 if compact else 14.0) * 1.55 ** max(0, len(legend_labels) - 4)
+        # Follow the smallest filled bin so rare high-gamma tails (< 1e-4) stay visible.
+        y_range = (min(0.05, min_positive * 0.4), max(2.0, max_y * min(headroom, 250.0)))
     else:
-        if eff_log_y:
-            panel.set_y_axis(range=(1e-3, 1.0), log=True)
-        else:
-            panel.set_y_axis(range=(0.0, 1.0), log=False)
-        panel.add_annotation(
-            "No boost samples in range" if any_plotted else "No boost samples available",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
+        headroom = _dynamic_headroom(len(legend_labels), compact=compact, has_left_badge=any(note))
+        y_range = (0.0, max_y * (1.22 if external_legend else headroom))
+    panel.set_y_axis(range=y_range, log=log_y)
 
-    if note_lines:
-        note_pos = "top-left" if qty == "gamma" else "top-right"
-        note_x = 0.03 if note_pos == "top-left" else 0.97
-        panel.add_annotation(
-            "\n".join(note_lines),
-            note_x,
-            0.94,
-            coords="axes",
-            align=note_pos,
-            color="#8B1A00" if n_dropped > 0 else "#333333",
-            size=0.023 if compact else 0.026,
-            bg="#FFFFFF",
-            bg_alpha=0.88,
-            border="#E2B4AC" if n_dropped > 0 else "#CCCCCC",
-            rx=3.0,
-            zorder=15.0,
-        )
-
-    if external_legend or not any_plotted:
-        panel.legend(pos="none")
-    else:
-        leg_pos = "top-right" if qty == "gamma" else "top-left"
-        max_len = max((len(s) for s in legend_labels), default=0)
-        leg_sz = 0.024 if compact else (0.024 if max_len > 36 or len(legend_labels) >= 5 else 0.028)
-        panel.legend(
-            pos=leg_pos,
-            ncol=1,
-            frame=True,
-            bg="#FFFFFF",
-            alpha=0.88,
-            size=leg_sz,
-        )
-    return legend_labels
+    # The gamma spectrum falls and the beta spectrum rises, so note and legend swap corners.
+    _add_text_box(
+        panel,
+        note,
+        "top-left" if is_gamma else "top-right",
+        size=0.023 if compact else 0.026,
+        **(_ALERT_STYLE if n_dropped > 0 else _NOTE_STYLE),
+    )
+    _set_legend(
+        panel,
+        "top-right" if is_gamma else "top-left",
+        0.024 if compact or _is_crowded_legend(legend_labels, 36) else 0.028,
+        visible=max_y > 0.0 and not external_legend,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1621,20 +1275,10 @@ def isr_plateau(
         Optional output path (``.png``, ``.pdf``, ``.svg``) and raster DPI.
     """
     hf = _import_hep_fig()
-    src = _normalize_result_source(result)
-    pt_isr, r_isr = _extract_valid_pair(src, "pt_isr", "r_isr")
-
-    fig = _make_figure(
-        hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        width=840.0,
-        height=600.0,
-    )
-    panel = fig.panel(id="isr_plateau", title=title)
+    pt_isr, r_isr = _valid_columns(_normalize_result_source(result), "pt_isr", "r_isr")
+    fig = _make_figure(hf, experiment, status, lumi, width=840.0, height=600.0)
     _populate_isr_plateau(
-        panel,
+        fig.panel(id="isr_plateau", title=title),
         pt_isr,
         r_isr,
         pt_range=pt_range,
@@ -1677,48 +1321,70 @@ def combinatoric_margin(
     sidebar so histogram peaks are never obscured.
     """
     hf = _import_hep_fig()
-    _resolve_1d_edges(bins, x_range, default_range=(-4.0, 2.0), log=False)
-    grouped_rel = _collect_combinatoric_margin_groups(traces, groups)
-    est_labels = [lbl for lbl, _ in grouped_rel]
-    if ambiguous_threshold is not None and math.isfinite(float(ambiguous_threshold)) and float(ambiguous_threshold) > 0.0:
-        est_labels.append("Ambiguous")
-    use_sidebar = bool(grouped_rel) and _should_use_sidebar_legend(
-        est_labels,
-        max_in_frame=5,
-        max_label_chars=24,
-    )
-    n_rows = len(est_labels)
-    fig_h = max(580.0, 44.0 * n_rows + 140.0) if use_sidebar else 580.0
+    threshold = _finite_or_none(ambiguous_threshold)
+    if threshold is not None and threshold <= 0.0:
+        threshold = None
+    grouped_margins = _collect_margin_groups(traces, groups)
+
+    legend_labels = [group for group, _ in grouped_margins]
+    if threshold is not None:
+        legend_labels.append("Ambiguous")
+    n_rows = len(legend_labels)
+    use_sidebar = _needs_sidebar_legend(legend_labels, 24)
     fig = _make_figure(
         hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
+        experiment,
+        status,
+        lumi,
         width=1120.0 if use_sidebar else 820.0,
-        height=min(fig_h, 1100.0),
+        height=min(max(580.0, 44.0 * n_rows + 140.0), 1100.0) if use_sidebar else 580.0,
     )
-    panel = fig.panel(id="combinatoric_margin", title=title)
     _populate_combinatoric_margin(
-        panel,
-        traces,
-        groups=groups,
-        grouped_rel=grouped_rel,
+        fig.panel(id="combinatoric_margin", title=title),
+        grouped_margins,
         bins=bins,
         x_range=x_range,
-        ambiguous_threshold=ambiguous_threshold,
-        compact=False,
+        threshold=threshold,
         external_legend=use_sidebar,
     )
     if use_sidebar:
-        sb = fig.sidebar_right(width_frac=0.33)
-        sb.add_legend(
-            title="Groups",
-            panel=0,
-            ncol=1 if n_rows <= 14 else 2,
-            frame=True,
-            size=0.023 if n_rows <= 10 else 0.019,
-        )
+        _add_sidebar_legend(fig, "Groups", n_rows)
     return _maybe_save(fig, out, dpi)
+
+
+def _add_reference_lines(panel: Any, references: Sequence[tuple[str, float]], x_range: tuple[float, float]) -> None:
+    """Draw labelled vertical lines, staggering the labels of lines that sit close to each other in x."""
+    x_lo, x_hi = x_range
+    y_slots = (0.62, 0.50, 0.38, 0.26, 0.74, 0.16)
+    placed: list[tuple[float, float]] = []
+    for label, value in sorted(references, key=lambda reference: reference[1]):
+        panel.add_vline(value, color="#222222", style="dashed", width=1.6, zorder=9.0)
+        x_frac = (value - x_lo) / (x_hi - x_lo)
+        if not 0.0 <= x_frac <= 1.0:
+            continue
+        label_on_left = x_frac > 0.62
+        x = max(0.04, x_frac - 0.02) if label_on_left else min(0.96, x_frac + 0.02)
+        # Pick the first vertical slot that stays clear of nearby placed labels.
+        for y in y_slots:
+            if all(abs(x - other_x) > 0.22 or abs(y - other_y) > 0.10 for other_x, other_y in placed):
+                break
+        else:
+            y = y_slots[len(placed) % len(y_slots)]
+        placed.append((x, y))
+        panel.add_annotation(
+            _truncate_label(label, 26),
+            x,
+            y,
+            coords="axes",
+            align="right" if label_on_left else "left",
+            color="#222222",
+            size=0.029 if len(references) <= 4 else 0.024,
+            bg="#FFFFFF",
+            bg_alpha=0.88,
+            border="#CCCCCC",
+            rx=3.0,
+            zorder=15.0,
+        )
 
 
 def jigsaw_comparison(
@@ -1754,232 +1420,96 @@ def jigsaw_comparison(
     if not series:
         raise ValueError("jigsaw_comparison requires at least one entry in series")
 
-    resolved: list[tuple[str, np.ndarray]] = []
+    labels: list[str] = []
+    samples: list[np.ndarray] = []
     for label, raw in series.items():
-        if (
-            isinstance(raw, tuple)
-            and len(raw) == 3
-            and hasattr(raw[0], "analyze")
-            and callable(raw[0].analyze)
-        ):
-            arr = _solve_tree_series(raw[0], raw[1], raw[2])
-        else:
-            arr = _to_1d_float(raw)
-        resolved.append((str(label), arr[np.isfinite(arr)]))
+        is_tree_series = isinstance(raw, tuple) and len(raw) == 3 and hasattr(raw[0], "analyze")
+        values = _solve_tree_series(*raw) if is_tree_series else _to_1d_float(raw)
+        labels.append(_truncate_label(label, 36))
+        samples.append(values[np.isfinite(values)])
+    references = [(str(label), float(value)) for label, value in (reference_lines or {}).items()]
+    references = [(label, value) for label, value in references if math.isfinite(value)]
 
-    non_empty = [arr for _, arr in resolved if len(arr) > 0]
-    pooled = np.concatenate(non_empty) if non_empty else np.empty(0, dtype=np.float64)
+    default_lo, default_hi = _auto_range(np.concatenate(samples), pad_frac=0.08)
+    if references:
+        reference_values = [value for _, value in references]
+        margin = 0.05 * max(default_hi - default_lo, 1.0)
+        default_lo = min(default_lo, min(reference_values) - margin)
+        default_hi = max(default_hi, max(reference_values) + margin)
+    edges, eff_x_range = _resolve_1d_edges(bins, x_range, (default_lo, default_hi))
 
-    if _is_edge_sequence(bins):
-        edges, eff_x_range = _resolve_1d_edges(
-            bins,
-            x_range,
-            default_range=(0.0, 1.0),
-            log=False,
-            bins_name="bins",
-            range_name="x_range",
-        )
-    else:
-        n_bins = _validate_bin_count(bins, name="bins")
-        if x_range is not None:
-            eff_x_range = _validate_range("x_range", x_range)
-        else:
-            eff_x_range = _auto_range(
-                pooled,
-                lo_pct=1.0,
-                hi_pct=99.0,
-                pad_frac=0.08,
-                fallback=(0.0, 1.0),
-            )
-            if reference_lines:
-                ref_vals = [float(v) for v in reference_lines.values() if math.isfinite(float(v))]
-                if ref_vals:
-                    lo = min(eff_x_range[0], min(ref_vals) - 0.05 * max(eff_x_range[1] - eff_x_range[0], 1.0))
-                    hi = max(eff_x_range[1], max(ref_vals) + 0.05 * max(eff_x_range[1] - eff_x_range[0], 1.0))
-                    eff_x_range = (lo, hi)
-        eff_x_range = _validate_range("x_range", eff_x_range)
-        edges = np.linspace(eff_x_range[0], eff_x_range[1], n_bins + 1)
-
-    show_ratio = bool(ratio) and len(resolved) >= 2
-    if show_ratio:
-        eff_ratio_range = _validate_range("ratio_range", ratio_range)
-    else:
-        eff_ratio_range = (float(ratio_range[0]), float(ratio_range[1]))
-
-    series_labels = [_truncate_label(lbl, max_chars=36) for lbl, _ in resolved]
-    use_sidebar = _should_use_sidebar_legend(
-        series_labels,
-        max_in_frame=5,
-        max_label_chars=34,
-    )
-    base_h = 700.0 if show_ratio else 580.0
-    fig_h = max(base_h, 40.0 * len(series_labels) + 180.0) if use_sidebar else base_h
+    n_series = len(samples)
+    show_ratio = bool(ratio) and n_series >= 2
+    use_sidebar = _needs_sidebar_legend(labels, 34)
+    height = 700.0 if show_ratio else 580.0
     fig = _make_figure(
         hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        suptitle=title if show_ratio else None,
+        experiment,
+        status,
+        lumi,
         width=1120.0 if use_sidebar else 840.0,
-        height=min(fig_h, 1100.0),
+        height=min(max(height, 40.0 * n_series + 180.0), 1100.0) if use_sidebar else height,
+        suptitle=title if show_ratio else None,
     )
-
-    eff_y_title = y_title if y_title is not None else (
-        "Normalized events / bin" if normalize else "Events / bin"
-    )
+    if y_title is None:
+        y_title = "Normalized events / bin" if normalize else "Events / bin"
     main = fig.panel(
         id="main",
         title=None if show_ratio else title,
         x_title=x_title,
-        y_title=eff_y_title,
+        y_title=y_title,
         x_range=eff_x_range,
-        edges=edges.tolist(),
+        edges=edges,
         grid=True,
         grid_style="dotted",
         height=3.0,
     )
 
-    hists: list[tuple[str, np.ndarray, str, str]] = []
-    max_y = 0.0
+    histograms: list[np.ndarray] = []
     total_under = 0
     total_over = 0
-    for idx, ((_, arr), disp_lbl) in enumerate(zip(resolved, series_labels)):
-        frac, n_u, n_o = _fraction_hist(arr, edges, clip=True)
-        total_under += n_u
-        total_over += n_o
-        vals = frac if normalize else (frac * float(len(arr)))
-        if vals.size > 0:
-            max_y = max(max_y, float(np.max(vals)))
-        col = _PALETTE[idx % len(_PALETTE)]
-        sty = _LINE_STYLES[idx % len(_LINE_STYLES)]
+    for idx, (label, values) in enumerate(zip(labels, samples)):
+        frac, n_under, n_over = _fraction_hist(values, edges)
+        total_under += n_under
+        total_over += n_over
+        histograms.append(frac if normalize else frac * len(values))
         _add_step_overlay(
             main,
-            vals,
+            histograms[-1],
             edges,
-            label=disp_lbl,
-            color=col,
-            style=sty,
-            fill_alpha=0.14 if len(resolved) <= 5 else 0.07,
-            line_width=2.2 if len(resolved) <= 6 else 1.8,
-            zorder=4.0 + 0.2 * idx,
+            label=label,
+            series=idx,
+            fill_alpha=0.14 if n_series <= 5 else 0.07,
+            line_width=2.2 if n_series <= 6 else 1.8,
         )
-        hists.append((disp_lbl, vals, col, sty))
 
-    uo_note = _format_under_over_note(total_under, total_over, compact=False)
+    note = _under_over_note(total_under, total_over)
+    max_y = float(np.max(histograms))
     if max_y > 0.0:
-        headroom = (
-            1.28 if (use_sidebar and uo_note) else (1.24 if use_sidebar else _dynamic_headroom(len(series_labels), has_left_badge=bool(uo_note)))
-        )
+        if use_sidebar:
+            headroom = 1.28 if note else 1.24
+        else:
+            headroom = _dynamic_headroom(n_series, has_left_badge=bool(note))
         main.set_y_axis(range=(0.0, max_y * headroom))
     else:
         main.set_y_axis(range=(0.0, 1.0))
-        main.add_annotation(
-            "No finite events in range",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
+        _add_center_note(main, "No finite events in range")
+    _add_text_box(main, [note], size=0.026, bg_alpha=0.86, **_NOTE_STYLE)
+    _add_reference_lines(main, references, eff_x_range)
 
-    if uo_note is not None:
-        main.add_annotation(
-            uo_note,
-            0.03,
-            0.94,
-            coords="axes",
-            align="top-left",
-            color="#333333",
-            size=0.026,
-            bg="#FFFFFF",
-            bg_alpha=0.86,
-            border="#CCCCCC",
-            rx=3.0,
-            zorder=15.0,
-        )
-
-    if reference_lines:
-        x_span = max(eff_x_range[1] - eff_x_range[0], 1e-12)
-        sorted_refs: list[tuple[float, float, str]] = []
-        for ref_lbl, x_val in reference_lines.items():
-            xv = float(x_val)
-            if math.isfinite(xv):
-                fx = (xv - eff_x_range[0]) / x_span
-                sorted_refs.append((fx, xv, _truncate_label(str(ref_lbl), max_chars=26)))
-        sorted_refs.sort(key=lambda t: t[0])
-
-        # Stagger annotation y-positions cleanly when multiple reference lines sit close in x.
-        y_slots = [0.62, 0.50, 0.38, 0.26, 0.74, 0.16]
-        placed: list[tuple[float, float]] = []
-        ref_font = 0.029 if len(sorted_refs) <= 4 else 0.024
-        for fx, xv, ref_lbl in sorted_refs:
-            main.add_vline(
-                xv,
-                color="#222222",
-                style="dashed",
-                width=1.6,
-                zorder=9.0,
-            )
-            if 0.0 <= fx <= 1.0:
-                place_left = fx > 0.62
-                tx = max(0.04, fx - 0.02) if place_left else min(0.96, fx + 0.02)
-                # Pick first vertical slot that stays clear of nearby placed labels.
-                chosen_ty = y_slots[0]
-                for cand_ty in y_slots:
-                    if all(abs(tx - px) > 0.22 or abs(cand_ty - py) > 0.10 for px, py in placed):
-                        chosen_ty = cand_ty
-                        break
-                else:
-                    chosen_ty = y_slots[len(placed) % len(y_slots)]
-                placed.append((tx, chosen_ty))
-                main.add_annotation(
-                    ref_lbl,
-                    tx,
-                    chosen_ty,
-                    coords="axes",
-                    align="right" if place_left else "left",
-                    color="#222222",
-                    size=ref_font,
-                    bg="#FFFFFF",
-                    bg_alpha=0.88,
-                    border="#CCCCCC",
-                    rx=3.0,
-                    zorder=15.0,
-                )
-
+    legend_size = 0.025 if _is_crowded_legend(labels, 28) else 0.029
+    _set_legend(main, "top-right", legend_size, visible=not use_sidebar)
     if use_sidebar:
-        main.legend(pos="none")
-        sb = fig.sidebar_right(width_frac=0.30)
-        sb.add_legend(
-            title="Rules",
-            panel=0,
-            ncol=1 if len(series_labels) <= 14 else 2,
-            frame=True,
-            size=0.024 if len(series_labels) <= 10 else 0.020,
-        )
-    else:
-        max_len = max((len(s) for s in series_labels), default=0)
-        leg_sz = 0.025 if max_len > 28 or len(series_labels) >= 5 else 0.029
-        main.legend(
-            pos="top-right",
-            ncol=1,
-            frame=True,
-            bg="#FFFFFF",
-            alpha=0.88,
-            size=leg_sz,
-        )
+        _add_sidebar_legend(fig, "Rules", n_series, width_frac=0.30, sizes=(0.024, 0.020))
 
     if show_ratio:
-        base_vals = hists[0][1]
         pad = fig.panel(
             id="ratio",
             x_title=x_title,
             y_title="Rule / Baseline",
             x_range=eff_x_range,
-            y_range=eff_ratio_range,
-            edges=edges.tolist(),
+            y_range=_validate_range("ratio_range", ratio_range),
+            edges=edges,
             grid_y=True,
             grid_style="dotted",
             header=False,
@@ -1987,29 +1517,51 @@ def jigsaw_comparison(
         )
         pad.legend(pos="none")
         pad.add_hline(1.0, color="#444444", style="dashed", width=1.3, zorder=1.0)
-        if reference_lines:
-            for x_val in reference_lines.values():
-                xv = float(x_val)
-                if math.isfinite(xv):
-                    pad.add_vline(xv, color="#222222", style="dashed", width=1.1, zorder=1.5)
+        for _, value in references:
+            pad.add_vline(value, color="#222222", style="dashed", width=1.1, zorder=1.5)
 
-        for idx in range(1, len(hists)):
-            _, vals, col, sty = hists[idx]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                rat = np.where(base_vals > 0.0, vals / base_vals, np.nan)
-            xs, ys = _step_curve_points(edges, rat)
-            if xs:
+        baseline = histograms[0]
+        has_baseline = baseline > 0.0  # The ratio line breaks where the baseline is empty.
+        for idx in range(1, n_series):
+            relative = np.divide(histograms[idx], baseline, out=np.full(len(baseline), np.nan), where=has_baseline)
+            if np.any(has_baseline):
+                color, line_style = _series_look(idx)
                 pad.add_curve(
-                    xs,
-                    ys,
-                    color=col,
-                    style=sty,
+                    np.repeat(edges, 2)[1:-1],
+                    np.repeat(relative, 2),
+                    color=color,
+                    style=line_style,
                     width=2.0,
                     round=False,
                     zorder=4.0 + 0.2 * idx,
                 )
 
     return _maybe_save(fig, out, dpi)
+
+
+def _default_correlation_fields(source: Any) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return the available ``(field, label)`` pairs of the Mass/ISR block and of the angular block."""
+    mass_fields = [
+        ("pt_isr", "p_{T}^{ISR}"),
+        ("r_isr", "R_{ISR}"),
+        ("m_perp", "M_{#perp}"),
+        ("gamma_t", "#gamma_{#perp}"),
+    ]
+    angular_fields = [
+        ("cos_cm", "cos#theta_{CM}"),
+        ("cos_s", "cos#theta_{S}"),
+        ("dphi_cm_i", "#Delta#phi_{CM,I}"),
+    ]
+    mass_block = [pair for pair in mass_fields if _has_field(source, pair[0])]
+    angular_block = [pair for pair in angular_fields if _has_field(source, pair[0])]
+    if not angular_block and _has_field(source, "dphi_met_v"):
+        angular_block = [("dphi_met_v", "#Delta#phi_{MET,V}")]
+    if not mass_block and not angular_block:
+        raise ValueError(
+            "correlation_matrix found none of the default observable fields in result; "
+            "pass explicit observables={...} instead"
+        )
+    return mass_block, angular_block
 
 
 def correlation_matrix(
@@ -2036,219 +1588,100 @@ def correlation_matrix(
     and ``"spearman"`` rank correlations using pure NumPy.
     """
     hf = _import_hep_fig()
-    meth = method.strip().lower()
-    if meth not in ("pearson", "spearman"):
+    corr_method = method.strip().lower()
+    if corr_method not in ("pearson", "spearman"):
         raise ValueError(f"method must be 'pearson' or 'spearman' (got {method!r})")
 
-    labels: list[str] = []
-    columns: list[np.ndarray] = []
-    auto_dividers: list[int] = []
-
-    src = _normalize_result_source(result) if result is not None else None
-    vmask: np.ndarray | None = None
-    n_total: int | None = None
-
-    if observables is not None:
-        if isinstance(observables, Mapping):
-            for lbl, raw in observables.items():
-                labels.append(str(lbl))
-                columns.append(_to_1d_float(raw))
-            if columns:
-                n_len = len(columns[0])
-                for lbl, col in zip(labels, columns):
-                    if len(col) != n_len:
-                        raise ValueError(
-                            f"Observable {lbl!r} length ({len(col)}) != first observable length ({n_len})"
-                        )
-                if src is not None and _has_field(src, "valid"):
-                    raw_valid = (
-                        _to_1d_bool(src["valid"])
-                        if isinstance(src, Mapping)
-                        else _to_1d_bool(src.valid)
-                    )
-                    n_total = len(raw_valid)
-                    n_valid_res = int(raw_valid.sum())
-                    vmask = raw_valid
-                    if n_len == n_total:
-                        columns = [c[raw_valid] for c in columns]
-                    elif n_len == n_valid_res:
-                        # Caller supplied arrays already filtered to valid events.
-                        pass
-                    else:
-                        raise ValueError(
-                            f"Observable length ({n_len}) matches neither total events ({n_total}) "
-                            f"nor valid events ({n_valid_res}) in result.valid"
-                        )
-                else:
-                    n_total = n_len
-                    vmask = np.ones(n_len, dtype=np.bool_)
-        else:
-            if src is None:
-                raise ValueError(
-                    "correlation_matrix requires a result object when observables is a sequence of (field, label) pairs"
-                )
-            raw_cols: list[np.ndarray] = []
-            for field_name, lbl in observables:
-                raw = _extract_raw_field(src, field_name)
-                if n_total is None:
-                    n_total = len(raw)
-                elif len(raw) != n_total:
-                    raise ValueError(
-                        f"Observable field {field_name!r} length ({len(raw)}) != first field length ({n_total})"
-                    )
-                labels.append(str(lbl))
-                raw_cols.append(raw)
-            if n_total is not None:
-                vmask = _extract_valid_mask(src, n_total)
-                columns = [c[vmask] for c in raw_cols]
+    source = _normalize_result_source(result)
+    block_ends: list[int] = []
+    if isinstance(observables, Mapping):
+        labels = [str(label) for label in observables]
+        columns = [_to_1d_float(raw) for raw in observables.values()]
     else:
-        if src is None:
+        if source is None:
             raise ValueError(
                 "correlation_matrix requires result or explicit observables={...}"
+                if observables is None
+                else "correlation_matrix requires a result object when observables is a sequence of "
+                "(field, label) pairs"
             )
-        mass_candidates = [
-            ("pt_isr", "p_{T}^{ISR}"),
-            ("r_isr", "R_{ISR}"),
-            ("m_perp", "M_{#perp}"),
-            ("gamma_t", "#gamma_{#perp}"),
-        ]
-        mass_block = [(f, l) for f, l in mass_candidates if _has_field(src, f)]
-        angular_candidates = [
-            ("cos_cm", "cos#theta_{CM}"),
-            ("cos_s", "cos#theta_{S}"),
-            ("dphi_cm_i", "#Delta#phi_{CM,I}"),
-        ]
-        angular_block = [(f, l) for f, l in angular_candidates if _has_field(src, f)]
-        if not angular_block and _has_field(src, "dphi_met_v"):
-            angular_block = [("dphi_met_v", "#Delta#phi_{MET,V}")]
-
-        first_candidates = mass_block or angular_block
-        if not first_candidates:
-            raise ValueError(
-                "correlation_matrix found none of the default observable fields in result; "
-                "pass explicit observables={...} instead"
-            )
-        extracted_cache: dict[str, np.ndarray] = {}
-        first_field = first_candidates[0][0]
-        first_raw = _extract_raw_field(src, first_field)
-        extracted_cache[first_field] = first_raw
-        n_total = len(first_raw)
-        vmask = _extract_valid_mask(src, n_total)
-
-        for field_name, lbl in mass_block:
-            arr = extracted_cache.get(field_name)
-            if arr is None:
-                arr = _extract_raw_field(src, field_name)
-            if len(arr) != n_total:
-                raise ValueError(
-                    f"Field {field_name!r} length ({len(arr)}) != {first_field!r} length ({n_total})"
-                )
-            labels.append(lbl)
-            columns.append(arr[vmask])
-
-        if angular_block:
-            if labels:
-                auto_dividers.append(len(labels))
-            for field_name, lbl in angular_block:
-                arr = extracted_cache.get(field_name)
-                if arr is None:
-                    arr = _extract_raw_field(src, field_name)
-                if len(arr) != n_total:
-                    raise ValueError(
-                        f"Field {field_name!r} length ({len(arr)}) != {first_field!r} length ({n_total})"
-                    )
-                labels.append(lbl)
-                columns.append(arr[vmask])
-
-    # Honor traces= in all modes (both default and explicit observables=).
-    if traces is not None:
-        if columns:
-            n_col = len(columns[0])
-            if vmask is not None and len(traces) == len(vmask):
-                aligned_traces = [t for t, ok in zip(traces, vmask) if bool(ok)]
-                if len(aligned_traces) != n_col:
-                    raise ValueError(
-                        f"Masked traces length ({len(aligned_traces)}) does not match observable length ({n_col})"
-                    )
-            elif len(traces) == n_col:
-                aligned_traces = list(traces)
-            else:
-                expected_total = len(vmask) if vmask is not None else n_col
-                raise ValueError(
-                    f"traces length ({len(traces)}) must match either total events ({expected_total}) "
-                    f"or valid events ({n_col})"
-                )
+        if observables is None:
+            mass_block, angular_block = _default_correlation_fields(source)
+            block_ends.append(len(mass_block))
+            fields = mass_block + angular_block
         else:
-            if src is not None and _has_field(src, "valid"):
-                raw_valid = (
-                    _to_1d_bool(src["valid"])
-                    if isinstance(src, Mapping)
-                    else _to_1d_bool(src.valid)
-                )
-                if len(traces) == len(raw_valid):
-                    aligned_traces = [t for t, ok in zip(traces, raw_valid) if bool(ok)]
-                elif len(traces) == int(raw_valid.sum()):
-                    aligned_traces = list(traces)
-                else:
-                    raise ValueError(
-                        f"traces length ({len(traces)}) must match either total events ({len(raw_valid)}) "
-                        f"or valid events ({int(raw_valid.sum())})"
-                    )
-            else:
-                aligned_traces = list(traces)
+            fields = list(observables)
+        labels = [str(label) for _, label in fields]
+        columns = [_to_1d_float(_get_field(source, name)) for name, _ in fields]
 
-        m_i_vals = np.asarray([_trace_m_i(t) for t in aligned_traces], dtype=np.float64)
-        margin_vals = np.asarray(
-            [
-                math.log10(max(r, 1e-6)) if (r := _trace_margin_rel(t)) is not None else math.nan
-                for t in aligned_traces
-            ],
-            dtype=np.float64,
-        )
-        if labels:
-            auto_dividers.append(len(labels))
-        labels.extend(["M_{I}", "log_{10} margin"])
-        columns.extend([m_i_vals, margin_vals])
+    for label, column in zip(labels, columns):
+        if len(column) != len(columns[0]):
+            raise ValueError(
+                f"Observable {label!r} length ({len(column)}) != first observable length ({len(columns[0])})"
+            )
+
+    # Reduce the columns (and below the traces) to valid events.
+    valid = _valid_flags(source)
+    if valid is None:
+        valid = np.ones(len(columns[0]) if columns else len(traces or ()), dtype=np.bool_)
+    n_valid = int(np.count_nonzero(valid))
+    if columns:
+        n_events = len(columns[0])
+        if n_events == len(valid):
+            columns = [column[valid] for column in columns]
+        elif not (isinstance(observables, Mapping) and n_events == n_valid):  # Arrays may be filtered already.
+            raise ValueError(
+                f"Observable length ({n_events}) matches neither total events ({len(valid)}) "
+                f"nor valid events ({n_valid}) in result.valid"
+            )
+
+    if traces is not None:
+        if len(traces) == len(valid):
+            traces = [trace for trace, is_valid in zip(traces, valid) if is_valid]
+        elif len(traces) != n_valid:
+            raise ValueError(
+                f"traces length ({len(traces)}) must match either total events ({len(valid)}) "
+                f"or valid events ({n_valid})"
+            )
+        margins = [_finite_or_none(trace.runner_up_margin) for trace in traces]
+        block_ends.append(len(labels))
+        labels += ["M_{I}", "log_{10} margin"]
+        columns += [
+            np.asarray([trace.m_i for trace in traces], dtype=np.float64),
+            np.asarray([math.nan if m is None else math.log10(max(m, 1e-6)) for m in margins], dtype=np.float64),
+        ]
 
     n_obs = len(labels)
     if n_obs == 0:
         raise ValueError("correlation_matrix requires at least one observable")
-
-    disp_labels = [_truncate_label(lbl, max_chars=26) for lbl in labels]
-    matrix = _compute_correlation_matrix(columns, meth)
-
-    eff_dividers = (
-        [int(d) for d in dividers if 0 < int(d) < n_obs]
-        if dividers is not None
-        else [d for d in auto_dividers if 0 < d < n_obs]
-    )
+    if dividers is None:
+        dividers = sorted(set(block_ends))
+    dividers = [int(d) for d in dividers if 0 < int(d) < n_obs]
+    disp_labels = [_truncate_label(label, 26) for label in labels]
+    matrix = _compute_correlation_matrix(columns, corr_method)
 
     # Scale canvas and cell annotations gracefully from 2x2 up to dense 20x20+ matrices.
     cell_px = 68.0 if n_obs <= 10 else (56.0 if n_obs <= 16 else 44.0)
-    max_lbl_len = max(len(s) for s in disp_labels)
-    margin_extra = min(140.0, max(0.0, (max_lbl_len - 10) * 6.5))
-    mat_w = min(1600.0, max(660.0, cell_px * n_obs + 250.0 + margin_extra))
-    mat_h = min(1450.0, max(580.0, cell_px * n_obs + 210.0 + margin_extra * 0.8))
-
+    max_label_len = max(len(label) for label in disp_labels)
+    label_margin = min(140.0, max(0.0, (max_label_len - 10) * 6.5))
     spec: dict[str, Any] = {
         "experiment": experiment,
-        "width": mat_w,
-        "height": mat_h,
+        "width": min(1600.0, max(660.0, cell_px * n_obs + 250.0 + label_margin)),
+        "height": min(1450.0, max(580.0, cell_px * n_obs + 210.0 + label_margin * 0.8)),
         "x_labels": disp_labels,
         "y_labels": disp_labels,
         "values": matrix,
         "palette": palette,
         "z_range": [-1.0, 1.0],
         "z_levels": [-1.0, -0.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
-        "z_title": "Pearson r" if meth == "pearson" else "Spearman #rho",
+        "z_title": "Pearson r" if corr_method == "pearson" else "Spearman #rho",
         "annotate": n_obs <= 16,
         "fmt": ".2f" if n_obs <= 12 else ".1f",
     }
-    if n_obs <= 10 and max_lbl_len <= 18:
+    if n_obs <= 10 and max_label_len <= 18:
         spec["x_label_angle"] = -45.0 if n_obs >= 5 else 0.0
-    if eff_dividers:
-        spec["dividers_x"] = eff_dividers
-        spec["dividers_y"] = eff_dividers
+    if dividers:
+        spec["dividers_x"] = spec["dividers_y"] = dividers
     if all(cell is None for row in matrix for cell in row):
         spec["annotations"] = [
             {
@@ -2260,15 +1693,11 @@ def correlation_matrix(
                 "color": "#555555",
             }
         ]
-    if status is not None:
-        spec["status"] = status
-    elif experiment == "none":
-        spec["status"] = ""
-    if lumi is not None:
-        spec["lumi_label"] = lumi
-    if title is not None:
-        spec["title"] = title
-
+    if status is None and experiment == "none":
+        status = ""
+    for key, value in (("status", status), ("lumi_label", lumi), ("title", title)):
+        if value is not None:
+            spec[key] = value
     return hf.table2d(spec, out=out, dpi=float(dpi))
 
 
@@ -2300,180 +1729,80 @@ def boost_ladder(
     in log-y mode.
     """
     hf = _import_hep_fig()
-    norm_frames = _normalize_frames_arg(frames)
-    qty = quantity.strip().lower()
-    if qty not in ("gamma", "beta"):
+    edge_quantity = quantity.strip().lower()
+    if edge_quantity not in ("gamma", "beta"):
         raise ValueError(f"quantity must be 'gamma' or 'beta' (got {quantity!r})")
-    eff_log_x = (qty == "gamma") if log_x is None else bool(log_x)
-    if _is_edge_sequence(bins):
-        _validate_edges(bins, name="bins", strictly_positive=eff_log_x)
-    else:
-        _validate_bin_count(bins, name="bins")
-    if x_range is not None:
-        _validate_range("x_range", x_range, strictly_positive=eff_log_x)
+    warn_level = _finite_or_none(warn_gamma) if edge_quantity == "gamma" else None
+    per_frame, n_dropped = _collect_edge_boosts(traces, frames, edge_quantity)
 
-    per_frame, n_dropped = _collect_boost_ladder_data(traces, norm_frames, qty)
-    est_labels = [lbl for lbl, arr in per_frame if len(arr) > 0]
-    if qty == "gamma" and warn_gamma is not None and math.isfinite(float(warn_gamma)):
-        est_labels.append(f"#gamma > {float(warn_gamma):g}")
-    use_sidebar = bool([arr for _, arr in per_frame if len(arr) > 0]) and _should_use_sidebar_legend(
-        est_labels,
-        max_in_frame=5,
-        max_label_chars=26,
-    )
-    fig_h = max(580.0, 42.0 * len(est_labels) + 140.0) if use_sidebar else 580.0
+    legend_labels = [label for label, values in per_frame if len(values) > 0]
+    if warn_level is not None:
+        legend_labels.append(f"#gamma > {warn_level:g}")
+    n_rows = len(legend_labels)
+    use_sidebar = _needs_sidebar_legend(legend_labels, 26)
     fig = _make_figure(
         hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
+        experiment,
+        status,
+        lumi,
         width=1120.0 if use_sidebar else 820.0,
-        height=min(fig_h, 1100.0),
+        height=min(max(580.0, 42.0 * n_rows + 140.0), 1100.0) if use_sidebar else 580.0,
     )
-    panel = fig.panel(id="boost_ladder", title=title)
     _populate_boost_ladder(
-        panel,
-        traces,
-        frames=norm_frames,
-        per_frame=per_frame,
-        n_dropped=n_dropped,
-        quantity=quantity,
+        fig.panel(id="boost_ladder", title=title),
+        per_frame,
+        n_dropped,
+        quantity=edge_quantity,
         bins=bins,
         x_range=x_range,
         log_x=log_x,
         log_y=log_y,
-        warn_gamma=warn_gamma,
-        compact=False,
+        warn_gamma=warn_level,
         external_legend=use_sidebar,
     )
     if use_sidebar:
-        sb = fig.sidebar_right(width_frac=0.33)
-        sb.add_legend(
-            title="Tree Edges",
-            panel=0,
-            ncol=1 if len(est_labels) <= 14 else 2,
-            frame=True,
-            size=0.023 if len(est_labels) <= 10 else 0.019,
-        )
+        _add_sidebar_legend(fig, "Tree Edges", n_rows)
     return _maybe_save(fig, out, dpi)
 
 
 def _populate_shift_panel(
     panel: Any,
-    values: np.ndarray,
+    shifts: Sequence[float],
     *,
-    panel_title: str,
+    title: str,
     x_title: str,
-    user_range: tuple[float, float] | None,
+    x_range: tuple[float, float] | None,
+    range_name: str,
     default_range: tuple[float, float],
-    bins_spec: int | Sequence[float],
+    bins: int | Sequence[float],
     color: str,
     empty_text: str,
 ) -> None:
-    if _is_edge_sequence(bins_spec):
-        edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins_spec,
-            user_range,
-            default_range=default_range,
-            log=False,
-            bins_name="bins",
-            range_name="range",
-        )
-    else:
-        n_bins = _validate_bin_count(bins_spec, name="bins")
-        if user_range is not None:
-            x_lo, x_hi = _validate_range("range", user_range)
-        else:
-            x_lo, x_hi = default_range
-            if len(values) > 0:
-                in_def = int(np.sum((values >= x_lo) & (values <= x_hi)))
-                if in_def == 0:
-                    x_lo, x_hi = _auto_range(
-                        values,
-                        lo_pct=1.0,
-                        hi_pct=99.0,
-                        pad_frac=0.08,
-                        fallback=default_range,
-                    )
-                    # Keep 0 visible as reference anchor when auto-expanding.
-                    x_lo = min(x_lo, -0.05 * max(abs(x_hi), 1.0))
-                    x_hi = max(x_hi, 0.05 * max(abs(x_lo), 1.0))
-        edges = np.linspace(x_lo, x_hi, n_bins + 1)
-    panel.set_title(panel_title)
-    panel.set_x_axis(title=x_title, range=(x_lo, x_hi))
-    panel.set_y_axis(title="Fraction of events / bin")
-    panel.set_grid(x=True, y=True, style="dotted")
+    values = np.asarray(shifts, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    lo, hi = default_range
+    if len(values) > 0 and not np.any((values >= lo) & (values <= hi)):
+        default_range = _include_zero(*_auto_range(values, pad_frac=0.08))
+    edges, (x_lo, x_hi) = _resolve_1d_edges(bins, x_range, default_range, range_name=range_name)
+
+    panel.set_title(title)
+    _set_axes(panel, x_title, (x_lo, x_hi))
+    panel.legend(pos="none")
     if x_lo <= 0.0 <= x_hi:
         panel.add_vline(0.0, color="#BD1F01", style="dashed", width=1.6, zorder=7.0)
-    panel.legend(pos="none")
-
-    fin_values = values[np.isfinite(values)]
-    if len(fin_values) > 0:
-        frac, n_under, n_over = _fraction_hist(fin_values, edges, clip=True)
-        _add_step_overlay(
-            panel,
-            frac,
-            edges,
-            label="",
-            color=color,
-            style="solid",
-            fill_alpha=0.22,
-            line_width=2.1,
-            zorder=4.0,
-        )
-        max_y = float(np.max(frac)) if frac.size > 0 else 0.0
-        if max_y > 0.0:
-            corner = _choose_quiet_corner(frac, edges)
-            panel.set_y_axis(range=(0.0, max(max_y * 1.48, 0.1)))
-        else:
-            corner = "top-right"
-            panel.set_y_axis(range=(0.0, 1.0))
-            panel.add_annotation(
-                "All shifts outside range",
-                0.5,
-                0.5,
-                coords="axes",
-                align="center",
-                color="#555555",
-                bg="#FFFFFF",
-                bg_alpha=0.85,
-            )
-        q25, q50, q75 = np.percentile(fin_values, [25.0, 50.0, 75.0])
-        stats_lines = [
-            f"n = {len(fin_values)}",
-            f"med = {q50:+.3f}",
-            f"IQR = {q75 - q25:.3f}",
-        ]
-        uo_note = _format_under_over_note(n_under, n_over, compact=False)
-        if uo_note is not None:
-            stats_lines.append(uo_note)
-        ax_x = 0.04 if corner == "top-left" else 0.96
-        panel.add_annotation(
-            "\n".join(stats_lines),
-            ax_x,
-            0.94,
-            coords="axes",
-            align=corner,
-            color="#222222",
-            size=0.029,
-            bg="#FFFFFF",
-            bg_alpha=0.88,
-            border="#CCCCCC",
-            rx=4.0,
-            zorder=15.0,
-        )
-    else:
-        panel.set_y_axis(range=(0.0, 1.0))
-        panel.add_annotation(
-            empty_text,
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
+    if len(values) == 0:
+        _mark_empty(panel, empty_text)
+        return
+    _add_summary_histogram(
+        panel,
+        values,
+        edges,
+        color=color,
+        headroom=1.48,
+        text_size=0.029,
+        first_line=f"n = {len(values)}",
+        compact=False,
+    )
 
 
 def candidate_sensitivity(
@@ -2504,73 +1833,218 @@ def candidate_sensitivity(
     hf = _import_hep_fig()
     if isinstance(rank, bool) or int(rank) < 1:
         raise ValueError(f"rank must be >= 1 (got {rank})")
-    risr_bins, mperp_bins = _resolve_pair_bins_spec(bins, names=("bins[0]", "bins[1]"))
-    if risr_range is not None:
-        _validate_range("risr_range", risr_range)
-    if mperp_rel_range is not None:
-        _validate_range("mperp_rel_range", mperp_rel_range)
+    risr_bins, mperp_bins = _resolve_pair_bins_spec(bins)
 
-    d_risr_list: list[float] = []
-    rel_mperp_list: list[float] = []
+    risr_shifts: list[float] = []
+    mperp_shifts: list[float] = []
     for trace in traces:
-        if getattr(trace, "n_outer_candidates", 0) <= rank:
+        if getattr(trace, "n_recorded_candidates", 0) <= rank:
             continue
-        if _trace_n_recorded_candidates(trace) <= rank:
-            continue
-        win = trace.observables()
+        winner = trace.observables()
         try:
-            alt = trace.select_candidate(rank).observables()
+            alternative = trace.select_candidate(rank).observables()
         except ValueError:
             # Skip non-viable runner-up partitions (e.g. 0-lepton all-ISR partition leaving S empty).
             continue
-        if math.isfinite(win.r_isr) and math.isfinite(alt.r_isr):
-            d_risr_list.append(float(alt.r_isr - win.r_isr))
-        if (
-            math.isfinite(win.m_perp)
-            and win.m_perp > 0.0
-            and math.isfinite(alt.m_perp)
-        ):
-            rel_mperp_list.append(float((alt.m_perp - win.m_perp) / win.m_perp))
-
-    d_risr = np.asarray(d_risr_list, dtype=np.float64)
-    rel_mperp = np.asarray(rel_mperp_list, dtype=np.float64)
+        risr_shifts.append(alternative.r_isr - winner.r_isr)
+        if winner.m_perp > 0.0:
+            mperp_shifts.append((alternative.m_perp - winner.m_perp) / winner.m_perp)
 
     fig = _make_figure(
-        hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        suptitle=title,
-        width=1180.0,
-        height=490.0,
-        grid_header=True,
+        hf, experiment, status, lumi, width=1180.0, height=490.0, suptitle=title, grid_header=True
     )
-    p_risr, p_mperp = fig.grid(1, 2, col_gap=26.0)
-
+    risr_panel, mperp_panel = fig.grid(1, 2, col_gap=26.0)
     _populate_shift_panel(
-        p_risr,
-        d_risr,
-        panel_title=f"R_{{ISR}} shift (rank {rank} vs winner)",
+        risr_panel,
+        risr_shifts,
+        title=f"R_{{ISR}} shift (rank {rank} vs winner)",
         x_title=f"#Delta R_{{ISR}} = R_{{ISR}}^{{({rank})}} #minus R_{{ISR}}^{{(win)}}",
-        user_range=risr_range,
+        x_range=risr_range,
+        range_name="risr_range",
         default_range=(-0.4, 0.4),
-        bins_spec=risr_bins,
+        bins=risr_bins,
         color=_PALETTE[0],
         empty_text=f"No events with > {rank} candidates",
     )
     _populate_shift_panel(
-        p_mperp,
-        rel_mperp,
-        panel_title=f"Relative M_{{#perp}} shift (rank {rank} vs winner)",
+        mperp_panel,
+        mperp_shifts,
+        title=f"Relative M_{{#perp}} shift (rank {rank} vs winner)",
         x_title="#Delta M_{#perp} / M_{#perp}^{(win)}",
-        user_range=mperp_rel_range,
+        x_range=mperp_rel_range,
+        range_name="mperp_rel_range",
         default_range=(-1.0, 1.0),
-        bins_spec=mperp_bins,
+        bins=mperp_bins,
         color=_PALETTE[2],
         empty_text=f"No events with > {rank} candidates",
     )
-
     return _maybe_save(fig, out, dpi)
+
+
+_OVERVIEW_BINS: dict[str, Any] = {
+    "plateau": (28, 28),
+    "margin": 26,
+    "m_perp": 28,
+    "angular": 24,
+    "boost": 28,
+    "asymmetry": 28,
+}
+
+
+def _resolve_overview_bins(bins: Any) -> dict[str, Any]:
+    """Complete the ``bins`` option of :func:`overview` to one bin spec per panel."""
+    if bins is None:
+        return _OVERVIEW_BINS
+    if _is_bin_count(bins):
+        return dict.fromkeys(_OVERVIEW_BINS, _validate_bin_count(bins))
+    if not isinstance(bins, Mapping):
+        raise TypeError("overview bins must be None, an int, or a mapping of panel names to bin specs")
+    unknown = set(bins) - set(_OVERVIEW_BINS)
+    if unknown:
+        raise ValueError(
+            f"Unknown overview bins keys {sorted(unknown)!r}; valid keys are {sorted(_OVERVIEW_BINS)!r}"
+        )
+    return {**_OVERVIEW_BINS, **bins}
+
+
+def _populate_mperp_by_gamma(panel: Any, source: Any, bins: Any) -> None:
+    """Draw ``M_perp`` for all events and split at ``gamma_perp = 0.75``."""
+    panel.set_title("Transverse Mass & Boost Scale")
+    m_perp, gamma_t = _valid_columns(source, "m_perp", "gamma_t")
+    default_range = _auto_range(m_perp, percentiles=(1.0, 98.0), pad_frac=0.05, clamp_min=0.0, fallback=(0.0, 500.0))
+    edges, x_range = _resolve_1d_edges(bins, None, default_range, bins_name="bins['m_perp']")
+    _set_axes(panel, "M_{#perp} [GeV]", x_range)
+    if len(m_perp) == 0:
+        _mark_empty(panel, "No valid events")
+        return
+
+    slices = [
+        (f"All (med #gamma_{{#perp}} = {np.median(gamma_t):.2f})", m_perp),
+        ("#gamma_{#perp} < 0.75", m_perp[gamma_t < 0.75]),
+        ("#gamma_{#perp} #geq 0.75", m_perp[gamma_t >= 0.75]),
+    ]
+    note = ""
+    max_y = 0.0
+    for idx, (label, values) in enumerate(slices):
+        if len(values) == 0:
+            continue
+        frac, n_under, n_over = _fraction_hist(values, edges)
+        max_y = max(max_y, float(np.max(frac)))
+        if idx == 0:
+            note = _under_over_note(n_under, n_over, compact=True)
+        _add_step_overlay(panel, frac, edges, label=label, series=idx, fill_alpha=0.14 if idx == 0 else 0.10)
+    panel.set_y_axis(range=(0.0, max(max_y * (1.85 if note else 1.75), 0.1)))
+    _add_text_box(panel, [note], size=0.024, bg_alpha=0.86, **_NOTE_STYLE)
+    _set_legend(panel, "top-right", 0.026)
+
+
+def _populate_scale_fallback(panel: Any, source: Any, bins: Any) -> None:
+    """Draw the first available mass, boost or momentum scale of a result without ``m_perp`` and ``gamma_t``."""
+    scales = [
+        ("m_perp", "M_{#perp} [GeV]", "Transverse Mass Scale", 500.0),
+        ("gamma_t", "#gamma_{#perp}", "Transverse Boost Scale", 2.0),
+        ("m_s", "M_{S} [GeV]", "S-Frame Mass Scale", 500.0),
+        ("m_cm", "M_{CM} [GeV]", "CM Mass Scale", 1000.0),
+        ("pt_s", "p_{T}^{S} [GeV]", "S-Frame p_{T} Scale", 500.0),
+        ("pt_cm", "p_{T}^{CM} [GeV]", "CM p_{T} Scale", 500.0),
+    ]
+    available = [scale for scale in scales if _has_field(source, scale[0])]
+    if not available:
+        panel.set_title("Transverse Mass & Boost Scale")
+        _set_axes(panel, "M_{#perp} [GeV]", (0.0, 1.0))
+        _mark_empty(panel, "M_{#perp} / #gamma_{#perp} not in result")
+        return
+
+    field, x_title, title, empty_max = available[0]
+    panel.set_title(title)
+    (values,) = _valid_columns(source, field)
+    default_range = _auto_range(
+        values, percentiles=(1.0, 98.0), pad_frac=0.05, clamp_min=0.0, fallback=(0.0, empty_max)
+    )
+    edges, x_range = _resolve_1d_edges(bins, None, default_range, bins_name="bins['m_perp']")
+    _set_axes(panel, x_title, x_range)
+    if len(values) == 0:
+        _mark_empty(panel, "No valid events")
+        return
+    panel.legend(pos="none")
+    _add_summary_histogram(
+        panel, values, edges, color=_PALETTE[0], fill_alpha=0.18, headroom=1.48, text_size=0.027, formats=(".2f", ".2f")
+    )
+
+
+def _populate_angular_panel(panel: Any, source: Any, bins: Any) -> None:
+    """Draw the available decay and azimuthal angles, which are flat for decorrelated events."""
+    panel.set_title("Angular Decorrelation")
+    distributions: list[tuple[str, np.ndarray]] = []
+    has_cos = _has_field(source, "cos_cm") and _has_field(source, "cos_s")
+    if has_cos:
+        distributions.append(("cos#theta_{CM}", _valid_columns(source, "cos_cm")[0]))
+        distributions.append(("cos#theta_{S}", _valid_columns(source, "cos_s")[0]))
+
+    dphi_title = ""
+    x_title = "cos#theta  or  #Delta#phi / #pi"
+    if _has_field(source, "dphi_cm_i"):
+        dphi_title = "#Delta#phi_{CM,I} / #pi"
+        dphi = _valid_columns(source, "dphi_cm_i")[0] / math.pi
+    elif _has_field(source, "dphi_met_v"):
+        # dphi_met_v is signed in [-pi, pi]; take abs() so negative angles are preserved on [0, 1].
+        dphi_title, x_title = "|#Delta#phi_{MET,V}| / #pi", "cos#theta  or  |#Delta#phi| / #pi"
+        dphi = np.abs(_valid_columns(source, "dphi_met_v")[0]) / math.pi
+    if dphi_title:
+        distributions.append((dphi_title + " (0.5#times)" if has_cos else dphi_title, dphi))
+    if not has_cos:
+        x_title = dphi_title or "Angular observable"
+
+    edges, x_range = _resolve_1d_edges(
+        bins, None, (-1.0, 1.0) if has_cos else (0.0, 1.0), bins_name="bins['angular']"
+    )
+    _set_axes(panel, x_title, x_range, "Probability density", x_label_size=0.028)
+
+    max_y = 0.0
+    for idx, (label, values) in enumerate(distributions):
+        if len(values) == 0:
+            continue
+        hist_edges, scale = edges, 1.0
+        if has_cos and idx == 2:
+            # Delta phi / pi fills only [0, 1]: scale by 0.5 so a uniform distribution there aligns with
+            # the density 0.5 of a uniform cos(theta) on [-1, 1].
+            hist_edges, scale = np.linspace(0.0, 1.0, max(2, (len(edges) - 1) // 2) + 1), 0.5
+        density = scale * np.histogram(values, bins=hist_edges, density=True)[0]
+        if np.all(np.isfinite(density)):
+            max_y = max(max_y, float(np.max(density)))
+            _add_step_overlay(panel, density, hist_edges, label=label, series=idx, fill_alpha=0.14)
+
+    if max_y == 0.0:
+        _mark_empty(panel, "No valid angular samples")
+        return
+    uniform = 0.5 if has_cos else 1.0
+    panel.add_hline(uniform, color="#666666", style="dashed", width=1.2, zorder=2.0)
+    panel.set_y_axis(range=(0.0, max(max_y * 1.55, uniform * 1.8)))
+    _set_legend(panel, "top-left", 0.025)
+
+
+def _populate_mass_asymmetry(panel: Any, source: Any, bins: Any) -> None:
+    """Draw the relative mass difference between the two hemispheres."""
+    panel.set_title("Hemisphere Mass Asymmetry")
+    x_title = "Hemisphere mass asymmetry"
+    m_a = m_b = np.empty(0)
+    for a, b in (("X2a", "X2b"), ("Pa", "Pb")):
+        if _has_field(source, f"m_{a.lower()}") and _has_field(source, f"m_{b.lower()}"):
+            m_a, m_b = _valid_columns(source, f"m_{a.lower()}", f"m_{b.lower()}")
+            x_title = f"(M_{{{a}}} #minus M_{{{b}}}) / (M_{{{a}}} + M_{{{b}}})"
+            break
+    total = m_a + m_b
+    has_mass = total > 0.0
+    asymmetry = (m_a[has_mass] - m_b[has_mass]) / total[has_mass]
+
+    edges, x_range = _resolve_1d_edges(bins, None, (-1.0, 1.0), bins_name="bins['asymmetry']")
+    _set_axes(panel, x_title, x_range, x_label_size=0.028)
+    panel.legend(pos="none")
+    panel.add_vline(0.0, color="#BD1F01", style="dashed", width=1.5, zorder=7.0)
+    if len(asymmetry) == 0:
+        _mark_empty(panel, "No valid hemisphere masses")
+        return
+    _add_summary_histogram(panel, asymmetry, edges, color=_PALETTE[3], headroom=1.46, text_size=0.028)
 
 
 def overview(
@@ -2620,439 +2094,38 @@ def overview(
         (when *traces* is ``None``).
     """
     hf = _import_hep_fig()
-    valid_bin_keys = {"plateau", "margin", "m_perp", "angular", "boost", "asymmetry"}
-    if bins is None:
-        b_plateau: Any = (28, 28)
-        b_margin: Any = 26
-        b_mperp: Any = 28
-        b_angular: Any = 24
-        b_boost: Any = 28
-        b_asym: Any = 28
-    elif isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
-        n_all = int(bins)
-        if n_all < 1:
-            raise ValueError(f"bins must be >= 1 (got {bins!r})")
-        b_plateau = (n_all, n_all)
-        b_margin = n_all
-        b_mperp = n_all
-        b_angular = n_all
-        b_boost = n_all
-        b_asym = n_all
-    elif isinstance(bins, Mapping):
-        unknown = set(bins.keys()) - valid_bin_keys
-        if unknown:
-            raise ValueError(
-                f"Unknown overview bins keys {sorted(unknown)!r}; "
-                f"valid keys are {sorted(valid_bin_keys)!r}"
-            )
-        b_plateau = bins.get("plateau", (28, 28))
-        b_margin = bins.get("margin", 26)
-        b_mperp = bins.get("m_perp", 28)
-        b_angular = bins.get("angular", 24)
-        b_boost = bins.get("boost", 28)
-        b_asym = bins.get("asymmetry", 28)
-    else:
-        raise TypeError(
-            "overview bins must be None, an int, or a mapping of panel names to bin specs"
-        )
-
+    panel_bins = _resolve_overview_bins(bins)
+    source = _normalize_result_source(result)  # Evaluates trace.observables() once for all panels.
     fig = _make_figure(
-        hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        suptitle=title,
-        width=1260.0,
-        height=940.0,
-        grid_header=True,
+        hf, experiment, status, lumi, width=1260.0, height=940.0, suptitle=title, grid_header=True
     )
-    p00, p01, p10, p11 = fig.grid(2, 2, col_gap=26.0, row_gap=38.0)
+    plateau_panel, top_right, angular_panel, bottom_right = fig.grid(2, 2, col_gap=26.0, row_gap=38.0)
 
-    # Cache trace.observables() once across all four panels when result is a trace sequence.
-    src = _normalize_result_source(result)
-
-    # Panel (0, 0): ISR recoil plateau
-    pt_isr, r_isr = _extract_valid_pair(src, "pt_isr", "r_isr")
-    p00.set_title("ISR Recoil Plateau")
+    plateau_panel.set_title("ISR Recoil Plateau")
     _populate_isr_plateau(
-        p00,
-        pt_isr,
-        r_isr,
-        bins=b_plateau,
+        plateau_panel,
+        *_valid_columns(source, "pt_isr", "r_isr"),
+        bins=panel_bins["plateau"],
         profile_bins=profile_bins,
         reference_ratio=reference_ratio,
         compact=True,
     )
+    _populate_angular_panel(angular_panel, source, panel_bins["angular"])
 
-    # Panel (0, 1): Combinatoric margin (with traces) OR M_perp / gamma_perp / fallback scale (without traces)
     if traces is not None:
-        p01.set_title("Combinatoric Decision Margin")
-        _populate_combinatoric_margin(p01, traces, bins=b_margin, compact=True)
-    else:
-        has_mperp = _has_field(src, "m_perp")
-        has_gammat = _has_field(src, "gamma_t")
-        if has_mperp and has_gammat:
-            p01.set_title("Transverse Mass & Boost Scale")
-            m_perp, gamma_t = _extract_valid_pair(src, "m_perp", "gamma_t")
-            m_range = _auto_range(
-                m_perp,
-                lo_pct=1.0,
-                hi_pct=98.0,
-                pad_frac=0.05,
-                clamp_min=0.0,
-                fallback=(0.0, 500.0),
-            )
-            m_edges, eff_m_range = _resolve_1d_edges(
-                b_mperp,
-                None if _is_edge_sequence(b_mperp) else m_range,
-                default_range=m_range,
-                bins_name="bins['m_perp']",
-            )
-            p01.set_x_axis(title="M_{#perp} [GeV]", range=eff_m_range)
-            p01.set_y_axis(title="Fraction of events / bin")
-            p01.set_grid(x=True, y=True, style="dotted")
-
-            if len(m_perp) > 0:
-                g_med = float(np.median(gamma_t))
-                slices = [
-                    (f"All (med #gamma_{{#perp}} = {g_med:.2f})", m_perp, _PALETTE[0], "solid"),
-                    ("#gamma_{#perp} < 0.75", m_perp[gamma_t < 0.75], _PALETTE[1], "dashed"),
-                    ("#gamma_{#perp} #geq 0.75", m_perp[gamma_t >= 0.75], _PALETTE[2], "dashdot"),
-                ]
-                max_y = 0.0
-                all_under = 0
-                all_over = 0
-                for idx, (lbl, arr, col, sty) in enumerate(slices):
-                    if len(arr) == 0:
-                        continue
-                    frac, n_u, n_o = _fraction_hist(arr, m_edges, clip=True)
-                    if idx == 0:
-                        all_under, all_over = n_u, n_o
-                    if frac.size > 0:
-                        max_y = max(max_y, float(np.max(frac)))
-                    _add_step_overlay(
-                        p01,
-                        frac,
-                        m_edges,
-                        label=lbl,
-                        color=col,
-                        style=sty,
-                        fill_alpha=0.14 if idx == 0 else 0.10,
-                        line_width=2.1,
-                        zorder=4.0 + 0.2 * idx,
-                    )
-                uo_note = _format_under_over_note(all_under, all_over, compact=True)
-                p01.set_y_axis(range=(0.0, max(max_y * (1.85 if uo_note else 1.75), 0.1)))
-                if uo_note is not None:
-                    p01.add_annotation(
-                        uo_note,
-                        0.03,
-                        0.94,
-                        coords="axes",
-                        align="top-left",
-                        color="#333333",
-                        size=0.024,
-                        bg="#FFFFFF",
-                        bg_alpha=0.86,
-                        border="#CCCCCC",
-                        rx=3.0,
-                        zorder=15.0,
-                    )
-                p01.legend(pos="top-right", ncol=1, frame=True, bg="#FFFFFF", alpha=0.88, size=0.026)
-            else:
-                p01.set_y_axis(range=(0.0, 1.0))
-                p01.legend(pos="none")
-                p01.add_annotation(
-                    "No valid events",
-                    0.5,
-                    0.5,
-                    coords="axes",
-                    align="center",
-                    color="#555555",
-                    bg="#FFFFFF",
-                    bg_alpha=0.85,
-                )
-        else:
-            # Degrade gracefully when m_perp and/or gamma_t are absent from result.
-            fallback_specs = [
-                ("m_perp", "M_{#perp} [GeV]", "Transverse Mass Scale", 0.0, (0.0, 500.0)),
-                ("gamma_t", "#gamma_{#perp}", "Transverse Boost Scale", 0.0, (0.0, 2.0)),
-                ("m_s", "M_{S} [GeV]", "S-Frame Mass Scale", 0.0, (0.0, 500.0)),
-                ("m_cm", "M_{CM} [GeV]", "CM Mass Scale", 0.0, (0.0, 1000.0)),
-                ("pt_s", "p_{T}^{S} [GeV]", "S-Frame p_{T} Scale", 0.0, (0.0, 500.0)),
-                ("pt_cm", "p_{T}^{CM} [GeV]", "CM p_{T} Scale", 0.0, (0.0, 500.0)),
-            ]
-            chosen_fb = next((spec for spec in fallback_specs if _has_field(src, spec[0])), None)
-            if chosen_fb is not None:
-                fb_field, fb_xtitle, fb_title, fb_cmin, fb_def = chosen_fb
-                p01.set_title(fb_title)
-                fb_vals = _extract_valid_1d(src, fb_field)
-                fb_range = _auto_range(
-                    fb_vals,
-                    lo_pct=1.0,
-                    hi_pct=98.0,
-                    pad_frac=0.05,
-                    clamp_min=fb_cmin,
-                    fallback=fb_def,
-                )
-                fb_edges, eff_fb_range = _resolve_1d_edges(
-                    b_mperp,
-                    None if _is_edge_sequence(b_mperp) else fb_range,
-                    default_range=fb_range,
-                    bins_name="bins['m_perp']",
-                )
-                p01.set_x_axis(title=fb_xtitle, range=eff_fb_range)
-                p01.set_y_axis(title="Fraction of events / bin")
-                p01.set_grid(x=True, y=True, style="dotted")
-                p01.legend(pos="none")
-                if len(fb_vals) > 0:
-                    frac, n_u, n_o = _fraction_hist(fb_vals, fb_edges, clip=True)
-                    max_y = float(np.max(frac)) if frac.size > 0 else 0.0
-                    _add_step_overlay(
-                        p01,
-                        frac,
-                        fb_edges,
-                        label="",
-                        color=_PALETTE[0],
-                        style="solid",
-                        fill_alpha=0.18,
-                        line_width=2.1,
-                        zorder=4.0,
-                    )
-                    p01.set_y_axis(range=(0.0, max(max_y * 1.48, 0.1)))
-                    q25, q50, q75 = np.percentile(fb_vals, [25.0, 50.0, 75.0])
-                    stat_lines = [f"med = {q50:.2f}", f"IQR = {q75 - q25:.2f}"]
-                    uo_note = _format_under_over_note(n_u, n_o, compact=True)
-                    if uo_note is not None:
-                        stat_lines.append(uo_note)
-                    corner = _choose_quiet_corner(frac, fb_edges)
-                    p01.add_annotation(
-                        "\n".join(stat_lines),
-                        0.04 if corner == "top-left" else 0.96,
-                        0.94,
-                        coords="axes",
-                        align=corner,
-                        color="#222222",
-                        size=0.027,
-                        bg="#FFFFFF",
-                        bg_alpha=0.88,
-                        border="#CCCCCC",
-                        rx=4.0,
-                        zorder=15.0,
-                    )
-                else:
-                    p01.set_y_axis(range=(0.0, 1.0))
-                    p01.add_annotation(
-                        "No valid events",
-                        0.5,
-                        0.5,
-                        coords="axes",
-                        align="center",
-                        color="#555555",
-                        bg="#FFFFFF",
-                        bg_alpha=0.85,
-                    )
-            else:
-                p01.set_title("Transverse Mass & Boost Scale")
-                p01.set_x_axis(title="M_{#perp} [GeV]", range=(0.0, 1.0))
-                p01.set_y_axis(title="Fraction of events / bin", range=(0.0, 1.0))
-                p01.set_grid(x=True, y=True, style="dotted")
-                p01.legend(pos="none")
-                p01.add_annotation(
-                    "M_{#perp} / #gamma_{#perp} not in result",
-                    0.5,
-                    0.5,
-                    coords="axes",
-                    align="center",
-                    color="#555555",
-                    bg="#FFFFFF",
-                    bg_alpha=0.85,
-                )
-
-    # Panel (1, 0): Angular distributions
-    p10.set_title("Angular Decorrelation")
-    has_cos = _has_field(src, "cos_cm") and _has_field(src, "cos_s")
-    has_dphi_cm = _has_field(src, "dphi_cm_i")
-    has_dphi_met = (not has_dphi_cm) and _has_field(src, "dphi_met_v")
-    ang_range = (-1.0, 1.0) if has_cos else (0.0, 1.0)
-    ang_edges, eff_ang_range = _resolve_1d_edges(
-        b_angular,
-        None if _is_edge_sequence(b_angular) else ang_range,
-        default_range=ang_range,
-        bins_name="bins['angular']",
-    )
-    if has_cos:
-        ang_x_title = "cos#theta  or  |#Delta#phi| / #pi" if has_dphi_met else "cos#theta  or  #Delta#phi / #pi"
-    elif has_dphi_cm:
-        ang_x_title = "#Delta#phi_{CM,I} / #pi"
-    elif has_dphi_met:
-        ang_x_title = "|#Delta#phi_{MET,V}| / #pi"
-    else:
-        ang_x_title = "Angular observable"
-    p10.set_x_axis(title=ang_x_title, range=eff_ang_range, label_size=0.028)
-    p10.set_y_axis(title="Probability density")
-    p10.set_grid(x=True, y=True, style="dotted")
-
-    ang_series: list[tuple[str, np.ndarray, bool]] = []
-    if has_cos:
-        ang_series.append(("cos#theta_{CM}", _extract_valid_1d(src, "cos_cm"), False))
-        ang_series.append(("cos#theta_{S}", _extract_valid_1d(src, "cos_s"), False))
-    if has_dphi_cm:
-        dphi = _extract_valid_1d(src, "dphi_cm_i") / math.pi
-        dphi_lbl = "#Delta#phi_{CM,I} / #pi (0.5#times)" if has_cos else "#Delta#phi_{CM,I} / #pi"
-        ang_series.append((dphi_lbl, dphi, True))
-    elif has_dphi_met:
-        # dphi_met_v is signed in [-pi, pi]; take abs() so negative angles are preserved on [0, 1].
-        dphi = np.abs(_extract_valid_1d(src, "dphi_met_v")) / math.pi
-        dphi_lbl = "|#Delta#phi_{MET,V}| / #pi (0.5#times)" if has_cos else "|#Delta#phi_{MET,V}| / #pi"
-        ang_series.append((dphi_lbl, dphi, True))
-
-    max_ang_y = 0.0
-    any_ang = False
-    n_ang_sub = max(2, (len(ang_edges) - 1) // 2)
-    for idx, (lbl, arr, is_dphi) in enumerate(ang_series):
-        if len(arr) == 0:
-            continue
-        any_ang = True
-        if is_dphi and has_cos:
-            # Plot |Delta phi| / pi on its native [0, 1] support inside [-1, 1]
-            sub_edges = np.linspace(0.0, 1.0, n_ang_sub + 1)
-            dens, _ = np.histogram(arr, bins=sub_edges, density=True)
-            # Scale by 0.5 so uniform on [0, 1] aligns visually with uniform on [-1, 1] (0.5)
-            dens = 0.5 * dens
-            edges_use = sub_edges
-        else:
-            dens, _ = np.histogram(arr, bins=ang_edges, density=True)
-            edges_use = ang_edges
-        if dens.size > 0 and np.all(np.isfinite(dens)):
-            max_ang_y = max(max_ang_y, float(np.max(dens)))
-            _add_step_overlay(
-                p10,
-                dens,
-                edges_use,
-                label=lbl,
-                color=_PALETTE[idx % len(_PALETTE)],
-                style=_LINE_STYLES[idx % len(_LINE_STYLES)],
-                fill_alpha=0.14,
-                line_width=2.1,
-                zorder=4.0 + 0.2 * idx,
-            )
-
-    if any_ang and max_ang_y > 0.0:
-        ref_uniform = 0.5 if has_cos else 1.0
-        p10.add_hline(ref_uniform, color="#666666", style="dashed", width=1.2, zorder=2.0)
-        p10.set_y_axis(range=(0.0, max(max_ang_y * 1.55, ref_uniform * 1.8)))
-        p10.legend(pos="top-left", ncol=1, frame=True, bg="#FFFFFF", alpha=0.88, size=0.025)
-    else:
-        p10.set_y_axis(range=(0.0, 1.0))
-        p10.legend(pos="none")
-        p10.add_annotation(
-            "No valid angular samples",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
+        top_right.set_title("Combinatoric Decision Margin")
+        _populate_combinatoric_margin(
+            top_right, _collect_margin_groups(traces), bins=panel_bins["margin"], compact=True
         )
-
-    # Panel (1, 1): Boost gamma ladder (with traces) OR hemisphere mass asymmetry (without traces)
-    if traces is not None:
-        p11.set_title("Frame Boost Ladder")
-        boost_frames: tuple[str, ...] = ("CM", "S", "X2a", "X2b")
-        if len(traces) > 0:
-            first = traces[0]
-            avail_names: list[str] | None = None
-            if hasattr(first, "node_names") and callable(first.node_names):
-                avail_names = list(first.node_names())
-            elif hasattr(first, "frame_names") and callable(first.frame_names):
-                avail_names = list(first.frame_names())
-            if avail_names is not None:
-                present = tuple(f for f in boost_frames if f in avail_names)
-                if present:
-                    boost_frames = present
-                else:
-                    non_lab = [f for f in avail_names if f.upper() != "LAB"]
-                    boost_frames = tuple(non_lab[:4])
-        _populate_boost_ladder(p11, traces, frames=boost_frames, bins=b_boost, compact=True)
+        bottom_right.set_title("Frame Boost Ladder")
+        per_frame, n_dropped = _collect_edge_boosts(traces, ("CM", "S", "X2a", "X2b"), "gamma")
+        _populate_boost_ladder(bottom_right, per_frame, n_dropped, bins=panel_bins["boost"], compact=True)
     else:
-        if _has_field(src, "m_x2a") and _has_field(src, "m_x2b"):
-            ma, mb = _extract_valid_pair(src, "m_x2a", "m_x2b")
-            asym_x_title = "(M_{X2a} #minus M_{X2b}) / (M_{X2a} + M_{X2b})"
-        elif _has_field(src, "m_pa") and _has_field(src, "m_pb"):
-            ma, mb = _extract_valid_pair(src, "m_pa", "m_pb")
-            asym_x_title = "(M_{Pa} #minus M_{Pb}) / (M_{Pa} + M_{Pb})"
+        if _has_field(source, "m_perp") and _has_field(source, "gamma_t"):
+            _populate_mperp_by_gamma(top_right, source, panel_bins["m_perp"])
         else:
-            ma = np.empty(0, dtype=np.float64)
-            mb = np.empty(0, dtype=np.float64)
-            asym_x_title = "Hemisphere mass asymmetry"
-
-        denom = ma + mb
-        pos = denom > 0.0
-        asym = (ma[pos] - mb[pos]) / denom[pos] if np.any(pos) else np.empty(0, dtype=np.float64)
-
-        p11.set_title("Hemisphere Mass Asymmetry")
-        a_edges, eff_a_range = _resolve_1d_edges(
-            b_asym,
-            None if _is_edge_sequence(b_asym) else (-1.0, 1.0),
-            default_range=(-1.0, 1.0),
-            bins_name="bins['asymmetry']",
-        )
-        p11.set_x_axis(title=asym_x_title, range=eff_a_range, label_size=0.028)
-        p11.set_y_axis(title="Fraction of events / bin")
-        p11.set_grid(x=True, y=True, style="dotted")
-        p11.add_vline(0.0, color="#BD1F01", style="dashed", width=1.5, zorder=7.0)
-        p11.legend(pos="none")
-
-        if len(asym) > 0:
-            frac, n_u, n_o = _fraction_hist(asym, a_edges, clip=True)
-            _add_step_overlay(
-                p11,
-                frac,
-                a_edges,
-                label="",
-                color=_PALETTE[3],
-                style="solid",
-                fill_alpha=0.22,
-                line_width=2.1,
-                zorder=4.0,
-            )
-            max_y = float(np.max(frac)) if frac.size > 0 else 0.0
-            p11.set_y_axis(range=(0.0, max(max_y * 1.46, 0.1)))
-            q25, q50, q75 = np.percentile(asym, [25.0, 50.0, 75.0])
-            asym_lines = [f"med = {q50:+.3f}", f"IQR = {q75 - q25:.3f}"]
-            uo_note = _format_under_over_note(n_u, n_o, compact=True)
-            if uo_note is not None:
-                asym_lines.append(uo_note)
-            corner = _choose_quiet_corner(frac, a_edges)
-            p11.add_annotation(
-                "\n".join(asym_lines),
-                0.04 if corner == "top-left" else 0.96,
-                0.94,
-                coords="axes",
-                align=corner,
-                color="#222222",
-                size=0.028,
-                bg="#FFFFFF",
-                bg_alpha=0.88,
-                border="#CCCCCC",
-                rx=4.0,
-                zorder=15.0,
-            )
-        else:
-            p11.set_y_axis(range=(0.0, 1.0))
-            p11.add_annotation(
-                "No valid hemisphere masses",
-                0.5,
-                0.5,
-                coords="axes",
-                align="center",
-                color="#555555",
-                bg="#FFFFFF",
-                bg_alpha=0.85,
-            )
-
+            _populate_scale_fallback(top_right, source, panel_bins["m_perp"])
+        _populate_mass_asymmetry(bottom_right, source, panel_bins["asymmetry"])
     return _maybe_save(fig, out, dpi)
 
 
@@ -3598,53 +2671,110 @@ def _binomial_interval(
     return (_beta_ppf(tail, float(k), float(n - k + 1)), _beta_ppf(1.0 - tail, float(k + 1), float(n - k)))
 
 
-def _to_1d_binary_mask(arr: Any) -> tuple[np.ndarray, np.ndarray]:
-    """Convert a boolean or 0/1 array to ``(mask_bool, finite_mask)`` validating binary values."""
-    if _is_arrow_array(arr):
-        raw_np = np.asarray(arr.to_numpy(zero_copy_only=False)).ravel()
-    elif _is_awkward_array(arr):
-        try:
-            import awkward as ak  # type: ignore[import-not-found]
+# Percentiles of the 68% interval, the IQR and the median.
+_RESOLUTION_PERCENTILES = (15.865525393145708, 25.0, 50.0, 75.0, 84.1344746068543)
 
-            raw_np = ak.to_numpy(arr, allow_missing=True)
-            if np.ma.isMaskedArray(raw_np):
-                fin = ~np.ma.getmaskarray(raw_np).ravel()
-                vals = np.asarray(raw_np.data).ravel()
-                if vals.dtype == np.bool_:
-                    return vals.astype(np.bool_), fin
-                vals_f = vals.astype(np.float64)
-                fin = fin & np.isfinite(vals_f)
-                valid_vals = vals_f[fin]
-                if not np.all((valid_vals == 0.0) | (valid_vals == 1.0)):
-                    raise ValueError("correct_mask must contain boolean or binary (0/1) values")
-                return (vals_f != 0.0), fin
-            raw_np = np.asarray(raw_np).ravel()
-        except ValueError:
-            raise
-        except Exception:
-            raw_np = np.asarray(arr).ravel()
-    elif np.ma.isMaskedArray(arr):
-        fin = ~np.ma.getmaskarray(arr).ravel()
-        vals = np.asarray(arr.data).ravel()
-        if vals.dtype == np.bool_:
-            return vals.astype(np.bool_), fin
-        vals_f = vals.astype(np.float64)
-        fin = fin & np.isfinite(vals_f)
-        valid_vals = vals_f[fin]
-        if not np.all((valid_vals == 0.0) | (valid_vals == 1.0)):
-            raise ValueError("correct_mask must contain boolean or binary (0/1) values")
-        return (vals_f != 0.0), fin
-    else:
-        raw_np = np.asarray(arr).ravel()
 
-    if raw_np.dtype == np.bool_:
-        return raw_np, np.ones(len(raw_np), dtype=np.bool_)
-    vals_f = raw_np.astype(np.float64)
-    fin = np.isfinite(vals_f)
-    valid_vals = vals_f[fin]
-    if not np.all((valid_vals == 0.0) | (valid_vals == 1.0)):
-        raise ValueError("correct_mask must contain boolean or binary (0/1) values")
-    return (vals_f != 0.0), fin
+def _populate_residual_histogram(
+    panel: Any,
+    residuals: np.ndarray,
+    *,
+    label: str,
+    edges: np.ndarray,
+    x_range: tuple[float, float],
+    show_iqr: bool,
+    show_68: bool,
+) -> tuple[list[str], float]:
+    """Draw the residual distribution; returns its summary lines and the automatic y-axis maximum."""
+    x_lo, x_hi = x_range
+    p16, p25, p50, p75, p84 = np.percentile(residuals, _RESOLUTION_PERCENTILES).tolist()
+    n_legend_rows = 1
+    for shown, lo, hi, alpha, span_label, zorder in (
+        (show_68, p16, p84, 0.12, "68% interval (16#minus84%)", 1.0),
+        (show_iqr, p25, p75, 0.24, "IQR (25#minus75%)", 1.5),
+    ):
+        lo, hi = max(x_lo, lo), min(x_hi, hi)
+        if shown and lo < hi:
+            panel.add_vspan(lo, hi, color=_PALETTE[0], alpha=alpha, label=span_label, zorder=zorder)
+            n_legend_rows += 1
+    if x_lo <= 0.0 <= x_hi:
+        panel.add_vline(0.0, color="#444444", style="dashed", width=1.4, zorder=6.0)
+    if x_lo <= p50 <= x_hi:
+        panel.add_vline(p50, color="#BD1F01", style="solid", width=2.0, zorder=7.0)
+
+    frac, n_under, n_over = _fraction_hist(residuals, edges)
+    label = f"{_truncate_label(label, 26)} (n={len(residuals)})"
+    _add_step_overlay(panel, frac, edges, label=label, fill_alpha=0.14)
+    summary = [
+        f"median = {p50:+.4g}",
+        f"IQR = {p75 - p25:.4g}",
+        f"#sigma_{{68}} = {0.5 * (p84 - p16):.4g}",
+        _under_over_note(n_under, n_over),
+    ]
+    return summary, max(float(np.max(frac)) * _dynamic_headroom(n_legend_rows, has_left_badge=True), 0.1)
+
+
+def _populate_resolution_bands(
+    panel: Any,
+    centers: list[float],
+    profiles: Sequence[list[float]],
+    *,
+    show_iqr: bool,
+    show_68: bool,
+) -> None:
+    """Draw the per-bin median with its percentile bands (an error bar if there is only one bin)."""
+    q16, q25, q50, q75, q84 = profiles
+    if show_68 and len(centers) == 1:
+        panel.add_data(
+            q50,
+            x=centers,
+            errors_lo=[q50[0] - q16[0]],
+            errors_hi=[q84[0] - q50[0]],
+            label="68% interval (16#minus84%)",
+            color=_PALETTE[0],
+            marker="circle",
+            marker_size=0.9,
+            clip_markers=True,
+            zorder=5.0,
+        )
+    if show_68 and len(centers) >= 2:
+        panel.add_band(
+            centers,
+            q16,
+            q84,
+            label="68% band (16#minus84%)",
+            color=_PALETTE[0],
+            alpha=0.18,
+            edge_color=_PALETTE[0],
+            edge_style="dashed",
+            edge_width=0.9,
+            zorder=3.0,
+        )
+    if show_iqr and len(centers) >= 2:
+        panel.add_band(
+            centers,
+            q25,
+            q75,
+            label="IQR (25#minus75%)",
+            color=_PALETTE[0],
+            alpha=0.36,
+            edge_color="#1D4ED8",
+            edge_style="solid",
+            edge_width=1.0,
+            zorder=4.0,
+        )
+    panel.add_curve(
+        centers,
+        q50,
+        label="Bin median (bias)",
+        color="#111111",
+        width=2.2,
+        marker="circle",
+        marker_size=1.1,
+        marker_edge="#FFFFFF",
+        clip_markers=True,
+        zorder=8.0,
+    )
 
 
 def resolution_profile(
@@ -3705,364 +2835,99 @@ def resolution_profile(
         Standard figure metadata and output options.
     """
     hf = _import_hep_fig()
-    eff_mode = mode.strip().lower()
-    if eff_mode not in ("relative", "residual"):
+    residual_mode = mode.strip().lower()
+    if residual_mode not in ("relative", "residual"):
         raise ValueError(f"mode must be 'relative' or 'residual' (got {mode!r})")
-    min_cnt = _validate_bin_count(min_bin_count, name="min_bin_count")
+    min_count = _validate_bin_count(min_bin_count, name="min_bin_count")
 
-    reco_arr = _to_1d_float(reco)
-    truth_arr = _to_1d_float(truth)
-    if len(reco_arr) != len(truth_arr):
-        raise ValueError(
-            f"reco length ({len(reco_arr)}) does not match truth length ({len(truth_arr)})"
-        )
-
-    mask = np.isfinite(reco_arr) & np.isfinite(truth_arr)
-    x_arr: np.ndarray | None = None
+    reco_values = _to_1d_float(reco)
+    truth_values = _to_1d_float(truth)
+    if len(reco_values) != len(truth_values):
+        raise ValueError(f"reco length ({len(reco_values)}) does not match truth length ({len(truth_values)})")
+    keep = np.isfinite(reco_values) & np.isfinite(truth_values)
     if x is not None:
-        x_arr = _to_1d_float(x)
-        if len(x_arr) != len(reco_arr):
-            raise ValueError(
-                f"x length ({len(x_arr)}) does not match reco length ({len(reco_arr)})"
-            )
-        mask &= np.isfinite(x_arr)
+        x_values = _to_1d_float(x)
+        if len(x_values) != len(reco_values):
+            raise ValueError(f"x length ({len(x_values)}) does not match reco length ({len(reco_values)})")
+        keep &= np.isfinite(x_values)
 
-    n_zero_truth = 0
-    if eff_mode == "relative":
-        n_zero_truth = int(np.count_nonzero(mask & (truth_arr == 0.0)))
-        mask &= truth_arr != 0.0
-
-    r_sel = reco_arr[mask]
-    t_sel = truth_arr[mask]
-    if eff_mode == "relative":
-        with np.errstate(divide="ignore", invalid="ignore"):
-            res_raw = (r_sel - t_sel) / t_sel
-        res_axis_title = f"({var_label} #minus truth) / truth"
-    else:
-        res_raw = r_sel - t_sel
-        res_axis_title = f"{var_label} #minus truth"
-
-    fin_res = np.isfinite(res_raw)
-    res = res_raw[fin_res]
-    x_vals = x_arr[mask][fin_res] if x_arr is not None else None
-
+    dropped_note = ""
+    if residual_mode == "relative":
+        n_zero_truth = int(np.count_nonzero(keep & (truth_values == 0.0)))
+        if n_zero_truth > 0:
+            dropped_note = f"Dropped truth=0: {n_zero_truth}"
+        keep &= truth_values != 0.0
+    residuals = reco_values[keep] - truth_values[keep]
+    residual_title = f"{var_label} #minus truth"
+    if residual_mode == "relative":
+        residuals /= truth_values[keep]
+        residual_title = f"({residual_title}) / truth"
+    is_finite = np.isfinite(residuals)
+    residuals = residuals[is_finite]
     if y_range is not None:
-        eff_y_explicit: tuple[float, float] | None = _validate_range("y_range", y_range)
-    else:
-        eff_y_explicit = None
+        y_range = _validate_range("y_range", y_range)
 
-    fig = _make_figure(
-        hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        width=840.0,
-        height=580.0,
-    )
+    fig = _make_figure(hf, experiment, status, lumi, width=840.0, height=580.0)
     panel = fig.panel(id="resolution_profile", title=title)
-    panel.set_grid(x=True, y=True, style="dotted")
 
-    # 1D residual distribution mode (x is None)
-    if x_vals is None:
-        if x_range is not None or _is_edge_sequence(bins):
-            edges, (x_lo, x_hi) = _resolve_1d_edges(
-                bins,
-                x_range,
-                default_range=(-1.0, 1.0),
-                log=False,
-                bins_name="bins",
-                range_name="x_range",
-            )
-        else:
-            def_r = _auto_range(res, lo_pct=1.0, hi_pct=99.0, pad_frac=0.10, fallback=(-1.0, 1.0))
-            def_r = (min(def_r[0], -0.05 * max(abs(def_r[1]), 1.0)), max(def_r[1], 0.05 * max(abs(def_r[0]), 1.0)))
-            edges, (x_lo, x_hi) = _resolve_1d_edges(
-                bins,
-                def_r,
-                default_range=def_r,
-                log=False,
-                bins_name="bins",
-                range_name="x_range",
-            )
-
-        panel.set_x_axis(title=res_axis_title, range=(x_lo, x_hi))
-        panel.set_y_axis(title="Fraction of events / bin")
-
-        if len(res) > 0:
-            frac, n_under, n_over = _fraction_hist(res, edges, clip=True)
-            p16, p25, p50, p75, p84 = np.percentile(
-                res,
-                [15.865525393145708, 25.0, 50.0, 75.0, 84.1344746068543],
-            )
-            legend_rows = 1
-            if show_68 and len(res) >= 2:
-                s_lo = max(x_lo, float(p16))
-                s_hi = min(x_hi, float(p84))
-                if s_hi > s_lo:
-                    panel.add_vspan(
-                        s_lo,
-                        s_hi,
-                        color=_PALETTE[0],
-                        alpha=0.12,
-                        label="68% interval (16#minus84%)",
-                        zorder=1.0,
-                    )
-                    legend_rows += 1
-            if show_iqr and len(res) >= 2:
-                s_lo = max(x_lo, float(p25))
-                s_hi = min(x_hi, float(p75))
-                if s_hi > s_lo:
-                    panel.add_vspan(
-                        s_lo,
-                        s_hi,
-                        color=_PALETTE[0],
-                        alpha=0.24,
-                        label="IQR (25#minus75%)",
-                        zorder=1.5,
-                    )
-                    legend_rows += 1
-            if x_lo <= 0.0 <= x_hi:
-                panel.add_vline(0.0, color="#444444", style="dashed", width=1.4, zorder=6.0)
-            if x_lo <= float(p50) <= x_hi:
-                panel.add_vline(float(p50), color="#BD1F01", style="solid", width=2.0, zorder=7.0)
-
-            _add_step_overlay(
-                panel,
-                frac,
-                edges,
-                label=f"{_truncate_label(var_label, max_chars=26)} (n={len(res)})",
-                color=_PALETTE[0],
-                style="solid",
-                fill_alpha=0.14,
-                line_width=2.1,
-                zorder=4.0,
-            )
-
-            max_y = float(np.max(frac)) if frac.size > 0 else 0.0
-            if eff_y_explicit is not None:
-                panel.set_y_axis(range=eff_y_explicit)
-            else:
-                headroom = _dynamic_headroom(legend_rows, has_left_badge=True)
-                panel.set_y_axis(range=(0.0, max(max_y * headroom, 0.1)))
-
-            sigma_68 = 0.5 * float(p84 - p16)
-            stats_lines = [
-                f"n = {len(res)}",
-                f"median = {float(p50):+.4g}",
-                f"IQR = {float(p75 - p25):.4g}",
-                f"#sigma_{{68}} = {sigma_68:.4g}",
-            ]
-            if n_zero_truth > 0:
-                stats_lines.append(f"Dropped truth=0: {n_zero_truth}")
-            uo_note = _format_under_over_note(n_under, n_over, compact=False)
-            if uo_note is not None:
-                stats_lines.append(uo_note)
-            panel.add_annotation(
-                "\n".join(stats_lines),
-                0.03,
-                0.94,
-                coords="axes",
-                align="top-left",
-                color="#222222",
-                size=0.026,
-                bg="#FFFFFF",
-                bg_alpha=0.88,
-                border="#CCCCCC",
-                rx=4.0,
-                zorder=15.0,
-            )
-            panel.legend(pos="top-right", ncol=1, frame=True, bg="#FFFFFF", alpha=0.88, size=0.026)
-        else:
-            panel.set_y_axis(range=eff_y_explicit if eff_y_explicit is not None else (0.0, 1.0))
-            panel.legend(pos="none")
-            panel.add_annotation(
-                "No valid reco/truth pairs",
-                0.5,
-                0.5,
-                coords="axes",
-                align="center",
-                color="#555555",
-                bg="#FFFFFF",
-                bg_alpha=0.85,
-            )
+    if x is None:
+        default_range = _include_zero(*_auto_range(residuals, pad_frac=0.10, fallback=(-1.0, 1.0)))
+        edges, eff_x_range = _resolve_1d_edges(bins, x_range, default_range)
+        _set_axes(panel, residual_title, eff_x_range)
+        if len(residuals) == 0:
+            _mark_empty(panel, "No valid reco/truth pairs")
+            if y_range is not None:
+                panel.set_y_axis(range=y_range)
+            return _maybe_save(fig, out, dpi)
+        summary, y_max = _populate_residual_histogram(
+            panel,
+            residuals,
+            label=var_label,
+            edges=edges,
+            x_range=eff_x_range,
+            show_iqr=show_iqr,
+            show_68=show_68,
+        )
+        panel.set_y_axis(range=y_range or (0.0, y_max))
+        lines = [f"n = {len(residuals)}", *summary[:-1], dropped_note, summary[-1]]
+        _add_text_box(panel, lines, size=0.026)
+        _set_legend(panel, "top-right", 0.026)
         return _maybe_save(fig, out, dpi)
 
     # Profiled mode (bias and resolution bands vs kinematic variable x)
-    if x_range is not None or _is_edge_sequence(bins):
-        x_edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins,
-            x_range,
-            default_range=(0.0, 1.0),
-            log=False,
-            bins_name="bins",
-            range_name="x_range",
-        )
-    else:
-        def_x = _auto_range(x_vals, lo_pct=0.0, hi_pct=100.0, pad_frac=0.02, fallback=(0.0, 1.0))
-        x_edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins,
-            def_x,
-            default_range=def_x,
-            log=False,
-            bins_name="bins",
-            range_name="x_range",
-        )
+    x_values = x_values[keep][is_finite]
+    default_range = _auto_range(x_values, percentiles=(0.0, 100.0), pad_frac=0.02)
+    edges, eff_x_range = _resolve_1d_edges(bins, x_range, default_range)
+    _set_axes(panel, x_label, eff_x_range, residual_title)
 
-    panel.set_x_axis(title=x_label, range=(x_lo, x_hi))
-    panel.set_y_axis(title=res_axis_title)
-
-    n_x_under = int(np.count_nonzero(x_vals < x_edges[0]))
-    n_x_over = int(np.count_nonzero(x_vals > x_edges[-1]))
-    n_bins = len(x_edges) - 1
-
-    # Select ONLY on x (do NOT filter on res / y_range before computing percentiles!).
-    px: list[float] = []
-    q16: list[float] = []
-    q25: list[float] = []
-    q50: list[float] = []
-    q75: list[float] = []
-    q84: list[float] = []
-    for i in range(n_bins):
-        lo, hi = float(x_edges[i]), float(x_edges[i + 1])
-        sel = (x_vals >= lo) & (x_vals <= hi if i == n_bins - 1 else x_vals < hi)
-        vals = res[sel]
-        if len(vals) >= min_cnt:
-            p16, p25, p50, p75, p84 = np.percentile(
-                vals,
-                [15.865525393145708, 25.0, 50.0, 75.0, 84.1344746068543],
-            )
-            px.append(0.5 * (lo + hi))
-            q16.append(float(p16))
-            q25.append(float(p25))
-            q50.append(float(p50))
-            q75.append(float(p75))
-            q84.append(float(p84))
-
-    if eff_y_explicit is not None:
-        eff_y_range = eff_y_explicit
-    elif px:
-        lo_vals = list(q50)
-        hi_vals = list(q50)
-        if show_iqr:
-            lo_vals.extend(q25)
-            hi_vals.extend(q75)
-        if show_68:
-            lo_vals.extend(q16)
-            hi_vals.extend(q84)
-        y_lo_raw = min(min(lo_vals), 0.0)
-        y_hi_raw = max(max(hi_vals), 0.0)
-        span = max(y_hi_raw - y_lo_raw, 0.1)
-        eff_y_range = (y_lo_raw - 0.18 * span, y_hi_raw + 0.45 * span)
-    else:
-        eff_y_range = (-1.0, 1.0)
-
-    panel.set_y_axis(range=eff_y_range)
-    if eff_y_range[0] <= 0.0 <= eff_y_range[1]:
+    # Select ONLY on x (do NOT filter on residuals / y_range before computing percentiles!).
+    centers, profiles = _binned_percentiles(x_values, residuals, edges, _RESOLUTION_PERCENTILES, min_count)
+    if y_range is None:
+        y_range = (-1.0, 1.0)
+        if centers:
+            q16, q25, q50, q75, q84 = profiles
+            lower, upper = (q16, q84) if show_68 else (q25, q75) if show_iqr else (q50, q50)
+            lo, hi = min(0.0, *lower), max(0.0, *upper)
+            span = max(hi - lo, 0.1)
+            y_range = (lo - 0.18 * span, hi + 0.45 * span)
+    panel.set_y_axis(range=y_range)
+    if y_range[0] <= 0.0 <= y_range[1]:
         panel.add_hline(0.0, color="#444444", style="dashed", width=1.4, zorder=2.0)
 
-    legend_count = 0
-    if len(px) >= 2:
-        if show_68:
-            panel.add_band(
-                px,
-                q16,
-                q84,
-                label="68% band (16#minus84%)",
-                color=_PALETTE[0],
-                alpha=0.18,
-                edge_color=_PALETTE[0],
-                edge_style="dashed",
-                edge_width=0.9,
-                zorder=3.0,
-            )
-            legend_count += 1
-        if show_iqr:
-            panel.add_band(
-                px,
-                q25,
-                q75,
-                label="IQR (25#minus75%)",
-                color=_PALETTE[0],
-                alpha=0.36,
-                edge_color="#1D4ED8",
-                edge_style="solid",
-                edge_width=1.0,
-                zorder=4.0,
-            )
-            legend_count += 1
-    elif len(px) == 1:
-        if show_68:
-            panel.add_data(
-                q50,
-                x=px,
-                errors_lo=[max(0.0, q50[0] - q16[0])],
-                errors_hi=[max(0.0, q84[0] - q50[0])],
-                label="68% interval (16#minus84%)",
-                color=_PALETTE[0],
-                marker="circle",
-                marker_size=0.9,
-                clip_markers=True,
-                zorder=5.0,
-            )
-            legend_count += 1
-
-    if px:
-        panel.add_curve(
-            px,
-            q50,
-            label="Bin median (bias)",
-            color="#111111",
-            width=2.2,
-            marker="circle",
-            marker_size=1.1,
-            marker_edge="#FFFFFF",
-            clip_markers=True,
-            zorder=8.0,
-        )
-        legend_count += 1
-
-        gp16, gp50, gp84 = np.percentile(res, [15.865525393145708, 50.0, 84.1344746068543])
-        stats_lines = [
-            f"n = {len(res)}",
-            f"global med = {float(gp50):+.4g}",
-            f"global #sigma_{{68}} = {0.5 * float(gp84 - gp16):.4g}",
+    if centers:
+        _populate_resolution_bands(panel, centers, profiles, show_iqr=show_iqr, show_68=show_68)
+        p16, p50, p84 = np.percentile(residuals, [15.865525393145708, 50.0, 84.1344746068543])
+        lines = [
+            f"n = {len(residuals)}",
+            f"global med = {p50:+.4g}",
+            f"global #sigma_{{68}} = {0.5 * (p84 - p16):.4g}",
+            dropped_note,
+            _under_over_note(*_count_outside(x_values, edges), prefix="x "),
         ]
-        if n_zero_truth > 0:
-            stats_lines.append(f"Dropped truth=0: {n_zero_truth}")
-        uo_note = _format_under_over_note(n_x_under, n_x_over, compact=False)
-        if uo_note is not None:
-            stats_lines.append(f"x {uo_note}")
-        panel.add_annotation(
-            "\n".join(stats_lines),
-            0.03,
-            0.94,
-            coords="axes",
-            align="top-left",
-            color="#222222",
-            size=0.025,
-            bg="#FFFFFF",
-            bg_alpha=0.88,
-            border="#CCCCCC",
-            rx=4.0,
-            zorder=15.0,
-        )
+        _add_text_box(panel, lines, size=0.025)
     else:
-        panel.add_annotation(
-            "No populated profile bins in range",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
-
-    if legend_count > 0:
-        panel.legend(pos="top-right", ncol=1, frame=True, bg="#FFFFFF", alpha=0.88, size=0.026)
-    else:
-        panel.legend(pos="none")
-
+        _add_center_note(panel, "No populated profile bins in range")
+    _set_legend(panel, "top-right", 0.026, visible=bool(centers))
     return _maybe_save(fig, out, dpi)
 
 
@@ -4119,108 +2984,54 @@ def combinatoric_efficiency(
         Standard figure metadata and output options.
     """
     hf = _import_hep_fig()
-    eff_interval = interval.strip().lower().replace("_", "-")
-    if eff_interval not in ("clopper-pearson", "wilson"):
+    method = interval.strip().lower().replace("_", "-")
+    if method not in ("clopper-pearson", "wilson"):
         raise ValueError(f"interval must be 'clopper-pearson' or 'wilson' (got {interval!r})")
-    conf = float(confidence)
-    if not math.isfinite(conf) or not (0.0 < conf < 1.0):
+    level = float(confidence)
+    if not 0.0 < level < 1.0:
         raise ValueError(f"confidence must lie strictly in (0, 1) (got {confidence!r})")
-    eff_y_range = _validate_range("y_range", y_range)
+    y_lo, y_hi = _validate_range("y_range", y_range)
 
-    corr_bool, corr_fin = _to_1d_binary_mask(correct_mask)
-    x_arr = _to_1d_float(x)
-    if len(corr_bool) != len(x_arr):
-        raise ValueError(
-            f"correct_mask length ({len(corr_bool)}) does not match x length ({len(x_arr)})"
-        )
+    correct, present = _to_1d_flags(correct_mask, binary=True)
+    x_values = _to_1d_float(x)
+    if len(correct) != len(x_values):
+        raise ValueError(f"correct_mask length ({len(correct)}) does not match x length ({len(x_values)})")
+    keep = present & np.isfinite(x_values)
+    correct, x_values = correct[keep], x_values[keep]
+    default_range = _auto_range(x_values, percentiles=(0.0, 100.0), pad_frac=0.0, min_half_width=0.5)
+    edges, (x_lo, x_hi) = _resolve_1d_edges(bins, x_range, default_range)
 
-    fin_mask = corr_fin & np.isfinite(x_arr)
-    corr_fin_vals = corr_bool[fin_mask]
-    x_fin = x_arr[fin_mask]
+    centers: list[float] = []
+    half_widths: list[float] = []
+    efficiencies: list[float] = []
+    ci_los: list[float] = []
+    ci_his: list[float] = []
+    for lo, hi, in_bin in _iter_bins(x_values, edges):
+        n_events = int(np.count_nonzero(in_bin))
+        if n_events == 0:
+            continue
+        n_correct = int(np.count_nonzero(correct & in_bin))
+        ci_lo, ci_hi = _binomial_interval(n_correct, n_events, confidence=level, method=method)
+        centers.append(0.5 * (lo + hi))
+        half_widths.append(0.5 * (hi - lo))
+        efficiencies.append(n_correct / n_events)
+        ci_los.append(ci_lo)
+        ci_his.append(ci_hi)
 
-    if x_range is not None or _is_edge_sequence(bins):
-        edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins,
-            x_range,
-            default_range=(0.0, 1.0),
-            log=False,
-            bins_name="bins",
-            range_name="x_range",
-        )
-    else:
-        if len(x_fin) > 0:
-            lo_raw = float(np.min(x_fin))
-            hi_raw = float(np.max(x_fin))
-            if hi_raw <= lo_raw:
-                half = max(abs(lo_raw) * 0.15, 0.5)
-                def_x = (lo_raw - half, hi_raw + half)
-            else:
-                def_x = (lo_raw, hi_raw)
-        else:
-            def_x = (0.0, 1.0)
-        edges, (x_lo, x_hi) = _resolve_1d_edges(
-            bins,
-            def_x,
-            default_range=def_x,
-            log=False,
-            bins_name="bins",
-            range_name="x_range",
-        )
-
-    fig = _make_figure(
-        hf,
-        experiment=experiment,
-        status=status,
-        lumi=lumi,
-        width=840.0,
-        height=580.0,
-    )
+    fig = _make_figure(hf, experiment, status, lumi, width=840.0, height=580.0)
     panel = fig.panel(id="combinatoric_efficiency", title=title)
-    panel.set_x_axis(title=x_label, range=(x_lo, x_hi))
-    panel.set_y_axis(title=y_label, range=eff_y_range)
-    panel.set_grid(x=True, y=True, style="dotted")
-
-    if eff_y_range[0] <= 1.0 <= eff_y_range[1]:
+    _set_axes(panel, x_label, (x_lo, x_hi), y_label)
+    panel.set_y_axis(range=(y_lo, y_hi))
+    if y_lo <= 1.0 <= y_hi:
         panel.add_hline(1.0, color="#888888", style="dotted", width=1.1, zorder=1.5)
 
-    n_under = int(np.count_nonzero(x_fin < edges[0]))
-    n_over = int(np.count_nonzero(x_fin > edges[-1]))
-    n_bins = len(edges) - 1
-
-    xs: list[float] = []
-    x_errs: list[float] = []
-    effs: list[float] = []
-    y_los: list[float] = []
-    y_his: list[float] = []
-    err_los: list[float] = []
-    err_his: list[float] = []
-
-    for i in range(n_bins):
-        lo, hi = float(edges[i]), float(edges[i + 1])
-        sel = (x_fin >= lo) & (x_fin <= hi if i == n_bins - 1 else x_fin < hi)
-        n_i = int(np.count_nonzero(sel))
-        if n_i <= 0:
-            continue
-        k_i = int(np.count_nonzero(corr_fin_vals[sel]))
-        p_i = k_i / float(n_i)
-        ci_lo, ci_hi = _binomial_interval(k_i, n_i, confidence=conf, method=eff_interval)
-        xs.append(0.5 * (lo + hi))
-        x_errs.append(0.5 * (hi - lo))
-        effs.append(p_i)
-        y_los.append(ci_lo)
-        y_his.append(ci_hi)
-        err_los.append(max(0.0, p_i - ci_lo))
-        err_his.append(max(0.0, ci_hi - p_i))
-
-    legend_count = 0
-    int_disp = "Clopper#minusPearson" if eff_interval == "clopper-pearson" else "Wilson"
-    conf_pct = round(conf * 100.0, 1)
-    if show_band and len(xs) >= 2:
+    level_text = f"{round(level * 100.0, 1):g}%"
+    if show_band and len(centers) >= 2:
         panel.add_band(
-            xs,
-            y_los,
-            y_his,
-            label=f"{conf_pct:g}% {int_disp} band",
+            centers,
+            ci_los,
+            ci_his,
+            label=f"{level_text} {'Wilson' if method == 'wilson' else 'Clopper#minusPearson'} band",
             color=_PALETTE[0],
             alpha=0.22,
             edge_color=_PALETTE[0],
@@ -4228,15 +3039,13 @@ def combinatoric_efficiency(
             edge_width=0.9,
             zorder=3.0,
         )
-        legend_count += 1
-
-    if xs:
+    if centers:
         panel.add_data(
-            effs,
-            x=xs,
-            errors_lo=err_los,
-            errors_hi=err_his,
-            x_err=x_errs,
+            efficiencies,
+            x=centers,
+            errors_lo=[max(0.0, eff - ci_lo) for eff, ci_lo in zip(efficiencies, ci_los)],
+            errors_hi=[max(0.0, ci_hi - eff) for eff, ci_hi in zip(efficiencies, ci_his)],
+            x_err=half_widths,
             label="Binned efficiency",
             color="#111111",
             marker="circle",
@@ -4244,90 +3053,36 @@ def combinatoric_efficiency(
             clip_markers=True,
             zorder=8.0,
         )
-        legend_count += 1
-
-    if reference_efficiency is not None and math.isfinite(float(reference_efficiency)):
-        ref_v = float(reference_efficiency)
-        ref_lbl = _truncate_label(
-            str(reference_label) if reference_label is not None else f"Reference ({ref_v:.3f})",
-            max_chars=40,
-        )
+    reference = _finite_or_none(reference_efficiency)
+    if reference is not None:
         panel.add_curve(
             [x_lo, x_hi],
-            [ref_v, ref_v],
-            label=ref_lbl,
+            [reference, reference],
+            label=_reference_label(reference_label, reference, 40),
             color="#BD1F01",
             width=1.8,
             style="dashed",
             zorder=7.0,
         )
-        legend_count += 1
 
-    if len(x_fin) > 0:
-        k_tot = int(np.count_nonzero(corr_fin_vals))
-        n_tot = len(x_fin)
-        p_tot = k_tot / float(n_tot)
-        g_lo, g_hi = _binomial_interval(k_tot, n_tot, confidence=conf, method=eff_interval)
-        if effs:
-            mid = max(1, len(effs) // 2)
-            left_mean = float(np.mean(effs[:mid]))
-            right_mean = float(np.mean(effs[mid:])) if mid < len(effs) else left_mean
-        else:
-            left_mean = p_tot
-            right_mean = p_tot
+    legend_pos = "bottom-right"
+    n_total = len(x_values)
+    if n_total > 0:
+        n_correct = int(np.count_nonzero(correct))
+        overall = n_correct / n_total
+        ci_lo, ci_hi = _binomial_interval(n_correct, n_total, confidence=level, method=method)
         # Place the left stats card and right legend independently in the quieter half-corner.
-        stats_pos = "bottom-left" if left_mean >= 0.55 else "top-left"
-        stats_y = 0.06 if left_mean >= 0.55 else 0.94
-        leg_pos = "bottom-right" if right_mean >= 0.55 else "top-right"
-
-        stats_lines = [
-            f"Overall: {100.0 * p_tot:.1f}% ({k_tot}/{n_tot})",
-            f"{conf_pct:g}% CI: [{100.0 * g_lo:.1f}%, {100.0 * g_hi:.1f}%]",
+        middle = max(1, len(efficiencies) // 2)
+        left = np.mean(efficiencies[:middle] or overall)
+        right = np.mean(efficiencies[middle:] or left)
+        legend_pos = "bottom-right" if right >= 0.55 else "top-right"
+        lines = [
+            f"Overall: {100.0 * overall:.1f}% ({n_correct}/{n_total})",
+            f"{level_text} CI: [{100.0 * ci_lo:.1f}%, {100.0 * ci_hi:.1f}%]",
+            _under_over_note(*_count_outside(x_values, edges), prefix="x "),
         ]
-        uo_note = _format_under_over_note(n_under, n_over, compact=False)
-        if uo_note is not None:
-            stats_lines.append(f"x {uo_note}")
-        panel.add_annotation(
-            "\n".join(stats_lines),
-            0.03,
-            stats_y,
-            coords="axes",
-            align=stats_pos,
-            color="#222222",
-            size=0.026,
-            bg="#FFFFFF",
-            bg_alpha=0.88,
-            border="#CCCCCC",
-            rx=4.0,
-            zorder=15.0,
-        )
-        if not xs:
-            panel.add_annotation(
-                "No events in x_range",
-                0.5,
-                0.5,
-                coords="axes",
-                align="center",
-                color="#555555",
-                bg="#FFFFFF",
-                bg_alpha=0.85,
-            )
-    else:
-        leg_pos = "bottom-right"
-        panel.add_annotation(
-            "No valid events",
-            0.5,
-            0.5,
-            coords="axes",
-            align="center",
-            color="#555555",
-            bg="#FFFFFF",
-            bg_alpha=0.85,
-        )
-
-    if legend_count > 0:
-        panel.legend(pos=leg_pos, ncol=1, frame=True, bg="#FFFFFF", alpha=0.88, size=0.026)
-    else:
-        panel.legend(pos="none")
-
+        _add_text_box(panel, lines, "bottom-left" if left >= 0.55 else "top-left", size=0.026)
+    if not centers:
+        _add_center_note(panel, "No events in x_range" if n_total > 0 else "No valid events")
+    _set_legend(panel, legend_pos, 0.026, visible=bool(centers) or reference is not None)
     return _maybe_save(fig, out, dpi)
