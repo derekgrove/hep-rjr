@@ -6,6 +6,7 @@ use core::fmt;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::engine::errors::invalid_config;
 use crate::engine::frame::FrameId;
 use crate::engine::jigsaw::{Jigsaw, JigsawId};
 use crate::engine::state::{StateId, StateKind, StateStore};
@@ -118,11 +119,11 @@ impl CombinatoricGroup {
             .frames
             .iter()
             .position(|&f| f == frame)
-            .ok_or_else(|| RjrError::InvalidConfiguration {
-                message: format!(
+            .ok_or_else(|| {
+                invalid_config(format!(
                     "frame {frame} is not a member of combinatoric group '{}'",
                     self.name
-                ),
+                ))
             })?;
         self.constraints[idx] = ElementConstraint {
             min_elements,
@@ -400,23 +401,17 @@ impl Group {
             }
         }
 
-        let mut matched_frames: Vec<FrameId> = Vec::new();
-        for &sid in &selected {
-            for &f in &store.get(sid).frames {
-                if !matched_frames.contains(&f) {
-                    matched_frames.push(f);
-                }
-            }
-        }
-
-        if !frame_set_equal(target_frames, &matched_frames) {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!(
-                    "group '{}' cannot resolve dependency state cover for frames {:?}",
-                    self.name(),
-                    target_frames
-                ),
-            });
+        // Selected states only cover target frames, so covering them all is enough.
+        let is_covered = |f: &FrameId| {
+            selected
+                .iter()
+                .any(|&sid| store.get(sid).frames.contains(f))
+        };
+        if !target_frames.iter().all(is_covered) {
+            return Err(invalid_config(format!(
+                "group '{}' cannot resolve dependency state cover for frames {target_frames:?}",
+                self.name()
+            )));
         }
 
         Ok(selected)
@@ -430,156 +425,82 @@ impl Group {
         jigsaws: &mut [Jigsaw],
         store: &mut StateStore,
     ) -> Result<(), RjrError> {
-        let (state_kind, parent_name, group_frames, mut to_use) = match self {
-            Self::Combinatoric(g) => {
-                let mut to_use = g.jigsaws_to_use.clone();
-                for &jid in &g.jigsaws {
-                    if !to_use.contains(&jid) {
-                        to_use.push(jid);
-                    }
-                }
-                g.jigsaws.clear();
-                g.states.clear();
-                (
-                    StateKind::Combinatoric,
-                    format!("{}_parent", g.name),
-                    g.frames.clone(),
-                    to_use,
-                )
-            }
-            Self::Invisible(g) => {
-                let mut to_use = g.jigsaws_to_use.clone();
-                for &jid in &g.jigsaws {
-                    if !to_use.contains(&jid) {
-                        to_use.push(jid);
-                    }
-                }
-                g.jigsaws.clear();
-                g.states.clear();
-                (
-                    StateKind::Invisible,
-                    format!("{}_parent", g.name),
-                    g.frames.clone(),
-                    to_use,
-                )
-            }
+        let state_kind = match self.kind() {
+            GroupKind::Combinatoric => StateKind::Combinatoric,
+            GroupKind::Invisible => StateKind::Invisible,
         };
 
-        if group_frames.is_empty() {
-            return Err(RjrError::InvalidConfiguration {
-                message: format!("group '{}' has no assigned frames", self.name()),
-            });
-        }
-
         // Initialize parent state covering all frames of the group.
-        let parent_sid = store.allocate(parent_name, state_kind);
-        store.get_mut(parent_sid).add_frames(&group_frames);
+        let parent_state = store.allocate(format!("{}_parent", self.name()), state_kind);
+        store.get_mut(parent_state).add_frames(self.frames());
 
         // Single-child jigsaws (e.g. SetMassInv, SetRapidityInv) automatically
         // apply to all frames of the group (Group.cc:208-213).
-        for &jid in &to_use {
+        let mut unused = self.unresolved_jigsaws().to_vec();
+        for &jid in &unused {
             let j = &mut jigsaws[jid.0];
             if j.n_children() == 1 {
-                j.remove_frames(&group_frames);
-                for &f in &group_frames {
-                    j.add_child_frame(f, 0);
-                }
+                j.remove_frames(self.frames());
+                j.add_child_frames(self.frames(), 0);
             }
         }
 
-        let mut all_states = vec![parent_sid];
-        let mut to_resolve = vec![parent_sid];
-        let mut used_jigsaws: Vec<JigsawId> = Vec::new();
+        // Breadth first: child states join the end of `states` and are resolved in turn.
+        let mut states = vec![parent_state];
+        let mut used = Vec::new();
+        let mut next = 0;
+        while let Some(&sid) = states.get(next) {
+            next += 1;
 
-        while !to_resolve.is_empty() {
-            let sid = to_resolve[0];
-            let s_frames = store.get(sid).frames.clone();
+            // The jigsaw with the fewest children, then the fewest dependency slots
+            // (Group.cc:237-255).
+            let resolver = (0..unused.len())
+                .filter(|&pos| jigsaws[unused[pos].0].can_resolve(&store.get(sid).frames))
+                .min_by_key(|&pos| {
+                    let j = &jigsaws[unused[pos].0];
+                    (j.n_children(), j.n_dep_slots())
+                });
+            let Some(pos) = resolver else {
+                let frames = &store.get(sid).frames;
+                if frames.len() != 1 {
+                    return Err(invalid_config(format!(
+                        "group '{}' cannot find jigsaw to resolve state covering frames {frames:?}",
+                        self.name()
+                    )));
+                }
+                continue;
+            };
 
-            // Find best jigsaw in `to_use` that can resolve `s_frames`
-            // (Group.cc:237-255): fewest children, breaking ties by fewest dep slots.
-            let mut chosen_pos: Option<usize> = None;
-            for (pos, &jid) in to_use.iter().enumerate() {
-                let cand = &jigsaws[jid.0];
-                if !cand.can_resolve(&s_frames) {
-                    continue;
-                }
-                match chosen_pos {
-                    None => chosen_pos = Some(pos),
-                    Some(prev_pos) => {
-                        let prev = &jigsaws[to_use[prev_pos].0];
-                        if cand.n_children() <= prev.n_children()
-                            && (cand.n_children() < prev.n_children()
-                                || cand.n_dep_slots() < prev.n_dep_slots())
-                        {
-                            chosen_pos = Some(pos);
-                        }
-                    }
-                }
-            }
-
-            if let Some(pos) = chosen_pos {
-                let jid = to_use.remove(pos);
-                let n_children = jigsaws[jid.0].n_children();
-                let j_name = jigsaws[jid.0].name.clone();
-
-                // Link parent state <-> jigsaw.
-                jigsaws[jid.0].parent_state = Some(sid);
-                store.get_mut(sid).child_jigsaw = Some(jid);
-
-                // Allocate or reset child states for this jigsaw.
-                let mut child_sids = Vec::with_capacity(n_children);
-                let child_frames_list = jigsaws[jid.0].child_frames.clone();
-                for (c, c_frames) in child_frames_list.into_iter().take(n_children).enumerate() {
-                    let c_sid = store.allocate(format!("{j_name}_{c}"), state_kind);
-                    let c_state = store.get_mut(c_sid);
-                    c_state.parent_jigsaw = Some(jid);
-                    c_state.add_frames(&c_frames);
-                    child_sids.push(c_sid);
-                }
-                jigsaws[jid.0].child_states = child_sids.clone();
-
-                // Update state lists (Group.cc:282-285).
-                for &c_sid in &child_sids {
-                    if !all_states.contains(&c_sid) {
-                        all_states.push(c_sid);
-                    }
-                }
-                to_resolve.remove(0);
-                for &c_sid in &child_sids {
-                    if !to_resolve.contains(&c_sid) {
-                        to_resolve.push(c_sid);
-                    }
-                }
-                used_jigsaws.push(jid);
-            } else {
-                if s_frames.len() != 1 {
-                    return Err(RjrError::InvalidConfiguration {
-                        message: format!(
-                            "group '{}' cannot find jigsaw to resolve state covering frames {:?}",
-                            self.name(),
-                            s_frames
-                        ),
-                    });
-                }
-                to_resolve.remove(0);
+            // Link parent state <-> jigsaw <-> child states (Group.cc:282-285).
+            let jid = unused.remove(pos);
+            used.push(jid);
+            store.get_mut(sid).child_jigsaw = Some(jid);
+            let j = &mut jigsaws[jid.0];
+            j.parent_state = Some(sid);
+            for (c, frames) in j.child_frames.iter().enumerate() {
+                let child = store.allocate(format!("{}_{c}", j.name), state_kind);
+                let child_state = store.get_mut(child);
+                child_state.parent_jigsaw = Some(jid);
+                child_state.add_frames(frames);
+                j.child_states.push(child);
+                states.push(child);
             }
         }
 
         match self {
             Self::Combinatoric(g) => {
-                g.parent_state = Some(parent_sid);
-                g.states = all_states;
-                g.jigsaws = used_jigsaws;
-                g.jigsaws_to_use = to_use;
+                g.parent_state = Some(parent_state);
+                g.states = states;
+                g.jigsaws = used;
+                g.jigsaws_to_use = unused;
             }
             Self::Invisible(g) => {
-                g.parent_state = Some(parent_sid);
-                g.states = all_states;
-                g.jigsaws = used_jigsaws;
-                g.jigsaws_to_use = to_use;
+                g.parent_state = Some(parent_state);
+                g.states = states;
+                g.jigsaws = used;
+                g.jigsaws_to_use = unused;
             }
         }
-
         Ok(())
     }
 }

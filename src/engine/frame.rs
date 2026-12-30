@@ -102,6 +102,23 @@ pub(crate) struct FrameSpec {
     pub child_states: Vec<Vec<StateId>>,
 }
 
+impl FrameSpec {
+    pub fn new(id: FrameId, name: String, kind: FrameKind, parent: Option<FrameId>) -> Self {
+        Self {
+            id,
+            title: name.clone(),
+            name,
+            kind,
+            parent,
+            children: Vec::new(),
+            group: None,
+            min_mass: 0.0,
+            charge: Charge::ZERO,
+            child_states: Vec::new(),
+        }
+    }
+}
+
 /// Read-only view of a static frame inside a [`LabTree`].
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInfo<'a>(&'a FrameSpec);

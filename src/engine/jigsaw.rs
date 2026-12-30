@@ -1300,16 +1300,12 @@ impl Jigsaw {
         }
     }
 
-    pub fn add_child_frame(&mut self, frame: FrameId, slot: usize) {
-        if slot < self.child_frames.len() && !self.child_frames[slot].contains(&frame) {
-            self.child_frames[slot].push(frame);
-        }
+    pub fn add_child_frames(&mut self, frames: &[FrameId], slot: usize) {
+        add_missing(&mut self.child_frames[slot], frames);
     }
 
-    pub fn add_dep_frame(&mut self, frame: FrameId, slot: usize) {
-        if slot < self.dep_frames.len() && !self.dep_frames[slot].contains(&frame) {
-            self.dep_frames[slot].push(frame);
-        }
+    pub fn add_dep_frames(&mut self, frames: &[FrameId], slot: usize) {
+        add_missing(&mut self.dep_frames[slot], frames);
     }
 
     pub fn remove_frames(&mut self, frames: &[FrameId]) {
@@ -1324,11 +1320,7 @@ impl Jigsaw {
     pub fn parent_frames(&self) -> Vec<FrameId> {
         let mut out = Vec::new();
         for slot in &self.child_frames {
-            for &f in slot {
-                if !out.contains(&f) {
-                    out.push(f);
-                }
-            }
+            add_missing(&mut out, slot);
         }
         out
     }
@@ -1360,6 +1352,15 @@ impl Jigsaw {
         self.kind
             .transverse_mode()
             .map_or(Vec3::Z_AXIS, |(_, axis)| axis)
+    }
+}
+
+/// Appends the frames that `list` does not contain yet.
+fn add_missing(list: &mut Vec<FrameId>, frames: &[FrameId]) {
+    for &f in frames {
+        if !list.contains(&f) {
+            list.push(f);
+        }
     }
 }
 
