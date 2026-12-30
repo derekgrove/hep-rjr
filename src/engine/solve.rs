@@ -8,21 +8,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::execute::{Executor, JigsawTraceSink};
-use crate::engine::frame::{FrameId, FrameKind, LabTree, SolvedFrame, TreeBuilder};
+use crate::engine::frame::{FrameId, FrameKind, LabTree, TreeBuilder};
 use crate::engine::group::{Group, GroupId};
 use crate::engine::jigsaw::{
     CombinatoricJigsawTrace, CombinatoricObject, InvisibleJigsawTrace, JigsawId, JigsawOverride,
 };
-use crate::engine::query::{
-    query_boost_four_vector, query_charge, query_cos_decay_angle, query_decay_plane_normal,
-    query_delta_phi_boost_visible, query_delta_phi_decay_angle, query_delta_phi_decay_planes,
-    query_delta_phi_decay_visible, query_delta_phi_invisible, query_delta_phi_visible, query_depth,
-    query_descendants, query_four_vector_in, query_frame_at_depth, query_frame_depth,
-    query_invisible_four_vector_in, query_sibling_frame, query_sum_invisible_momentum,
-    query_sum_visible_momentum, query_transverse_four_vector, query_visible_four_vector_in,
-    query_visible_shape,
-};
-use crate::engine::reconstruct::reconstruct_tree_with;
+pub use crate::engine::query::SolvedTree;
+use crate::engine::reconstruct::{reconstruct_tree, ReconstructionBuffers};
 use crate::engine::state::{Charge, StateId, StateStore};
 use crate::error::RjrError;
 use crate::lorentz::{clamp_nonneg, FourVector, Vec3};
@@ -214,32 +206,17 @@ impl EventData {
 pub struct EngineWorkspace {
     tree_uid: u64,
     store: StateStore,
-    active_child_states: Vec<Vec<Vec<StateId>>>,
-    assembled: Vec<bool>,
     input_buffers: Vec<Vec<StateId>>,
+    reconstruction: ReconstructionBuffers,
 }
 
 impl EngineWorkspace {
-    fn for_tree(tree: &LabTree) -> Self {
-        let active_child_states = tree.frames.iter().map(|f| f.child_states.clone()).collect();
-        Self {
-            tree_uid: tree.tree_uid,
-            store: tree.template_states.clone(),
-            active_child_states,
-            assembled: vec![false; tree.frames.len()],
-            input_buffers: Vec::new(),
-        }
-    }
-
     fn reset_for(&mut self, tree: &LabTree) {
         if self.tree_uid == tree.tree_uid {
             self.store.reset_from_template(&tree.template_states);
         } else {
             self.tree_uid = tree.tree_uid;
             self.store = tree.template_states.clone();
-            self.active_child_states = tree.frames.iter().map(|f| f.child_states.clone()).collect();
-            self.assembled.clear();
-            self.assembled.resize(tree.frames.len(), false);
         }
     }
 }
@@ -347,436 +324,15 @@ impl EngineTrace {
     }
 }
 
-/// Result of analyzing one event with a [`LabTree`], supporting arbitrary-frame
-/// LCA four-vector queries, transverse projections, decay angles, per-edge
-/// boosts, and combinatoric element assignments.
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct SolvedTree {
-    lab_frame: FrameId,
-    frames: Vec<SolvedFrame>,
-    group_element_states: Vec<Vec<StateId>>,
-    group_element_frames: Vec<Vec<Option<FrameId>>>,
-    group_frame_elements: Vec<Vec<(FrameId, Vec<usize>)>>,
-}
-
-impl SolvedTree {
-    /// Returns the root laboratory frame identifier.
-    #[inline]
-    pub const fn lab_frame(&self) -> FrameId {
-        self.lab_frame
-    }
-
-    /// Returns all reconstructed frames (static frames followed by any
-    /// dynamically generated self-assembled frames).
-    #[inline]
-    pub fn frames(&self) -> &[SolvedFrame] {
-        &self.frames
-    }
-
-    /// Returns the [`SolvedFrame`] metadata for `id`.
-    pub fn frame(&self, id: FrameId) -> Result<&SolvedFrame, RjrError> {
-        self.frames
-            .get(id.0)
-            .ok_or(RjrError::UnknownFrame { id: id.0 })
-    }
-
-    /// Looks up a reconstructed frame (static or generated) by name.
-    pub fn frame_by_name(&self, name: &str) -> Option<FrameId> {
-        self.frames.iter().find(|f| f.name == name).map(|f| f.id)
-    }
-
-    /// Returns the four-vector of `frame` in the laboratory frame
-    /// (`RestFrame::GetFourVector()`).
-    pub fn four_vector(&self, frame: FrameId) -> Result<FourVector, RjrError> {
-        query_four_vector_in(&self.frames, frame, self.lab_frame)
-    }
-
-    /// Returns the four-vector of `frame` evaluated in the rest frame of
-    /// `ref_frame` via the exact LCA bare-boost chain (`RestFrame::GetFourVector(ref_frame)`).
-    pub fn four_vector_in(
-        &self,
-        frame: FrameId,
-        ref_frame: FrameId,
-    ) -> Result<FourVector, RjrError> {
-        query_four_vector_in(&self.frames, frame, ref_frame)
-    }
-
-    /// Boosts an arbitrary four-vector `p` defined in `from_frame` into `to_frame`
-    /// (`RestFrame::GetFourVector(P, def_frame)`).
-    pub fn boost_four_vector(
-        &self,
-        p: FourVector,
-        from_frame: FrameId,
-        to_frame: FrameId,
-    ) -> Result<FourVector, RjrError> {
-        query_boost_four_vector(&self.frames, p, from_frame, to_frame)
-    }
-
-    /// Returns the four-vector of all visible descendants of `frame` evaluated in
-    /// the laboratory frame (`RestFrame::GetVisibleFourVector()`).
-    pub fn visible_four_vector(&self, frame: FrameId) -> Result<FourVector, RjrError> {
-        query_visible_four_vector_in(&self.frames, frame, self.lab_frame)
-    }
-
-    /// Returns the four-vector of all visible descendants of `frame` evaluated in
-    /// `ref_frame` (`RestFrame::GetVisibleFourVector(ref_frame)`).
-    pub fn visible_four_vector_in(
-        &self,
-        frame: FrameId,
-        ref_frame: FrameId,
-    ) -> Result<FourVector, RjrError> {
-        query_visible_four_vector_in(&self.frames, frame, ref_frame)
-    }
-
-    /// Returns the four-vector of all invisible descendants of `frame` evaluated
-    /// in the laboratory frame (`RestFrame::GetInvisibleFourVector()`).
-    pub fn invisible_four_vector(&self, frame: FrameId) -> Result<FourVector, RjrError> {
-        query_invisible_four_vector_in(&self.frames, frame, self.lab_frame)
-    }
-
-    /// Returns the four-vector of all invisible descendants of `frame` evaluated
-    /// in `ref_frame` (`RestFrame::GetInvisibleFourVector(ref_frame)`).
-    pub fn invisible_four_vector_in(
-        &self,
-        frame: FrameId,
-        ref_frame: FrameId,
-    ) -> Result<FourVector, RjrError> {
-        query_invisible_four_vector_in(&self.frames, frame, ref_frame)
-    }
-
-    /// Returns the invariant mass of `frame` from its stored production-frame
-    /// four-vector (`RestFrame::GetMass()`).
-    pub fn mass(&self, frame: FrameId) -> Result<f64, RjrError> {
-        Ok(self.frame(frame)?.p_in_prod.m())
-    }
-
-    /// Returns the reconstructed rational electric [`Charge`] of `frame`
-    /// (`RestFrame::GetCharge()`, summing visible descendants for composite frames).
-    pub fn charge(&self, frame: FrameId) -> Result<Charge, RjrError> {
-        query_charge(&self.frames, frame)
-    }
-
-    /// Returns the energy of `frame` in `ref_frame` (`RestFrame::GetEnergy`).
-    pub fn energy_in(&self, frame: FrameId, ref_frame: FrameId) -> Result<f64, RjrError> {
-        Ok(self.four_vector_in(frame, ref_frame)?.e)
-    }
-
-    /// Returns the momentum magnitude of `frame` in `ref_frame` (`RestFrame::GetMomentum`).
-    pub fn momentum_in(&self, frame: FrameId, ref_frame: FrameId) -> Result<f64, RjrError> {
-        Ok(self.four_vector_in(frame, ref_frame)?.p())
-    }
-
-    /// Returns the velocity boost of `frame` in its parent's rest frame
-    /// (`RestFrame::GetBoostInParentFrame`, `Vec3::ZERO` for Lab).
-    pub fn boost_in_parent(&self, frame: FrameId) -> Result<Vec3, RjrError> {
-        let sf = self.frame(frame)?;
-        if sf.parent.is_none() {
-            Ok(Vec3::ZERO)
-        } else {
-            Ok(-sf.parent_boost)
-        }
-    }
-
-    /// Returns the Lorentz factor `gamma` of `frame` in its parent's rest frame
-    /// (`RestFrame::GetGammaInParentFrame`, `RestFrame.cc:901-910`).
-    pub fn gamma_in_parent(&self, frame: FrameId) -> Result<f64, RjrError> {
-        let vbeta = self.boost_in_parent(frame)?;
-        let beta = vbeta.mag().min(1.0);
-        Ok(1.0 / (1.0 - beta * beta).sqrt())
-    }
-
-    /// Returns `(boost_in_parent, gamma_in_parent)` for the tree edge entering `frame`.
-    pub fn edge_boost(&self, frame: FrameId) -> Result<(Vec3, f64), RjrError> {
-        let vbeta = self.boost_in_parent(frame)?;
-        let beta = vbeta.mag().min(1.0);
-        Ok((vbeta, 1.0 / (1.0 - beta * beta).sqrt()))
-    }
-
-    /// Wigner-free parallel-then-perpendicular transverse four-vector of `frame`
-    /// evaluated in `ref_frame` with transverse plane perpendicular to `axis`
-    /// defined in `axis_frame` (`RestFrame::GetTransverseFourVector`).
-    pub fn transverse_four_vector(
-        &self,
-        frame: FrameId,
-        ref_frame: FrameId,
-        axis_frame: FrameId,
-        axis: Vec3,
-    ) -> Result<FourVector, RjrError> {
-        query_transverse_four_vector(
-            &self.frames,
-            self.lab_frame,
-            frame,
-            ref_frame,
-            axis_frame,
-            axis,
-        )
-    }
-
-    /// Wigner-free transverse invariant mass of `frame` evaluated in `ref_frame`
-    /// perpendicular to `axis` defined in `axis_frame`
-    /// (`GetTransverseFourVector().M()`).
-    pub fn transverse_mass(
-        &self,
-        frame: FrameId,
-        ref_frame: FrameId,
-        axis_frame: FrameId,
-        axis: Vec3,
-    ) -> Result<f64, RjrError> {
-        Ok(self
-            .transverse_four_vector(frame, ref_frame, axis_frame, axis)?
-            .m())
-    }
-
-    /// Wigner-free transverse momentum magnitude of `frame` evaluated in `ref_frame`
-    /// perpendicular to `axis` defined in `axis_frame`
-    /// (`RestFrame::GetTransverseMomentum`).
-    pub fn transverse_momentum(
-        &self,
-        frame: FrameId,
-        ref_frame: FrameId,
-        axis_frame: FrameId,
-        axis: Vec3,
-    ) -> Result<f64, RjrError> {
-        Ok(self
-            .transverse_four_vector(frame, ref_frame, axis_frame, axis)?
-            .vect()
-            .mag())
-    }
-
-    /// Cosine of `frame`'s decay angle using [`Vec3::Z_AXIS`] as the lab axis
-    /// (`RestFrame::GetCosDecayAngle`).
-    pub fn cos_decay_angle(&self, frame: FrameId, child: Option<FrameId>) -> Result<f64, RjrError> {
-        query_cos_decay_angle(&self.frames, self.lab_frame, frame, child, Vec3::Z_AXIS)
-    }
-
-    /// Cosine of `frame`'s decay angle with a custom lab reference axis.
-    pub fn cos_decay_angle_with_axis(
-        &self,
-        frame: FrameId,
-        child: Option<FrameId>,
-        lab_axis: Vec3,
-    ) -> Result<f64, RjrError> {
-        query_cos_decay_angle(&self.frames, self.lab_frame, frame, child, lab_axis)
-    }
-
-    /// Unit normal vector to `frame`'s decay plane (`RestFrame::GetDecayPlaneNormalVector`).
-    pub fn decay_plane_normal(
-        &self,
-        frame: FrameId,
-        child: Option<FrameId>,
-        lab_axis: Vec3,
-    ) -> Result<Vec3, RjrError> {
-        query_decay_plane_normal(&self.frames, self.lab_frame, frame, child, lab_axis)
-    }
-
-    /// Azimuthal angle in `[0, 2*pi)` between the decay planes of `frame` and
-    /// `other` (`RestFrame::GetDeltaPhiDecayPlanes`).
-    pub fn delta_phi_decay_planes(
-        &self,
-        frame: FrameId,
-        other: FrameId,
-        lab_axis: Vec3,
-    ) -> Result<f64, RjrError> {
-        query_delta_phi_decay_planes(&self.frames, self.lab_frame, frame, other, lab_axis)
-    }
-
-    /// Azimuthal decay angle between `frame`'s transverse boost and its first
-    /// child in the plane perpendicular to `axis` defined in `ref_frame`
-    /// (`RestFrame::GetDeltaPhiDecayAngle`).
-    pub fn delta_phi_decay_angle(
-        &self,
-        frame: FrameId,
-        axis: Vec3,
-        ref_frame: FrameId,
-    ) -> Result<f64, RjrError> {
-        query_delta_phi_decay_angle(&self.frames, self.lab_frame, frame, axis, ref_frame)
-    }
-
-    /// Azimuthal angle between `frame`'s transverse boost and its visible
-    /// descendants in the plane perpendicular to `axis` defined in `ref_frame`
-    /// (`RestFrame::GetDeltaPhiBoostVisible`).
-    pub fn delta_phi_boost_visible(
-        &self,
-        frame: FrameId,
-        axis: Vec3,
-        ref_frame: FrameId,
-    ) -> Result<f64, RjrError> {
-        query_delta_phi_boost_visible(&self.frames, frame, axis, ref_frame)
-    }
-
-    /// Azimuthal angle between `frame`'s first child and its visible descendants
-    /// (`RestFrame::GetDeltaPhiDecayVisible`).
-    pub fn delta_phi_decay_visible(
-        &self,
-        frame: FrameId,
-        axis: Vec3,
-        ref_frame: FrameId,
-    ) -> Result<f64, RjrError> {
-        query_delta_phi_decay_visible(&self.frames, frame, axis, ref_frame)
-    }
-
-    /// Azimuthal angle between the visible descendants of `frame`'s two children
-    /// (`RestFrame::GetDeltaPhiVisible`).
-    pub fn delta_phi_visible(
-        &self,
-        frame: FrameId,
-        axis: Vec3,
-        ref_frame: FrameId,
-    ) -> Result<f64, RjrError> {
-        query_delta_phi_visible(&self.frames, frame, axis, ref_frame)
-    }
-
-    /// Azimuthal angle between the invisible descendants of `frame`'s two children
-    /// in `frame`'s transverse rest frame perpendicular to `axis`.
-    pub fn delta_phi_invisible(
-        &self,
-        frame: FrameId,
-        axis: Vec3,
-        ref_frame: FrameId,
-    ) -> Result<f64, RjrError> {
-        query_delta_phi_invisible(&self.frames, frame, axis, ref_frame)
-    }
-
-    /// Visible shape observable (`RestFrame::GetVisibleShape`).
-    pub fn visible_shape(&self, frame: FrameId) -> Result<f64, RjrError> {
-        query_visible_shape(&self.frames, frame)
-    }
-
-    /// Scalar sum of child visible momenta in `frame` (`RestFrame::GetSumVisibleMomentum`).
-    pub fn sum_visible_momentum(&self, frame: FrameId) -> Result<f64, RjrError> {
-        query_sum_visible_momentum(&self.frames, frame)
-    }
-
-    /// Scalar sum of child invisible momenta in `frame` (`RestFrame::GetSumInvisibleMomentum`).
-    pub fn sum_invisible_momentum(&self, frame: FrameId) -> Result<f64, RjrError> {
-        query_sum_invisible_momentum(&self.frames, frame)
-    }
-
-    /// Depth of `frame` below the root lab frame (`0` for `lab_frame`).
-    pub fn depth(&self, frame: FrameId) -> Result<usize, RjrError> {
-        query_depth(&self.frames, frame)
-    }
-
-    /// Relative depth of `descendant` beneath `ancestor` (`RestFrame::GetFrameDepth`),
-    /// returning `Some(0)` when equal, `Some(d)` when `descendant` is `d` edges
-    /// below `ancestor`, or `None` when not a descendant.
-    pub fn frame_depth(
-        &self,
-        ancestor: FrameId,
-        descendant: FrameId,
-    ) -> Result<Option<usize>, RjrError> {
-        query_frame_depth(&self.frames, ancestor, descendant)
-    }
-
-    /// Returns the frame at `depth` edges below `ancestor` along the path toward
-    /// `target` (`RestFrame::GetFrameAtDepth`).
-    pub fn frame_at_depth(
-        &self,
-        ancestor: FrameId,
-        depth: usize,
-        target: FrameId,
-    ) -> Result<Option<FrameId>, RjrError> {
-        query_frame_at_depth(&self.frames, ancestor, depth, target)
-    }
-
-    /// Returns the first sibling frame of `frame` (`RestFrame::GetSiblingFrame`).
-    pub fn sibling_frame(&self, frame: FrameId) -> Result<Option<FrameId>, RjrError> {
-        query_sibling_frame(&self.frames, frame)
-    }
-
-    /// Returns all frames in the reconstructed subtree rooted at `frame` in
-    /// depth-first pre-order (`RestFrame::GetListFrames`).
-    pub fn descendant_frames(&self, frame: FrameId) -> Result<Vec<FrameId>, RjrError> {
-        query_descendants(&self.frames, frame, None)
-    }
-
-    /// Returns all [`FrameKind::Visible`] frames in the reconstructed subtree
-    /// rooted at `frame` (`RestFrame::GetListVisibleFrames`).
-    pub fn visible_descendants(&self, frame: FrameId) -> Result<Vec<FrameId>, RjrError> {
-        query_descendants(&self.frames, frame, Some(FrameKind::Visible))
-    }
-
-    /// Returns all [`FrameKind::Invisible`] frames in the reconstructed subtree
-    /// rooted at `frame` (`RestFrame::GetListInvisibleFrames`).
-    pub fn invisible_descendants(&self, frame: FrameId) -> Result<Vec<FrameId>, RjrError> {
-        query_descendants(&self.frames, frame, Some(FrameKind::Invisible))
-    }
-
-    /// Returns the visible leaf [`FrameId`] to which input object `element_index`
-    /// of combinatoric group `group` was assigned (`CombinatoricGroup::GetFrame`).
-    pub fn element_frame(
-        &self,
-        group: GroupId,
-        element_index: usize,
-    ) -> Result<Option<FrameId>, RjrError> {
-        let frames = self
-            .group_element_frames
-            .get(group.0)
-            .ok_or(RjrError::UnknownGroup { id: group.0 })?;
-        Ok(frames.get(element_index).copied().flatten())
-    }
-
-    /// Returns the original input indices (in insertion order) assigned to
-    /// `frame` within combinatoric group `group`.
-    pub fn frame_elements(&self, group: GroupId, frame: FrameId) -> Result<Vec<usize>, RjrError> {
-        let entries = self
-            .group_frame_elements
-            .get(group.0)
-            .ok_or(RjrError::UnknownGroup { id: group.0 })?;
-        Ok(entries
-            .iter()
-            .find(|(f, _)| *f == frame)
-            .map_or_else(Vec::new, |(_, idxs)| idxs.clone()))
-    }
-
-    /// Returns the dynamically generated visible [`FrameId`] inside an assembled
-    /// `SelfAssembling` subtree `sa_frame` corresponding to `element_index` of
-    /// combinatoric group `group` (`SelfAssemblingRecoFrame::GetFrame`).
-    pub fn assembled_element_frame(
-        &self,
-        sa_frame: FrameId,
-        group: GroupId,
-        element_index: usize,
-    ) -> Result<Option<FrameId>, RjrError> {
-        if sa_frame.0 >= self.frames.len() {
-            return Err(RjrError::UnknownFrame { id: sa_frame.0 });
-        }
-        let elems = self
-            .group_element_states
-            .get(group.0)
-            .ok_or(RjrError::UnknownGroup { id: group.0 })?;
-        let Some(&elem_sid) = elems.get(element_index) else {
-            return Ok(None);
-        };
-        Ok(find_generated_element_frame(
-            &self.frames,
-            sa_frame,
-            elem_sid,
-        ))
-    }
-}
-
-fn find_generated_element_frame(
-    frames: &[SolvedFrame],
-    node: FrameId,
-    elem_sid: StateId,
-) -> Option<FrameId> {
-    if frames[node.0].source_element_state == Some(elem_sid) {
-        return Some(node);
-    }
-    for &c in &frames[node.0].children {
-        if let Some(found) = find_generated_element_frame(frames, c, elem_sid) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 impl LabTree {
     /// Creates a reusable [`EngineWorkspace`] pre-sized for this tree.
     pub fn new_workspace(&self) -> EngineWorkspace {
-        EngineWorkspace::for_tree(self)
+        EngineWorkspace {
+            tree_uid: self.tree_uid,
+            store: self.template_states.clone(),
+            input_buffers: Vec::new(),
+            reconstruction: ReconstructionBuffers::default(),
+        }
     }
 
     /// Analyzes a single event, returning the reconstructed [`SolvedTree`].
@@ -1083,12 +639,7 @@ impl LabTree {
         }
 
         // 4. Recursively reconstruct frames using reusable workspace buffers.
-        let solved_frames = reconstruct_tree_with(
-            self,
-            &mut ws.store,
-            &mut ws.active_child_states,
-            &mut ws.assembled,
-        )?;
+        let solved_frames = reconstruct_tree(self, &mut ws.store, &mut ws.reconstruction)?;
 
         // Extract compact element-assignment maps from ws.store without cloning StateStore.
         let mut group_element_frames: Vec<Vec<Option<FrameId>>> =
