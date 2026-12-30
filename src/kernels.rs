@@ -624,6 +624,11 @@ pub(crate) fn optimize_angles_3d<F: Fn(f64, f64, f64) -> f64>(f: F) -> [f64; 3] 
         p[2] = optimize_angle_1d(|c| f(p[0], p[1], c));
     }
     // Nelder-Mead simplex polish around `p` for coupled 3D precision.
+    let f_at = |point: [f64; 3]| f(point[0], point[1], point[2]);
+    // The point at `from + t * (to - from)`.
+    let along = |from: [f64; 3], to: [f64; 3], t: f64| -> [f64; 3] {
+        core::array::from_fn(|d| from[d] + t * (to[d] - from[d]))
+    };
     let step = 0.25_f64;
     let mut simplex = [
         p,
@@ -631,12 +636,7 @@ pub(crate) fn optimize_angles_3d<F: Fn(f64, f64, f64) -> f64>(f: F) -> [f64; 3] 
         [p[0], p[1] + step, p[2]],
         [p[0], p[1], p[2] + step],
     ];
-    let mut vals = [
-        f(simplex[0][0], simplex[0][1], simplex[0][2]),
-        f(simplex[1][0], simplex[1][1], simplex[1][2]),
-        f(simplex[2][0], simplex[2][1], simplex[2][2]),
-        f(simplex[3][0], simplex[3][1], simplex[3][2]),
-    ];
+    let mut vals = simplex.map(f_at);
 
     for _ in 0..250 {
         let mut order = [0usize, 1, 2, 3];
@@ -668,49 +668,37 @@ pub(crate) fn optimize_angles_3d<F: Fn(f64, f64, f64) -> f64>(f: F) -> [f64; 3] 
             }
         }
 
-        let mut xr = [0.0_f64; 3];
-        for d in 0..3 {
-            xr[d] = centroid[d] + (centroid[d] - simplex[worst][d]);
-        }
-        let fr = f(xr[0], xr[1], xr[2]);
+        let reflected = along(centroid, simplex[worst], -1.0);
+        let f_reflected = f_at(reflected);
 
-        if fr < vals[best] {
-            let mut xe = [0.0_f64; 3];
-            for d in 0..3 {
-                xe[d] = centroid[d] + 2.0 * (xr[d] - centroid[d]);
-            }
-            let fe = f(xe[0], xe[1], xe[2]);
-            if fe < fr {
-                simplex[worst] = xe;
-                vals[worst] = fe;
+        if f_reflected < vals[best] {
+            let expanded = along(centroid, reflected, 2.0);
+            let f_expanded = f_at(expanded);
+            if f_expanded < f_reflected {
+                simplex[worst] = expanded;
+                vals[worst] = f_expanded;
             } else {
-                simplex[worst] = xr;
-                vals[worst] = fr;
+                simplex[worst] = reflected;
+                vals[worst] = f_reflected;
             }
-        } else if fr < vals[second_worst] {
-            simplex[worst] = xr;
-            vals[worst] = fr;
+        } else if f_reflected < vals[second_worst] {
+            simplex[worst] = reflected;
+            vals[worst] = f_reflected;
         } else {
-            let mut xc = [0.0_f64; 3];
-            let outside = fr < vals[worst];
-            for d in 0..3 {
-                xc[d] = if outside {
-                    centroid[d] + 0.5 * (xr[d] - centroid[d])
-                } else {
-                    centroid[d] + 0.5 * (simplex[worst][d] - centroid[d])
-                };
-            }
-            let fc = f(xc[0], xc[1], xc[2]);
-            if fc < vals[worst].min(fr) {
-                simplex[worst] = xc;
-                vals[worst] = fc;
+            let contract_towards = if f_reflected < vals[worst] {
+                reflected
             } else {
-                let best_pt = simplex[best];
+                simplex[worst]
+            };
+            let contracted = along(centroid, contract_towards, 0.5);
+            let f_contracted = f_at(contracted);
+            if f_contracted < vals[worst].min(f_reflected) {
+                simplex[worst] = contracted;
+                vals[worst] = f_contracted;
+            } else {
                 for &idx in &order[1..] {
-                    for (xi, &xb) in simplex[idx].iter_mut().zip(&best_pt) {
-                        *xi = xb + 0.5 * (*xi - xb);
-                    }
-                    vals[idx] = f(simplex[idx][0], simplex[idx][1], simplex[idx][2]);
+                    simplex[idx] = along(best_pt, simplex[idx], 0.5);
+                    vals[idx] = f_at(simplex[idx]);
                 }
             }
         }
