@@ -158,6 +158,11 @@ class RegressionTests(_FigureTestCase):
         figure = self.assert_draws(diag.overview, result, bins={"angular": [0.5, 0.75, 1.0]})
         self.assertIn("No valid angular samples", _texts(figure, 2))
 
+    def test_unknown_overview_bins_keys_of_mixed_types(self) -> None:
+        """Sorting the unknown keys for the message used to raise ``TypeError``."""
+        with self.assertRaisesRegex(ValueError, "Unknown overview bins keys"):
+            diag.overview({"pt_isr": [200.0], "r_isr": [0.7]}, bins={1: 2, "zz": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

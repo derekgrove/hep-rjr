@@ -1903,7 +1903,7 @@ def _resolve_overview_bins(bins: Any) -> dict[str, Any]:
     unknown = set(bins) - set(_OVERVIEW_BINS)
     if unknown:
         raise ValueError(
-            f"Unknown overview bins keys {sorted(unknown)!r}; valid keys are {sorted(_OVERVIEW_BINS)!r}"
+            f"Unknown overview bins keys {sorted(unknown, key=str)!r}; valid keys are {sorted(_OVERVIEW_BINS)!r}"
         )
     return {**_OVERVIEW_BINS, **bins}
 
