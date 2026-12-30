@@ -69,6 +69,7 @@ pub(crate) fn initialize_all_jigsaws(
         jigsaws,
         store,
         scheduled: Vec::new(),
+        in_progress: Vec::new(),
     };
     let mut execution_order = Vec::new();
     for &jid in &active_jigsaws {
@@ -237,6 +238,8 @@ struct Scheduler<'a> {
     /// Dependencies of each jigsaw that have not been scheduled yet.
     pending: Vec<Vec<JigsawId>>,
     scheduled: Vec<JigsawId>,
+    /// Jigsaws whose dependencies are being satisfied, since the last nesting.
+    in_progress: Vec<JigsawId>,
 }
 
 impl Scheduler<'_> {
@@ -245,6 +248,15 @@ impl Scheduler<'_> {
         if self.scheduled.contains(&jid) {
             return Ok(());
         }
+        // Only nesting into a combinatoric jigsaw can break a cycle.
+        if self.in_progress.contains(&jid) {
+            return Err(invalid_config(format!(
+                "unresolvable dependency cycle involving jigsaw '{}'",
+                self.jigsaws[jid.0].name
+            )));
+        }
+        self.in_progress.push(jid);
+
         let is_combinatoric = self.jigsaws[jid.0].is_combinatoric();
         if is_combinatoric {
             self.jigsaws[jid.0].execute_jigsaws.clear();
@@ -257,16 +269,7 @@ impl Scheduler<'_> {
         }
 
         // 2. Satisfy remaining dependency jigsaws from back to front.
-        let mut guard = 0usize;
-        let max_iter = self.jigsaws.len().pow(2) + 16;
         while let Some(&dep) = self.pending[jid.0].last() {
-            guard += 1;
-            if guard > max_iter {
-                return Err(invalid_config(format!(
-                    "unresolvable dependency cycle involving jigsaw '{}'",
-                    self.jigsaws[jid.0].name
-                )));
-            }
             let is_mutual = self.pending[dep.0].contains(&jid) && !self.scheduled.contains(&dep);
             if is_combinatoric && is_mutual {
                 self.nest(jid, dep, todo)?;
@@ -276,6 +279,7 @@ impl Scheduler<'_> {
             }
         }
 
+        self.in_progress.pop();
         if !self.scheduled.contains(&jid) {
             self.scheduled.push(jid);
             todo.push(jid);
@@ -296,7 +300,9 @@ impl Scheduler<'_> {
         self.pending[jid.0].retain(|&x| x != dep);
 
         let mut nested_todo = todo.to_vec();
+        let outer_in_progress = core::mem::take(&mut self.in_progress);
         self.schedule(dep, &mut nested_todo)?;
+        self.in_progress = outer_in_progress;
 
         let Self {
             jigsaws,
