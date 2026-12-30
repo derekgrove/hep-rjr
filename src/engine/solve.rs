@@ -8,20 +8,21 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::execute::{Executor, JigsawTraceSink};
-use crate::engine::frame::{
+use crate::engine::frame::{FrameId, FrameKind, LabTree, SolvedFrame, TreeBuilder};
+use crate::engine::group::{Group, GroupId};
+use crate::engine::jigsaw::{
+    CombinatoricJigsawTrace, CombinatoricObject, InvisibleJigsawTrace, JigsawId, JigsawOverride,
+};
+use crate::engine::query::{
     query_boost_four_vector, query_charge, query_cos_decay_angle, query_decay_plane_normal,
     query_delta_phi_boost_visible, query_delta_phi_decay_angle, query_delta_phi_decay_planes,
     query_delta_phi_decay_visible, query_delta_phi_invisible, query_delta_phi_visible, query_depth,
     query_descendants, query_four_vector_in, query_frame_at_depth, query_frame_depth,
     query_invisible_four_vector_in, query_sibling_frame, query_sum_invisible_momentum,
     query_sum_visible_momentum, query_transverse_four_vector, query_visible_four_vector_in,
-    query_visible_shape, reconstruct_tree_with, FrameId, FrameKind, LabTree, SolvedFrame,
-    TreeBuilder,
+    query_visible_shape,
 };
-use crate::engine::group::{Group, GroupId};
-use crate::engine::jigsaw::{
-    CombinatoricJigsawTrace, CombinatoricObject, InvisibleJigsawTrace, JigsawId, JigsawOverride,
-};
+use crate::engine::reconstruct::reconstruct_tree_with;
 use crate::engine::state::{Charge, StateId, StateStore};
 use crate::error::RjrError;
 use crate::lorentz::{clamp_nonneg, FourVector, Vec3};

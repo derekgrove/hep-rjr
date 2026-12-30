@@ -7,15 +7,20 @@
 //! jigsaw scheduling, exact `RestFrames` numerical clamping/boost transport,
 //! phase-by-phase tracing, and combinatoric candidate overrides.
 
+mod builder;
 mod errors;
 mod execute;
 pub mod frame;
 pub mod group;
 pub mod jigsaw;
+mod query;
+mod reconstruct;
 mod schedule;
 pub mod solve;
 pub mod state;
 mod viz;
+#[cfg(feature = "serde")]
+mod wire;
 
 pub use frame::{FrameId, FrameInfo, FrameKind, JigsawInfo, LabTree, SolvedFrame, TreeBuilder};
 pub use group::{CombinatoricGroup, ElementConstraint, Group, GroupId, GroupKind, InvisibleGroup};
