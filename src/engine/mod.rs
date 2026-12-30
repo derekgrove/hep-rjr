@@ -18,6 +18,7 @@ mod query;
 mod reconstruct;
 mod schedule;
 pub mod solve;
+mod spec;
 pub mod state;
 mod viz;
 #[cfg(feature = "serde")]
@@ -38,8 +39,8 @@ pub use solve::{
     EngineTrace, EngineTraceOptions, EngineWorkspace, EventData, FrameTraceNode,
     JetsLepsIsrHandles, LepsIsrHandles, SolvedTree,
 };
+pub use spec::*;
 pub use state::{Charge, StateId, StateKind};
-pub use viz::*;
 
 #[cfg(test)]
 mod tests {

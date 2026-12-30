@@ -524,7 +524,7 @@ impl SolvedTree {
         let Some(parent) = self.frame(frame)?.parent else {
             return Ok(None);
         };
-        let siblings = &self.frames[parent.0].children;
+        let siblings = &self.frame(parent)?.children;
         Ok(siblings.iter().copied().find(|&c| c != frame))
     }
 
@@ -597,7 +597,7 @@ impl SolvedTree {
 
     /// `frame` and its ancestors up to the lab frame.
     fn ancestors(&self, frame: FrameId) -> impl Iterator<Item = &SolvedFrame> {
-        let parent = |f: &&SolvedFrame| f.parent.map(|p| &self.frames[p.0]);
+        let parent = |f: &&SolvedFrame| self.frames.get(f.parent?.0);
         // The bound only matters for a deserialized tree with a parent cycle.
         core::iter::successors(Some(&self.frames[frame.0]), parent).take(self.frames.len() + 1)
     }
@@ -611,17 +611,24 @@ impl SolvedTree {
     ) -> Result<Vec<FrameId>, RjrError> {
         self.frame(frame)?;
         let mut out = Vec::new();
-        self.collect_descendants(frame, kind, &mut out);
+        self.collect_descendants(frame, &mut out);
+        if let Some(kind) = kind {
+            out.retain(|f| self.frames[f.0].kind == kind);
+        }
         Ok(out)
     }
 
-    fn collect_descendants(&self, node: FrameId, kind: Option<FrameKind>, out: &mut Vec<FrameId>) {
-        let sf = &self.frames[node.0];
-        if kind.is_none() || kind == Some(sf.kind) {
-            out.push(node);
+    fn collect_descendants(&self, node: FrameId, out: &mut Vec<FrameId>) {
+        // Neither check fails for a solved tree, only for a damaged deserialized one.
+        let Some(sf) = self.frames.get(node.0) else {
+            return;
+        };
+        if out.len() == self.frames.len() {
+            return;
         }
+        out.push(node);
         for &c in &sf.children {
-            self.collect_descendants(c, kind, out);
+            self.collect_descendants(c, out);
         }
     }
 
