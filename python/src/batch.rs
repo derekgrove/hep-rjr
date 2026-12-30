@@ -68,7 +68,7 @@ pub fn run_batch<W, C: EventColumns>(
     // Solve short runs of events in parallel and join them in event order. Each run stops at its
     // first error, so the first failing run holds the lowest failing event. Longer runs gain
     // little for the ISR trees and slow down `LabTree.analyze_batch`.
-    let run_len = (n_events / (4 * rayon::current_num_threads())).clamp(1, 16);
+    let run_len = (n_events / (2 * rayon::current_num_threads())).clamp(1, 16);
     let runs: Vec<Result<C, RjrError>> = (0..n_events.div_ceil(run_len))
         .into_par_iter()
         .map_init(new_state, |state, run| {
