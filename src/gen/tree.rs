@@ -240,7 +240,8 @@ impl GenTreeBuilder {
     /// proton-proton collider lab frame (`RestFrames::ppLabGenFrame`) with
     /// center-of-mass energy `sqrt_s` (`> 0`).
     ///
-    /// Invalid `sqrt_s` (`<= 0` or non-finite) is rejected by [`Self::build`].
+    /// Invalid `sqrt_s` (`<= 0`, non-finite, or with an overflowing square) is rejected
+    /// by [`Self::build`].
     pub fn new_pp(lab_name: impl Into<String>, sqrt_s: f64) -> Self {
         let mut b = Self::new(lab_name);
         b.frames[0].kind = GenFrameKind::PpLabGen;
@@ -572,6 +573,11 @@ impl GenTreeBuilder {
             if !(ecm.is_finite() && ecm > 0.0) {
                 return Err(RjrError::InvalidConfiguration {
                     message: format!("PpLabGen sqrt_s must be finite and > 0, got {ecm}"),
+                });
+            }
+            if !(ecm * ecm).is_finite() {
+                return Err(RjrError::InvalidConfiguration {
+                    message: format!("PpLabGen sqrt_s ({ecm}) is too large: s overflows"),
                 });
             }
         }

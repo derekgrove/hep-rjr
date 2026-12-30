@@ -6,7 +6,7 @@ use hep_rjr::engine::{
     CombinatoricSearchMode, EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext,
     JigsawId, LabTree, SolvedTree, TreeBuilder,
 };
-use hep_rjr::gen::SeededRng;
+use hep_rjr::gen::{GenTree, GenTreeBuilder, MomentumSpec, SeededRng};
 use hep_rjr::{FourVector, RjrError, Vec3};
 
 /// A lab frame decaying to `A` and `B`, which share one combinatoric group.
@@ -213,6 +213,60 @@ fn huge_minimum_counts_cannot_be_met_by_any_event() {
     event.set_combinatoric(group, &objects);
     let message = invalid_input(tree.analyze(&event));
     assert!(message.contains("requires at least"), "{message}");
+}
+
+// ----------------------------------------------------------------------
+// Generator
+// ----------------------------------------------------------------------
+
+/// `pp -> X -> V + I` with masses `m_x`, `m_v` and `m_i`.
+fn pp_tree(
+    sqrt_s: f64,
+    [m_x, m_v, m_i]: [f64; 3],
+    configure: impl FnOnce(&mut GenTreeBuilder) -> Result<(), RjrError>,
+) -> Result<GenTree, RjrError> {
+    let mut b = GenTreeBuilder::new_pp("LAB", sqrt_s);
+    let x = b.add_decay_frame("X", b.lab_frame(), m_x)?;
+    b.add_visible_frame("V", x, m_v)?;
+    b.add_invisible_frame("I", x, m_i)?;
+    configure(&mut b)?;
+    b.build()
+}
+
+/// `s = sqrt_s^2` used to overflow, which lost the limit on `pz` and, for the
+/// largest values, made it NaN: a panic in `f64::clamp`.
+#[test]
+fn sqrt_s_must_be_positive_with_a_finite_square() {
+    let masses = [100.0, 10.0, 0.0];
+    for sqrt_s in [
+        1e155,
+        1e200,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NAN,
+        0.0,
+        -13_600.0,
+    ] {
+        let built = pp_tree(sqrt_s, masses, |b| {
+            b.set_lab_pz(MomentumSpec::Fixed(10.0)).map(drop)
+        });
+        let err = built.unwrap_err();
+        assert!(
+            matches!(&err, RjrError::InvalidConfiguration { message }
+                if message.contains("sqrt_s")),
+            "{sqrt_s}: {err}"
+        );
+    }
+
+    let largest = pp_tree(1e154, masses, |b| {
+        b.set_lab_pz(MomentumSpec::Fixed(1e300)).map(drop)
+    });
+    let event = largest.unwrap().generate(&mut SeededRng::new(1)).unwrap();
+    let pz = event
+        .four_vector(event.frame_by_name("X").unwrap())
+        .unwrap()
+        .pz;
+    assert_eq!(pz, 1e154 / 2.0, "pz is limited by sqrt_s");
 }
 
 // ----------------------------------------------------------------------
