@@ -12,15 +12,16 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::group::{CombinatoricGroup, Group, GroupId, InvisibleGroup};
-use crate::engine::jigsaw::{
-    initialize_all_jigsaws, validate_jigsaw_kind, CombinatoricRule, CombinatoricRuleHandle,
-    CombinatoricSearchMode, InvisibleRule, InvisibleRuleHandle, Jigsaw, JigsawId, JigsawKind,
-    DEFAULT_MAX_COMBINATORIC_TRIALS,
-};
 #[cfg(feature = "serde")]
 use crate::engine::jigsaw::{
     kind_is_invisible, kind_n_children, kind_n_dep_slots, JigsawKindWire, RuleRegistry,
 };
+use crate::engine::jigsaw::{
+    validate_jigsaw_kind, CombinatoricRule, CombinatoricRuleHandle, CombinatoricSearchMode,
+    InvisibleRule, InvisibleRuleHandle, Jigsaw, JigsawId, JigsawKind,
+    DEFAULT_MAX_COMBINATORIC_TRIALS,
+};
+use crate::engine::schedule::initialize_all_jigsaws;
 use crate::engine::state::{Charge, StateId, StateKind, StateStore};
 use crate::error::RjrError;
 use crate::kernels::is_valid_boost;

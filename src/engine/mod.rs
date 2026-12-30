@@ -7,9 +7,11 @@
 //! jigsaw scheduling, exact `RestFrames` numerical clamping/boost transport,
 //! phase-by-phase tracing, and combinatoric candidate overrides.
 
+mod execute;
 pub mod frame;
 pub mod group;
 pub mod jigsaw;
+mod schedule;
 pub mod solve;
 pub mod state;
 mod viz;

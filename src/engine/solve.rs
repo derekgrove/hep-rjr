@@ -7,6 +7,7 @@ use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::engine::execute::{execute_jigsaw, JigsawExecScratch, JigsawTraceSink};
 use crate::engine::frame::{
     query_boost_four_vector, query_charge, query_cos_decay_angle, query_decay_plane_normal,
     query_delta_phi_boost_visible, query_delta_phi_decay_angle, query_delta_phi_decay_planes,
@@ -19,8 +20,7 @@ use crate::engine::frame::{
 };
 use crate::engine::group::{Group, GroupId};
 use crate::engine::jigsaw::{
-    execute_jigsaw, CombinatoricJigsawTrace, CombinatoricObject, InvisibleJigsawTrace,
-    JigsawExecScratch, JigsawId, JigsawOverride, JigsawTraceSink,
+    CombinatoricJigsawTrace, CombinatoricObject, InvisibleJigsawTrace, JigsawId, JigsawOverride,
 };
 use crate::engine::state::{Charge, StateId, StateStore};
 use crate::error::RjrError;
