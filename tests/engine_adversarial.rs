@@ -4,8 +4,8 @@
 
 use hep_rjr::engine::{
     CombinatoricJigsawTrace, CombinatoricObject, CombinatoricSearchMode, EngineTraceOptions,
-    EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext, JigsawId, JigsawOverride,
-    LabTree, SolvedTree, TreeBuilder,
+    EventData, FrameId, GroupId, InvisibleRule, InvisibleRuleContext, JetsLepsIsrHandles, JigsawId,
+    JigsawOverride, LabTree, LepsIsrHandles, SolvedTree, TreeBuilder,
 };
 use hep_rjr::gen::{GenTree, GenTreeBuilder, MomentumSpec, SeededRng};
 use hep_rjr::{FourVector, RjrError, Vec3};
@@ -614,6 +614,557 @@ fn overrides_take_every_valid_code_and_no_other() {
         matches!(err, Err(RjrError::InvalidOverride { .. })),
         "not combinatoric"
     );
+}
+
+// ----------------------------------------------------------------------
+// Degenerate momenta
+// ----------------------------------------------------------------------
+
+/// An event of [`LabTree::jets_leps_isr`] with three jets and two leptons.
+fn isr_event(h: &JetsLepsIsrHandles, scale: impl Fn(FourVector) -> FourVector) -> EventData {
+    let jets = [
+        FourVector::new(-180.0, 35.0, 60.0, 200.0),
+        FourVector::new(40.0, -25.0, 90.0, 102.5),
+        FourVector::new(22.0, 31.0, -15.0, 41.5),
+    ];
+    let leptons = [
+        FourVector::new(15.0, -8.0, 12.0, 21.0),
+        FourVector::new(-6.0, 19.0, 3.0, 20.25),
+    ];
+    let mut event = EventData::new();
+    event.set_combinatoric(h.comb_j, &jets.map(&scale));
+    event.set_combinatoric(h.comb_l, &leptons.map(&scale));
+    event.set_invisible_four_vector(h.inv, scale(FourVector::new(109.0, -52.0, 0.0, 125.0)));
+    event
+}
+
+/// Checks that the lab momenta add up: every parent to its children, every frame of
+/// a group to its objects, and the invisible frames to the missing momentum.
+fn assert_momenta_add_up(tree: &LabTree, event: &EventData, solved: &SolvedTree, tolerance: f64) {
+    let lab = |frame| solved.four_vector(frame).unwrap();
+    for frame in solved.frames().iter().filter(|f| !f.children.is_empty()) {
+        let sum = frame
+            .children
+            .iter()
+            .fold(FourVector::ZERO, |sum, &c| sum + lab(c));
+        assert_close(lab(frame.id), sum, tolerance);
+    }
+    for (group, objects) in &event.combinatoric_inputs {
+        for &frame in tree.group(*group).unwrap().frames() {
+            let members = solved.frame_elements(*group, frame).unwrap();
+            let sum = members.iter().fold(FourVector::ZERO, |sum, &i| {
+                sum + objects[i].p.state_clamped()
+            });
+            assert_close(lab(frame), sum, tolerance);
+        }
+    }
+    for &(group, met) in &event.invisible_inputs {
+        let frames = tree.group(group).unwrap().frames();
+        let sum = frames.iter().fold(FourVector::ZERO, |sum, &f| sum + lab(f));
+        assert!((sum.px - met.px).abs() <= tolerance && (sum.py - met.py).abs() <= tolerance);
+    }
+}
+
+#[test]
+fn objects_at_rest_without_mass_give_a_tree_at_rest() {
+    let (tree, h) = LabTree::jets_leps_isr();
+    for (n_jets, n_leptons) in [(1, 0), (1, 1), (3, 2)] {
+        let mut event = EventData::new();
+        event.set_combinatoric(h.comb_j, &vec![FourVector::ZERO; n_jets]);
+        event.set_combinatoric(h.comb_l, &vec![FourVector::ZERO; n_leptons]);
+        event.set_invisible_met(h.inv, Vec3::ZERO);
+        let solved = tree.analyze(&event).unwrap();
+        for frame in solved.frames() {
+            assert_eq!(solved.four_vector(frame.id).unwrap(), FourVector::ZERO);
+            assert_eq!(solved.mass(frame.id).unwrap(), 0.0);
+            assert_eq!(solved.edge_boost(frame.id).unwrap().1, 1.0, "gamma");
+        }
+    }
+}
+
+/// Parallel lightlike objects have no mass however they are shared out.
+#[test]
+fn collinear_lightlike_objects_stay_massless() {
+    let bins = two_bins([(1, false); 2], EXHAUSTIVE).unwrap();
+    // The components of (2, 3, 6; 7) and its multiples are exact.
+    let along = |scale: f64| FourVector::new(2.0 * scale, 3.0 * scale, 6.0 * scale, 7.0 * scale);
+    let objects = [along(1.0), along(8.0), along(0.5), along(64.0)];
+    let (solved, trace) = bins.trace(&objects);
+    assert!(trace.candidates.iter().all(|c| c.metric == 0.0));
+    assert_eq!(trace.winner_code, 1, "the first of equal partitions");
+    for frame in solved.frames() {
+        assert_eq!(solved.mass(frame.id).unwrap(), 0.0);
+        assert_eq!(solved.boost_in_parent(frame.id).unwrap(), Vec3::ZERO);
+    }
+    assert_eq!(
+        solved.four_vector(bins.tree.lab_frame()).unwrap(),
+        along(73.5)
+    );
+    assert_eq!(solved.four_vector(bins.a).unwrap(), along(72.5));
+
+    // Back-to-back lightlike objects: all the energy is mass.
+    let (solved, _) = bins.trace(&[along(1.0), FourVector::new(-2.0, -3.0, -6.0, 7.0)]);
+    assert_eq!(solved.mass(bins.tree.lab_frame()).unwrap(), 14.0);
+
+    // The full ISR tree with everything on one line.
+    let (tree, h) = LabTree::jets_leps_isr();
+    let mut event = EventData::new();
+    let transverse = |scale: f64| FourVector::new(3.0 * scale, 4.0 * scale, 0.0, 5.0 * scale);
+    event.set_combinatoric(h.comb_j, &[10.0, 4.0, 2.0].map(transverse));
+    event.set_combinatoric(h.comb_l, &[1.0, 0.5].map(transverse));
+    event.set_invisible_met(h.inv, transverse(6.0).vect());
+    let solved = tree.analyze(&event).unwrap();
+    assert_momenta_add_up(&tree, &event, &solved, 1e-9);
+}
+
+/// States have no negative squared mass: an object with `E < |p|`, that is with
+/// `beta > 1`, counts as massless, and a negative energy as a positive one.
+#[test]
+fn spacelike_inputs_are_raised_to_the_light_cone() {
+    let on_cone = [
+        FourVector::new(-60.0, -120.0, 40.0, 140.0),
+        FourVector::new(20.0, 30.0, -60.0, 70.0),
+        FourVector::new(40.0, 10.0, 80.0, 90.0),
+        FourVector::new(-40.0, 40.0, 70.0, 90.0),
+    ];
+    let mut spacelike = on_cone;
+    for (p, e) in spacelike.iter_mut().zip([139.0, 0.0, -10.0, 1e-300]) {
+        p.e = e;
+        assert!(p.m2() < 0.0);
+    }
+
+    let (tree, h) = LabTree::leps_isr();
+    let solve = |[isr, l1, l2, inv]: [FourVector; 4]| {
+        let mut event = EventData::new();
+        event.set_visible(h.isr, isr);
+        event.set_combinatoric(h.comb_l, &[l1, l2]);
+        event.set_invisible_four_vector(h.inv, inv);
+        let solved = tree.analyze(&event).unwrap();
+        assert_momenta_add_up(&tree, &event, &solved, 1e-9);
+        fingerprint(&solved)
+    };
+    assert_eq!(solve(spacelike), solve(on_cone));
+
+    let timelike = on_cone.map(|p| FourVector::new(p.px, p.py, p.pz, p.e + 25.0));
+    let negative = timelike.map(|p| FourVector::new(p.px, p.py, p.pz, -p.e));
+    assert_eq!(solve(negative), solve(timelike));
+}
+
+/// Momenta within a few units in the last place of the light cone give velocities
+/// that round to 1 or beyond. Such boosts are skipped, never NaN.
+#[test]
+fn boosts_at_the_speed_of_light_do_not_spoil_the_tree() {
+    let (tree, h) = LabTree::jets_leps_isr();
+    let mut rng = SeededRng::new(61);
+    let mut n_lightlike_edges = 0;
+    for _ in 0..500 {
+        let mut near_cone = |p: FourVector| {
+            let scale = 10f64.powi((rng.next_u64() % 13) as i32 - 6);
+            let p = Vec3::new(p.px * scale, p.py * scale, p.pz * scale);
+            let ulps = (rng.next_u64() % 7) as f64 - 3.0;
+            FourVector::new(p.x, p.y, p.z, p.mag() * (1.0 + ulps * f64::EPSILON))
+        };
+        let mut event = isr_event(&h, |p| p);
+        for (_, objects) in &mut event.combinatoric_inputs {
+            for object in objects {
+                object.p = near_cone(object.p);
+            }
+        }
+        let solved = tree.analyze(&event).unwrap();
+        for frame in solved.frames() {
+            assert!(solved.four_vector(frame.id).unwrap().is_finite());
+            let (beta, gamma) = solved.edge_boost(frame.id).unwrap();
+            assert!(gamma >= 1.0, "gamma = {gamma} for beta = {beta:?}");
+            n_lightlike_edges += usize::from(gamma > 1e6);
+        }
+    }
+    assert!(n_lightlike_edges > 100, "{n_lightlike_edges}");
+
+    // Boosts given by the caller go through the frames' own velocities only.
+    let solved = tree.analyze(&isr_event(&h, |p| p)).unwrap();
+    let light = FourVector::new(0.0, 60.0, 80.0, 100.0);
+    let there = solved.boost_four_vector(light, h.lab, h.x2a).unwrap();
+    assert!(there.m2().abs() < 1e-9 * there.e * there.e);
+    assert_close(
+        solved.boost_four_vector(there, h.x2a, h.lab).unwrap(),
+        light,
+        1e-9,
+    );
+}
+
+/// Without absolute scales in the event, a power of two is an exact change of units.
+#[test]
+fn solutions_scale_exactly_with_the_unit_of_energy() {
+    let (tree, h) = LabTree::jets_leps_isr();
+    let solve = |factor: f64| {
+        let scale = |p: FourVector| {
+            FourVector::new(p.px * factor, p.py * factor, p.pz * factor, p.e * factor)
+        };
+        tree.analyze(&isr_event(&h, scale)).unwrap()
+    };
+    let reference = solve(1.0);
+    for exponent in [1, 40, 200] {
+        let factor = 2f64.powi(exponent);
+        let scaled = solve(factor);
+        for frame in reference.frames() {
+            let (p, q) = (frame.p_in_prod, scaled.frame(frame.id).unwrap().p_in_prod);
+            for (a, b) in [(p.px, q.px), (p.py, q.py), (p.pz, q.pz), (p.e, q.e)] {
+                assert_eq!(
+                    (a * factor).to_bits(),
+                    b.to_bits(),
+                    "{} at 2^{exponent}",
+                    frame.name
+                );
+            }
+        }
+    }
+}
+
+/// Breakup momenta take fourth powers of masses, which overflow above about 1e77, so
+/// that infinite and NaN momenta are possible by design. What remains promised is an
+/// answer or an input error, with every object used once and every query answered.
+#[test]
+fn huge_finite_momenta_do_not_panic() {
+    let (tree, h) = LabTree::jets_leps_isr();
+    for exponent in [70, 75, 80, 120, 153, 154, 155, 200, 300, 305] {
+        let factor = 10f64.powi(exponent);
+        let event = isr_event(&h, |p| {
+            FourVector::new(p.px * factor, p.py * factor, p.pz * factor, p.e * factor)
+        });
+        match tree.analyze(&event) {
+            Ok(solved) => {
+                for (group, n) in [(h.comb_j, 3), (h.comb_l, 2)] {
+                    for i in 0..n {
+                        let frame = solved.element_frame(group, i).unwrap().unwrap();
+                        assert!(solved.frame_elements(group, frame).unwrap().contains(&i));
+                    }
+                }
+                for frame in solved.frames() {
+                    assert!(exponent > 70 || frame.p_in_prod.is_finite());
+                    for query in FRAME_QUERIES {
+                        query(&solved, frame.id).unwrap();
+                    }
+                }
+            }
+            Err(err) => {
+                assert!(exponent > 120, "{exponent}: {err}");
+                assert!(matches!(err, RjrError::InvalidInput { .. }), "{err}");
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Non-finite inputs, batches and workspaces
+// ----------------------------------------------------------------------
+
+/// `p` with component `index` replaced.
+fn with_component(p: FourVector, index: usize, value: f64) -> FourVector {
+    let mut components = [p.px, p.py, p.pz, p.e];
+    components[index] = value;
+    let [px, py, pz, e] = components;
+    FourVector::new(px, py, pz, e)
+}
+
+fn leps_event(h: &LepsIsrHandles) -> EventData {
+    let mut event = EventData::new();
+    event.set_visible(h.isr, FourVector::new(-150.0, 20.0, 80.0, 175.0));
+    let leptons = [
+        FourVector::new(20.0, 5.0, 10.0, 23.0),
+        FourVector::new(-3.0, 25.0, -10.0, 27.2),
+    ];
+    event.set_combinatoric(h.comb_l, &leptons);
+    event.set_invisible_met(h.inv, Vec3::new(100.0, -30.0, 0.0));
+    event
+}
+
+#[test]
+fn non_finite_inputs_are_named_in_the_error() {
+    let (tree, h) = LabTree::leps_isr();
+    let p = FourVector::new(12.0, -5.0, 3.0, 40.0);
+    let rejects = |edit: &dyn Fn(&mut EventData), name: &str| {
+        let mut event = leps_event(&h);
+        edit(&mut event);
+        let message = invalid_input(tree.analyze(&event));
+        assert!(
+            message.contains("non-finite") && message.contains(name),
+            "{message}"
+        );
+    };
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for component in 0..4 {
+            let bad_p = with_component(p, component, bad);
+            rejects(
+                &|event| {
+                    event.set_visible(h.isr, bad_p);
+                },
+                "'ISR'",
+            );
+            rejects(
+                &|event| {
+                    event.set_combinatoric(h.comb_l, &[p, bad_p]);
+                },
+                "at index 1",
+            );
+            rejects(&|event| event.invisible_inputs[0].1 = bad_p, "'INV'");
+            if component < 3 {
+                let met = bad_p.vect();
+                rejects(
+                    &|event| {
+                        event.set_invisible_met(h.inv, met);
+                    },
+                    "'INV'",
+                );
+            }
+            if component < 3 || bad.is_infinite() {
+                rejects(
+                    &|event| {
+                        event.set_invisible_four_vector(h.inv, bad_p);
+                    },
+                    "'INV'",
+                );
+            }
+        }
+    }
+
+    // As in `State::SetFourVector`, a NaN mass counts as zero, and so a NaN energy
+    // of the invisible group as that of a massless system.
+    let massless = tree.analyze(&leps_event(&h)).unwrap();
+    for edit in [
+        |event: &mut EventData, h: &LepsIsrHandles| {
+            let p = FourVector::new(100.0, -30.0, 0.0, f64::NAN);
+            event.set_invisible_four_vector(h.inv, p);
+        },
+        |event: &mut EventData, h: &LepsIsrHandles| {
+            event.set_invisible_mass(h.inv, f64::NAN);
+        },
+    ] {
+        let mut event = leps_event(&h);
+        edit(&mut event, &h);
+        let solved = tree.analyze(&event).unwrap();
+        assert_eq!(fingerprint(&solved), fingerprint(&massless));
+    }
+}
+
+/// Ways to spoil a [`leps_event`], each failing at a different stage of the solve.
+const SPOILERS: [fn(&mut EventData, &LepsIsrHandles); 4] = [
+    |event, h| {
+        event.set_visible(h.isr, FourVector::new(f64::NAN, 0.0, 0.0, 1.0));
+    },
+    |event, _| event.visible_inputs.clear(),
+    |event, h| {
+        event.set_combinatoric(h.comb_l, &[FourVector::ZERO; 25]);
+    },
+    |event, h| {
+        event.set_visible(h.la, FourVector::ZERO);
+    },
+];
+
+#[test]
+fn batches_report_the_first_error_and_lenient_ones_all_of_them() {
+    let (tree, h) = LabTree::leps_isr();
+    let mut rng = SeededRng::new(71);
+    let mut events: Vec<EventData> = (0..200)
+        .map(|_| {
+            let mut event = leps_event(&h);
+            event.set_combinatoric(h.comb_l, &random_objects(&mut rng, 4, 50.0));
+            event
+        })
+        .collect();
+    let bad = [37, 38, 120, 199];
+    for (spoil, &index) in SPOILERS.iter().zip(&bad) {
+        spoil(&mut events[index], &h);
+    }
+
+    let lenient = tree.analyze_batch_lenient(&events);
+    assert_eq!(lenient.len(), events.len());
+    for (i, (result, event)) in lenient.iter().zip(&events).enumerate() {
+        match (result, tree.analyze(event)) {
+            (Ok(solved), Ok(alone)) => assert_eq!(fingerprint(solved), fingerprint(&alone)),
+            (Err(err), Err(alone)) => {
+                assert!(bad.contains(&i));
+                assert_eq!(*err, alone.in_event(i));
+            }
+            (batch, alone) => panic!("event {i}: {batch:?} but alone {alone:?}"),
+        }
+    }
+    assert_eq!(lenient.iter().filter(|r| r.is_err()).count(), bad.len());
+    let first = tree.analyze_batch(&events).unwrap_err();
+    assert!(
+        first.to_string().contains("event 37: non-finite"),
+        "{first}"
+    );
+    assert!(tree.analyze_batch(&events[..37]).is_ok());
+
+    #[cfg(feature = "rayon")]
+    {
+        let parallel = tree.analyze_batch_par_lenient(&events);
+        assert_eq!(format!("{parallel:?}"), format!("{lenient:?}"));
+        assert_eq!(tree.analyze_batch_par(&events).unwrap_err(), first);
+        assert_eq!(
+            format!("{:?}", tree.analyze_batch_par(&events[..37])),
+            format!("{:?}", tree.analyze_batch(&events[..37]))
+        );
+        assert!(tree.analyze_batch_par(&[]).unwrap().is_empty());
+    }
+    assert!(tree.analyze_batch(&[]).unwrap().is_empty());
+
+    // Errors that carry an ID instead of a message stay as they are.
+    events[5].set_visible(FrameId(99), FourVector::ZERO);
+    let first = tree.analyze_batch(&events).unwrap_err();
+    assert_eq!(first, RjrError::UnknownFrame { id: 99 });
+}
+
+#[test]
+fn a_workspace_is_as_good_as_new_after_any_error() {
+    let (tree, h) = LabTree::leps_isr();
+    let good = leps_event(&h);
+    let expected = fingerprint(&tree.analyze(&good).unwrap());
+    let options = EngineTraceOptions::default();
+    let mut ws = tree.new_workspace();
+    for spoil in SPOILERS {
+        let mut event = leps_event(&h);
+        spoil(&mut event, &h);
+        tree.analyze_with(&mut ws, &event).unwrap_err();
+        assert_eq!(
+            fingerprint(&tree.analyze_with(&mut ws, &good).unwrap()),
+            expected
+        );
+    }
+    let too_large = [JigsawOverride::new(h.comb_split_l, 4)];
+    tree.analyze_with_override_in(&mut ws, &good, &too_large, options)
+        .unwrap_err();
+    assert_eq!(
+        fingerprint(&tree.analyze_with(&mut ws, &good).unwrap()),
+        expected
+    );
+
+    // Also after more objects, and after another tree.
+    let (other, other_h) = LabTree::jets_leps_isr();
+    other
+        .analyze_with(&mut ws, &isr_event(&other_h, |p| p))
+        .unwrap();
+    let (solved, _) = tree.analyze_traced_with(&mut ws, &good, options).unwrap();
+    assert_eq!(fingerprint(&solved), expected);
+}
+
+// ----------------------------------------------------------------------
+// Queries
+// ----------------------------------------------------------------------
+
+type PairQuery = fn(&SolvedTree, FrameId, FrameId) -> Result<(), RjrError>;
+
+/// Every query of two frames.
+const PAIR_QUERIES: [PairQuery; 15] = [
+    |s, a, b| s.four_vector_in(a, b).map(drop),
+    |s, a, b| s.boost_four_vector(FourVector::ZERO, a, b).map(drop),
+    |s, a, b| s.visible_four_vector_in(a, b).map(drop),
+    |s, a, b| s.invisible_four_vector_in(a, b).map(drop),
+    |s, a, b| s.energy_in(a, b).map(drop),
+    |s, a, b| s.momentum_in(a, b).map(drop),
+    |s, a, b| s.transverse_four_vector(a, b, b, Vec3::Z_AXIS).map(drop),
+    |s, a, b| s.transverse_mass(a, b, b, Vec3::Z_AXIS).map(drop),
+    |s, a, b| s.transverse_momentum(a, b, b, Vec3::Z_AXIS).map(drop),
+    |s, a, b| s.delta_phi_decay_planes(a, b, Vec3::Z_AXIS).map(drop),
+    |s, a, b| s.delta_phi_decay_angle(a, Vec3::Z_AXIS, b).map(drop),
+    |s, a, b| s.delta_phi_boost_visible(a, Vec3::Z_AXIS, b).map(drop),
+    |s, a, b| s.delta_phi_visible(a, Vec3::Z_AXIS, b).map(drop),
+    |s, a, b| s.frame_depth(a, b).map(drop),
+    |s, a, b| s.frame_at_depth(a, 1, b).map(drop),
+];
+
+type FrameQuery = fn(&SolvedTree, FrameId) -> Result<(), RjrError>;
+
+/// Every query of one frame.
+const FRAME_QUERIES: [FrameQuery; 19] = [
+    |s, f| s.frame(f).map(drop),
+    |s, f| s.four_vector(f).map(drop),
+    |s, f| s.visible_four_vector(f).map(drop),
+    |s, f| s.invisible_four_vector(f).map(drop),
+    |s, f| s.mass(f).map(drop),
+    |s, f| s.charge(f).map(drop),
+    |s, f| s.boost_in_parent(f).map(drop),
+    |s, f| s.gamma_in_parent(f).map(drop),
+    |s, f| s.edge_boost(f).map(drop),
+    |s, f| s.cos_decay_angle(f, None).map(drop),
+    |s, f| s.decay_plane_normal(f, None, Vec3::Z_AXIS).map(drop),
+    |s, f| s.visible_shape(f).map(drop),
+    |s, f| s.sum_visible_momentum(f).map(drop),
+    |s, f| s.sum_invisible_momentum(f).map(drop),
+    |s, f| s.depth(f).map(drop),
+    |s, f| s.sibling_frame(f).map(drop),
+    |s, f| s.descendant_frames(f).map(drop),
+    |s, f| s.visible_descendants(f).map(drop),
+    |s, f| s.invisible_descendants(f).map(drop),
+];
+
+#[test]
+fn queries_of_unknown_frames_are_errors() {
+    let (tree, h) = LabTree::leps_isr();
+    let solved = tree.analyze(&leps_event(&h)).unwrap();
+    for id in [solved.frames().len(), usize::MAX] {
+        let unknown = FrameId(id);
+        let expected = Err(RjrError::UnknownFrame { id });
+        for query in FRAME_QUERIES {
+            assert_eq!(query(&solved, unknown), expected);
+        }
+        for (i, query) in PAIR_QUERIES.iter().enumerate() {
+            assert_eq!(query(&solved, h.x2a, unknown), expected, "query {i}");
+            assert_eq!(query(&solved, unknown, h.x2a), expected, "query {i}");
+        }
+    }
+    let unknown_group = Err(RjrError::UnknownGroup { id: 9 });
+    assert_eq!(
+        solved.element_frame(GroupId(9), 0),
+        unknown_group.clone().map(|()| None)
+    );
+    assert_eq!(
+        solved.frame_elements(GroupId(9), h.la),
+        unknown_group.map(|()| Vec::new())
+    );
+}
+
+/// Frames on different branches are related through their common ancestor.
+#[test]
+fn frames_on_different_branches_see_the_same_event() {
+    let (tree, h) = LabTree::jets_leps_isr();
+    let solved = tree.analyze(&isr_event(&h, |p| p)).unwrap();
+    let frames: Vec<FrameId> = solved.frames().iter().map(|f| f.id).collect();
+    let dot = |a: FourVector, b: FourVector| a.e * b.e - a.vect().dot(b.vect());
+
+    // Products of momenta do not depend on the frame, on whichever branch it is.
+    for &reference in &[h.isr, h.x2a, h.x2b, h.s, h.x1a, h.ja, h.jb] {
+        for &a in &frames {
+            for &b in &frames {
+                let in_lab = dot(
+                    solved.four_vector(a).unwrap(),
+                    solved.four_vector(b).unwrap(),
+                );
+                let p_a = solved.four_vector_in(a, reference).unwrap();
+                let p_b = solved.four_vector_in(b, reference).unwrap();
+                let scale = p_a.e * p_b.e;
+                assert!((dot(p_a, p_b) - in_lab).abs() <= 1e-9 * scale.max(1.0));
+            }
+        }
+    }
+    // Each side recedes from the other at the same speed, and is at rest in itself.
+    for frame in [h.x2a, h.x2b, h.s] {
+        assert_close(
+            solved.four_vector_in(frame, frame).unwrap(),
+            FourVector::new(0.0, 0.0, 0.0, solved.mass(frame).unwrap()),
+            1e-9,
+        );
+    }
+    let gamma = |a, b| solved.energy_in(a, b).unwrap() / solved.mass(a).unwrap();
+    assert!((gamma(h.x2a, h.x2b) - gamma(h.x2b, h.x2a)).abs() < 1e-9);
+
+    for (ancestor, other) in [(h.x2a, h.x2b), (h.isr, h.s), (h.x2a, h.jb), (h.x2a, h.s)] {
+        assert_eq!(solved.frame_depth(ancestor, other).unwrap(), None);
+        assert_eq!(solved.frame_at_depth(ancestor, 1, other).unwrap(), None);
+    }
+    assert_eq!(solved.frame_depth(h.s, h.x2b).unwrap(), Some(1));
+    assert_eq!(solved.frame_at_depth(h.cm, 1, h.x2b).unwrap(), Some(h.s));
+    assert_eq!(solved.frame_at_depth(h.cm, 9, h.x2b).unwrap(), None);
 }
 
 // ----------------------------------------------------------------------
