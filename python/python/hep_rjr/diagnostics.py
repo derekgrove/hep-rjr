@@ -1001,15 +1001,16 @@ def _populate_combinatoric_margin(
         _mark_empty(panel, "No events with #geq 2 ISR candidates")
         return
 
-    # Map exact ties (margin == 0) strictly below edges[0] so they stay finite in _fraction_hist
-    # and are accurately counted as underflow while remaining in the total-sample denominator.
-    under_eps = min(1e-300, 10.0 ** (float(edges[0]) - 2.0))
+    # Exact ties (margin == 0) have no logarithm: place them just below the axis, so that they are
+    # counted as underflow while remaining in the total-sample denominator.
+    below_axis = np.nextafter(edges[0], -np.inf)
     n_groups = len(grouped_margins)
     max_y = 0.0
     total_under = 0
     total_over = 0
     for idx, (group, margins) in enumerate(grouped_margins):
-        frac, n_under, n_over = _fraction_hist(np.log10(np.maximum(margins, under_eps)), edges)
+        log_margins = np.log10(margins, out=np.full(len(margins), below_axis), where=margins > 0.0)
+        frac, n_under, n_over = _fraction_hist(log_margins, edges)
         max_y = max(max_y, float(np.max(frac)))
         total_under += n_under
         total_over += n_over

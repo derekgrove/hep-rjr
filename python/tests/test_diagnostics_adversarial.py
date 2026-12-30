@@ -138,6 +138,20 @@ class RegressionTests(_FigureTestCase):
             diag.jigsaw_comparison({"a": [-1.7e308, 1.7e308]})
         self.assert_draws(diag.jigsaw_comparison, {"a": [-1.7e308, 1.7e308]}, x_range=(-1.0, 1.0))
 
+    def test_margin_axis_far_above_the_data(self) -> None:
+        """10 ** (lower edge) used to overflow with ``OverflowError: Result too large``."""
+        traces = [_Trace(margin) for margin in (0.0, 1e-3, 0.5, 1e300, None, NAN)]
+        for lo in (310.0, 1e5, 1e17):
+            figure = self.assert_draws(diag.combinatoric_margin, traces, x_range=(lo, 2.0 * lo))
+            self.assertIn("Underflow: 4", _texts(figure))
+
+    def test_exact_ties_are_underflow_on_any_axis(self) -> None:
+        traces = [_Trace(margin) for margin in (0.0, 0.0, 0.1)]
+        for lo in (-1e5, -400.0, -4.0):
+            figure = self.assert_draws(diag.combinatoric_margin, traces, x_range=(lo, 2.0))
+            self.assertIn("Underflow: 2", _texts(figure))
+            self.assertAlmostEqual(sum(_layers(figure, "hist")[0]["values"]), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
