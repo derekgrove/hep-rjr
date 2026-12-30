@@ -9,8 +9,8 @@ use crate::kernels::is_valid_boost;
 use crate::lorentz::{get_p, FourVector, Vec3};
 use crate::math;
 
-/// Kinematic slack allowed for floating-point rounding at threshold (`M == sum m_i`).
-const MASS_THRESHOLD_EPS: f64 = 1e-11;
+/// Kinematic slack allowed for rounding where a mass equals the sum of its daughters'.
+pub(super) const MASS_THRESHOLD_EPS: f64 = 1e-11;
 
 /// Maximum rejection-sampling attempts for Raubold-Lynch phase-space weighting.
 const MAX_RAUBOLD_LYNCH_ATTEMPTS: usize = 200_000;

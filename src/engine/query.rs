@@ -78,7 +78,7 @@ impl SolvedTree {
     /// (`RestFrame::GetFourVector(P, def_frame)`).
     pub fn boost_four_vector(
         &self,
-        mut p: FourVector,
+        p: FourVector,
         from_frame: FrameId,
         to_frame: FrameId,
     ) -> Result<FourVector, RjrError> {
@@ -89,28 +89,16 @@ impl SolvedTree {
         if from_frame == to_frame {
             return Ok(p);
         }
-        let up: Vec<&SolvedFrame> = self.ancestors(from_frame).collect();
-        let down: Vec<&SolvedFrame> = self.ancestors(to_frame).collect();
-        let n_common = up
-            .iter()
-            .rev()
-            .zip(down.iter().rev())
-            .take_while(|(a, b)| a.id == b.id)
-            .count();
-        if n_common == 0 {
-            return Err(invalid_topology(format!(
+        let chain_of = |frame| -> Vec<(usize, Vec3)> {
+            self.ancestors(frame)
+                .map(|f| (f.id.0, f.parent_boost))
+                .collect()
+        };
+        boost_along_tree(p, &chain_of(from_frame), &chain_of(to_frame)).ok_or_else(|| {
+            invalid_topology(format!(
                 "no tree path between frames {from_frame} and {to_frame}"
-            )));
-        }
-
-        let up = up[..up.len() - n_common].iter().map(|f| f.parent_boost);
-        let down = down[..down.len() - n_common].iter().rev();
-        for boost in up.chain(down.map(|f| -f.parent_boost)) {
-            if is_valid_boost(boost) {
-                p.boost_in_place(-boost);
-            }
-        }
-        Ok(p)
+            ))
+        })
     }
 
     /// Returns the four-vector of all visible descendants of `frame` evaluated in
@@ -668,6 +656,35 @@ impl SolvedTree {
         let (_, [p_a, p_b]) = boost_to_rest_frame(p_this, axis, ps);
         Ok(perpendicular(p_a.vect(), axis).angle(perpendicular(p_b.vect(), axis)))
     }
+}
+
+/// Boosts `p` from the first frame of `from_chain` to the first of `to_chain`: up
+/// to their lowest common ancestor, then down. A chain lists a frame and its
+/// ancestors up to the root, each with the velocity of its parent in its rest frame.
+/// Returns `None` if the chains have no common ancestor.
+pub(crate) fn boost_along_tree(
+    mut p: FourVector,
+    from_chain: &[(usize, Vec3)],
+    to_chain: &[(usize, Vec3)],
+) -> Option<FourVector> {
+    let n_common = from_chain
+        .iter()
+        .rev()
+        .zip(to_chain.iter().rev())
+        .take_while(|((a, _), (b, _))| a == b)
+        .count();
+    if n_common == 0 {
+        return None;
+    }
+
+    let up = from_chain[..from_chain.len() - n_common].iter();
+    let down = to_chain[..to_chain.len() - n_common].iter().rev();
+    for boost in up.map(|&(_, b)| b).chain(down.map(|&(_, b)| -b)) {
+        if is_valid_boost(boost) {
+            p.boost_in_place(-boost);
+        }
+    }
+    Some(p)
 }
 
 /// Boosts `ps` to the rest frame of `p_rest`, first along the unit vector `axis` and

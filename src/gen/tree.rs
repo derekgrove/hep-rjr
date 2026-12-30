@@ -8,10 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::engine::errors::{ensure_config, ensure_topology};
 use crate::engine::Charge;
 use crate::error::RjrError;
+use crate::gen::phase_space::MASS_THRESHOLD_EPS;
 use crate::gen::rng::MomentumSpec;
-
-/// Kinematic slack allowed when comparing sibling mass sums to a parent mass.
-pub(super) const MASS_THRESHOLD_EPS: f64 = 1e-11;
 
 /// Opaque identifier for a frame inside a [`GenTree`] or [`GeneratedEvent`](crate::gen::GeneratedEvent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

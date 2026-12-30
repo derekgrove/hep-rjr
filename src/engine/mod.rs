@@ -14,7 +14,7 @@ pub mod frame;
 pub mod group;
 pub(crate) mod isr_trees;
 pub mod jigsaw;
-mod query;
+pub(crate) mod query;
 mod reconstruct;
 mod schedule;
 pub mod solve;
