@@ -269,6 +269,36 @@ fn sqrt_s_must_be_positive_with_a_finite_square() {
     assert_eq!(pz, 1e154 / 2.0, "pz is limited by sqrt_s");
 }
 
+/// A sum of child masses above `sqrt_s` by no more than the accepted rounding
+/// slack used to panic in `f64::clamp` when the hard-scatter mass is configured.
+#[test]
+fn invariant_mass_at_threshold_within_rounding_of_sqrt_s() {
+    // 0.1 + 0.2 > 0.3 in double precision.
+    for (sqrt_s, m_v, m_i) in [(0.3, 0.1, 0.2), (200.0, 100.0, 100.0 + 5e-12)] {
+        let threshold = m_v + m_i;
+        assert!(threshold > sqrt_s);
+        for spec in [
+            MomentumSpec::Fixed(sqrt_s),
+            MomentumSpec::Uniform {
+                min: sqrt_s,
+                max: sqrt_s,
+            },
+        ] {
+            let tree = pp_tree(sqrt_s, [sqrt_s, m_v, m_i], |b| {
+                b.set_pp_invariant_mass(spec).map(drop)
+            })
+            .unwrap();
+            let event = tree.generate(&mut SeededRng::new(5)).unwrap();
+            let [x, v, i] = ["X", "V", "I"].map(|name| event.frame_by_name(name).unwrap());
+            assert_eq!(event.mass(x).unwrap(), threshold);
+            for daughter in [v, i] {
+                let p = event.four_vector_in(daughter, x).unwrap().p();
+                assert!(p < 1e-7 * sqrt_s, "no momentum at threshold, got {p}");
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------
 // JSON
 // ----------------------------------------------------------------------

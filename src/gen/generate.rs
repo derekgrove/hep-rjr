@@ -44,7 +44,8 @@ impl GenTree {
                 for _ in 0..MAX_SAMPLE_RETRIES {
                     let m = mass_spec.sample_nonneg(rng);
                     if m + MASS_THRESHOLD_EPS >= child_min && m <= ecm + MASS_THRESHOLD_EPS {
-                        sampled_m = Some(m.clamp(child_min, ecm));
+                        // Rounding may put `child_min` just above `ecm`.
+                        sampled_m = Some(m.clamp(child_min, ecm.max(child_min)));
                         break;
                     }
                 }
