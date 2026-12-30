@@ -1292,6 +1292,9 @@ pub fn extract_vec3_cartesian(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Ve
     if let Ok(v) = obj.cast::<PyVec3>() {
         return Ok(v.get().inner);
     }
+    if let Ok((x, y, z)) = obj.extract() {
+        return Ok(Vec3::new(x, y, z));
+    }
     let components = extract_components(obj, 3, name, "Vec3 or 3-tuple (x, y, z)", "3 components")?;
     match components[..] {
         [x, y, z] => Ok(Vec3::new(x, y, z)),

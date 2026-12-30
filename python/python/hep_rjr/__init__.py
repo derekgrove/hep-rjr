@@ -960,11 +960,12 @@ def _resolve_output_kind(
 
 def _pack_result(result_type, raw: dict[str, Any], kind: str):
     """Wraps the solver's columns as ``kind`` arrays; jagged ones arrive as ``(offsets, values)``."""
+    columns = (raw[name] for name in result_type._fields)
     return result_type(
-        **{
-            name: _wrap_jagged(*column, kind) if isinstance(column, tuple) else _wrap_flat(column, kind)
-            for name, column in raw.items()
-        }
+        *(
+            _wrap_jagged(*column, kind) if isinstance(column, tuple) else _wrap_flat(column, kind)
+            for column in columns
+        )
     )
 
 
