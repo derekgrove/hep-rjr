@@ -16,7 +16,7 @@ provided.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import math
 import os
 import re
@@ -767,106 +767,62 @@ def _trace_m_i(trace: Any) -> float:
 
 def _rankdata_avg(a: np.ndarray) -> np.ndarray:
     """Compute average ranks (1-based) in vectorized pure NumPy, matching ``scipy.stats.rankdata``."""
-    n = len(a)
-    if n == 0:
-        return np.empty(0, dtype=np.float64)
-    order = np.argsort(a, kind="quicksort")
-    sorted_a = a[order]
-    diff = np.empty(n + 1, dtype=np.bool_)
-    diff[0] = True
-    diff[1:n] = sorted_a[1:] != sorted_a[:-1]
-    diff[n] = True
-    run_starts = np.flatnonzero(diff)
-    run_avg = 0.5 * (run_starts[:-1] + run_starts[1:] + 1)
-    run_lens = np.diff(run_starts)
-    ranks = np.empty(n, dtype=np.float64)
-    ranks[order] = np.repeat(run_avg, run_lens)
+    order = np.argsort(a)
+    ordered = a[order]
+    starts = np.flatnonzero(np.append(True, ordered[1:] != ordered[:-1]))
+    stops = np.append(starts[1:], len(a))
+    ranks = np.empty(len(a))
+    ranks[order] = np.repeat(0.5 * (starts + stops + 1), stops - starts)
     return ranks
+
+
+def _correlation_or_none(product: float, norm_x: float, norm_y: float) -> float | None:
+    """Normalize the dot product of two centred columns; constant columns have no correlation."""
+    if norm_x <= 0.0 or norm_y <= 0.0:
+        return None
+    r = float(product / (norm_x * norm_y))
+    return max(-1.0, min(1.0, r)) if math.isfinite(r) else None
 
 
 def _pairwise_corr(x: np.ndarray, y: np.ndarray, method: str) -> float | None:
     """Compute Pearson or Spearman correlation on finite pairs, returning ``None`` if undefined."""
     mask = np.isfinite(x) & np.isfinite(y)
-    if int(mask.sum()) < 2:
+    if np.count_nonzero(mask) < 2:
         return None
-    xv = x[mask]
-    yv = y[mask]
+    x, y = x[mask], y[mask]
     if method == "spearman":
-        xv = _rankdata_avg(xv)
-        yv = _rankdata_avg(yv)
-    dx = xv - np.mean(xv)
-    dy = yv - np.mean(yv)
-    sx = float(np.sqrt(np.dot(dx, dx)))
-    sy = float(np.sqrt(np.dot(dy, dy)))
-    if sx <= 0.0 or sy <= 0.0:
-        return None
-    r = float(np.dot(dx, dy) / (sx * sy))
-    if not math.isfinite(r):
-        return None
-    return max(-1.0, min(1.0, r))
+        x, y = _rankdata_avg(x), _rankdata_avg(y)
+    dx, dy = x - np.mean(x), y - np.mean(y)
+    return _correlation_or_none(np.dot(dx, dy), float(np.sqrt(np.dot(dx, dx))), float(np.sqrt(np.dot(dy, dy))))
 
 
-def _compute_correlation_matrix(
-    columns: Sequence[np.ndarray],
-    method: str,
-) -> list[list[float | None]]:
+def _compute_correlation_matrix(columns: Sequence[np.ndarray], method: str) -> list[list[float | None]]:
     """Compute a symmetric ``K x K`` Pearson or Spearman correlation matrix.
 
     For all-finite columns, ranks each column once in Spearman mode and evaluates
     all pairwise Pearson correlations via a single vectorized matrix multiply.
-    Columns containing non-finite entries fall back to pairwise-complete masking
-    over the upper triangle only.
+    Columns containing non-finite entries fall back to pairwise-complete masking.
     """
+    finite = [np.isfinite(column) for column in columns]
+    complete = [i for i, mask in enumerate(finite) if len(mask) >= 2 and np.all(mask)]
+    row_of = {i: row for row, i in enumerate(complete)}
+    if complete:
+        work = np.vstack([_rankdata_avg(columns[i]) if method == "spearman" else columns[i] for i in complete])
+        centered = work - np.mean(work, axis=1, keepdims=True)
+        norms = np.sqrt(np.einsum("ij,ij->i", centered, centered)).tolist()
+        products = centered @ centered.T
+
     n_obs = len(columns)
     matrix: list[list[float | None]] = [[None] * n_obs for _ in range(n_obs)]
-    if n_obs == 0:
-        return matrix
-
-    n_rows = len(columns[0])
-    all_finite_idx: list[int] = []
-    has_any_finite: list[bool] = []
-    for idx, col in enumerate(columns):
-        fin = np.isfinite(col)
-        any_fin = bool(np.any(fin))
-        has_any_finite.append(any_fin)
-        matrix[idx][idx] = 1.0 if any_fin else None
-        if n_rows >= 2 and bool(np.all(fin)):
-            all_finite_idx.append(idx)
-
-    # Fast vectorized path for all-finite columns (rank once for Spearman, then Pearson matmul).
-    all_finite_set = set(all_finite_idx)
-    if len(all_finite_idx) >= 2:
-        work = np.vstack(
-            [
-                _rankdata_avg(columns[idx]) if method == "spearman" else columns[idx]
-                for idx in all_finite_idx
-            ]
-        )
-        centered = work - np.mean(work, axis=1, keepdims=True)
-        norms = np.sqrt(np.einsum("ij,ij->i", centered, centered))
-        gram = centered @ centered.T
-        for a_pos, i in enumerate(all_finite_idx):
-            ni = float(norms[a_pos])
-            for b_pos in range(a_pos + 1, len(all_finite_idx)):
-                j = all_finite_idx[b_pos]
-                nj = float(norms[b_pos])
-                if ni > 0.0 and nj > 0.0:
-                    r = float(gram[a_pos, b_pos] / (ni * nj))
-                    val = max(-1.0, min(1.0, r)) if math.isfinite(r) else None
-                else:
-                    val = None
-                matrix[i][j] = val
-                matrix[j][i] = val
-
-    # Pairwise-complete path for any pair involving a column with non-finite entries.
     for i in range(n_obs):
+        matrix[i][i] = 1.0 if np.any(finite[i]) else None
         for j in range(i + 1, n_obs):
-            if i in all_finite_set and j in all_finite_set:
-                continue
-            val = _pairwise_corr(columns[i], columns[j], method)
-            matrix[i][j] = val
-            matrix[j][i] = val
-
+            if i in row_of and j in row_of:
+                a, b = row_of[i], row_of[j]
+                r = _correlation_or_none(products[a, b], norms[a], norms[b])
+            else:
+                r = _pairwise_corr(columns[i], columns[j], method)
+            matrix[i][j] = matrix[j][i] = r
     return matrix
 
 
@@ -3867,41 +3823,22 @@ def tree_diagram(
 
 
 def _betacf(a: float, b: float, x: float) -> float:
-    """Evaluate continued fraction for the regularized incomplete beta function."""
-    max_iter = 200
-    eps = 3.0e-15
-    fpmin = 1.0e-300
-    qab = a + b
-    qap = a + 1.0
-    qam = a - 1.0
+    """Evaluate the continued fraction of the regularized incomplete beta function (modified Lentz method)."""
+    tiny = 1.0e-300  # Replaces zero denominators.
     c = 1.0
-    d = 1.0 - qab * x / qap
-    if abs(d) < fpmin:
-        d = fpmin
-    d = 1.0 / d
+    d = 1.0 / ((1.0 - (a + b) * x / (a + 1.0)) or tiny)
     h = d
-    for m in range(1, max_iter + 1):
-        m2 = 2 * m
-        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < fpmin:
-            d = fpmin
-        c = 1.0 + aa / c
-        if abs(c) < fpmin:
-            c = fpmin
-        d = 1.0 / d
+    for m in range(1, 201):
+        a_2m = a + 2 * m
+        even = m * (b - m) * x / ((a - 1.0 + 2 * m) * a_2m)
+        d = 1.0 / ((1.0 + even * d) or tiny)
+        c = (1.0 + even / c) or tiny
         h *= d * c
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-        d = 1.0 + aa * d
-        if abs(d) < fpmin:
-            d = fpmin
-        c = 1.0 + aa / c
-        if abs(c) < fpmin:
-            c = fpmin
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < eps:
+        odd = -(a + m) * (a + b + m) * x / (a_2m * (a + 1.0 + 2 * m))
+        d = 1.0 / ((1.0 + odd * d) or tiny)
+        c = (1.0 + odd / c) or tiny
+        h *= d * c
+        if abs(d * c - 1.0) < 3.0e-15:
             break
     return h
 
@@ -3912,28 +3849,18 @@ def _betainc(a: float, b: float, x: float) -> float:
         return 0.0
     if x >= 1.0:
         return 1.0
-    bt = math.exp(
-        math.lgamma(a + b)
-        - math.lgamma(a)
-        - math.lgamma(b)
-        + a * math.log(x)
-        + b * math.log(1.0 - x)
-    )
+    log_beta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    prefactor = math.exp(log_beta + a * math.log(x) + b * math.log(1.0 - x))
     if x < (a + 1.0) / (a + b + 2.0):
-        return bt * _betacf(a, b, x) / a
-    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+        return prefactor * _betacf(a, b, x) / a
+    return 1.0 - prefactor * _betacf(b, a, 1.0 - x) / b
 
 
-def _beta_ppf(q: float, a: float, b: float) -> float:
-    """Inverse of ``I_x(a, b)`` for ``q in [0, 1]`` via monotonic bisection."""
-    if q <= 0.0:
-        return 0.0
-    if q >= 1.0:
-        return 1.0
-    lo, hi = 0.0, 1.0
+def _invert_cdf(cdf: Callable[[float], float], probability: float, lo: float, hi: float) -> float:
+    """Solve ``cdf(x) = probability`` for ``x`` in ``[lo, hi]`` by bisection."""
     for _ in range(80):
         mid = 0.5 * (lo + hi)
-        if _betainc(a, b, mid) < q:
+        if cdf(mid) < probability:
             lo = mid
         else:
             hi = mid
@@ -3942,64 +3869,32 @@ def _beta_ppf(q: float, a: float, b: float) -> float:
     return 0.5 * (lo + hi)
 
 
-def _norm_ppf(p: float) -> float:
-    """Inverse standard normal CDF ``Phi^{-1}(p)`` for ``p in (0, 1)`` via bisection."""
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
-
-    def _cdf(z: float) -> float:
-        return 0.5 * (1.0 + math.erf(z * inv_sqrt2))
-
-    lo, hi = -8.0, 8.0
-    while _cdf(lo) > p:
-        lo *= 2.0
-    while _cdf(hi) < p:
-        hi *= 2.0
-    for _ in range(80):
-        mid = 0.5 * (lo + hi)
-        if _cdf(mid) < p:
-            lo = mid
-        else:
-            hi = mid
-        if hi - lo <= 1e-15:
-            break
-    return 0.5 * (lo + hi)
+def _beta_ppf(probability: float, a: float, b: float) -> float:
+    """Inverse of ``I_x(a, b)``."""
+    return 1.0 if probability >= 1.0 else _invert_cdf(lambda x: _betainc(a, b, x), probability, 0.0, 1.0)
 
 
 def _binomial_interval(
-    k: int,
-    n: int,
-    *,
-    confidence: float = 0.6826894921370859,
-    method: str = "clopper-pearson",
+    k: int, n: int, *, confidence: float = 0.6826894921370859, method: str = "clopper-pearson"
 ) -> tuple[float, float]:
-    """Compute exact Clopper-Pearson or Wilson binomial confidence interval ``(lo, hi)``."""
+    """Compute the exact Clopper-Pearson or the Wilson binomial confidence interval ``(lo, hi)`` of ``k / n``."""
     if n <= 0:
         return (0.0, 1.0)
-    k = max(0, min(int(k), int(n)))
-    alpha = 1.0 - confidence
-    if method == "clopper-pearson":
-        if k == 0:
-            lo = 0.0
-        elif k == n:
-            lo = (0.5 * alpha) ** (1.0 / n)
-        else:
-            lo = _beta_ppf(0.5 * alpha, float(k), float(n - k + 1))
-        if k == n:
-            hi = 1.0
-        elif k == 0:
-            hi = 1.0 - (0.5 * alpha) ** (1.0 / n)
-        else:
-            hi = _beta_ppf(1.0 - 0.5 * alpha, float(k + 1), float(n - k))
-        return (max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi)))
+    tail = 0.5 * (1.0 - confidence)
     if method == "wilson":
-        z = _norm_ppf(1.0 - 0.5 * alpha)
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        z = _invert_cdf(lambda x: 0.5 * (1.0 + math.erf(x * inv_sqrt2)), 1.0 - tail, -16.0, 16.0)
         z2 = z * z
         p = k / n
-        denom = 1.0 + z2 / n
-        center = (p + 0.5 * z2 / n) / denom
-        half = (z * math.sqrt((p * (1.0 - p) + 0.25 * z2 / n) / n)) / denom
+        denominator = 1.0 + z2 / n
+        center = (p + 0.5 * z2 / n) / denominator
+        half = (z * math.sqrt((p * (1.0 - p) + 0.25 * z2 / n) / n)) / denominator
         return (max(0.0, center - half), min(1.0, center + half))
-    raise ValueError(f"Unknown binomial interval method {method!r}")
+    if k == 0:
+        return (0.0, 1.0 - tail ** (1.0 / n))
+    if k == n:
+        return (tail ** (1.0 / n), 1.0)
+    return (_beta_ppf(tail, float(k), float(n - k + 1)), _beta_ppf(1.0 - tail, float(k + 1), float(n - k)))
 
 
 def _to_1d_binary_mask(arr: Any) -> tuple[np.ndarray, np.ndarray]:
