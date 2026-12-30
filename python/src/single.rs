@@ -1,570 +1,39 @@
 use std::fmt::Write as _;
 
 use hep_rjr::isr::jets_leps_isr::{
-    self, EventInputRef, JetsLepsIsrOutput, JetsLepsIsrSolver, SplitBranch, DEFAULT_MAX_TRIALS,
-    MAX_JETS, MAX_LEPTONS,
+    EventInput, JetsLepsIsrSolver, SplitBranch, DEFAULT_MAX_TRIALS, MAX_JETS, MAX_LEPTONS,
 };
-use hep_rjr::isr::leps_isr::{self, LepsIsrOutput, LepsIsrSolver};
+use hep_rjr::isr::leps_isr::LepsIsrSolver;
 use hep_rjr::isr::trace::{
     solve_traced_ref, solve_with_override_ref, CandidateOverride, EventTrace, TraceOptions,
 };
-use hep_rjr::FourVector;
 use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 
 use crate::convert::{
-    extract_btag_flags, extract_four_vectors, extract_met, json_str_to_py, rjr_err_to_py,
-    rjr_value_err, unknown_id_err, PyFourVector, PyVec3,
+    extract_btag_flags, extract_four_vectors, extract_met, json_error, json_str_to_py,
+    rjr_err_to_py, rjr_value_err, unknown_id_err, NameOrId, PyFourVector, PyVec3,
 };
+use crate::outputs::{PyJetsLepsIsrEvent, PyLepsIsrEvent};
 
-/// Single-event output of the `JetsLeps_ISR` ISR-recoil RJR solver.
-#[pyclass(module = "hep_rjr._hep_rjr", name = "JetsLepsIsrEvent", frozen)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct PyJetsLepsIsrEvent {
-    pub inner: JetsLepsIsrOutput,
-}
-
-impl From<JetsLepsIsrOutput> for PyJetsLepsIsrEvent {
-    fn from(inner: JetsLepsIsrOutput) -> Self {
-        Self { inner }
-    }
-}
-
-#[pymethods]
-impl PyJetsLepsIsrEvent {
-    #[getter]
-    fn pt_isr(&self) -> f64 {
-        self.inner.pt_isr
-    }
-    #[getter]
-    fn r_isr(&self) -> f64 {
-        self.inner.r_isr
-    }
-    #[getter]
-    fn m_perp(&self) -> f64 {
-        self.inner.m_perp
-    }
-    #[getter]
-    fn gamma_t(&self) -> f64 {
-        self.inner.gamma_t
-    }
-    #[getter]
-    fn pt_cm(&self) -> f64 {
-        self.inner.pt_cm
-    }
-    #[getter]
-    fn pz_cm(&self) -> f64 {
-        self.inner.pz_cm
-    }
-    #[getter]
-    fn dphi_cm_i(&self) -> f64 {
-        self.inner.dphi_cm_i
-    }
-    #[getter]
-    fn dphi_met_v(&self) -> f64 {
-        self.inner.dphi_met_v
-    }
-    #[getter]
-    fn lephad_e_ratio(&self) -> f64 {
-        self.inner.lephad_e_ratio
-    }
-    #[getter]
-    fn lead_sjet_pt45(&self) -> bool {
-        self.inner.lead_sjet_pt45
-    }
-    #[getter]
-    fn b_side_is_a(&self) -> bool {
-        self.inner.b_side_is_a
-    }
-
-    #[getter]
-    fn index_jet_isr(&self) -> Vec<usize> {
-        self.inner.index_jet_isr.clone()
-    }
-    #[getter]
-    fn index_jet_s(&self) -> Vec<usize> {
-        self.inner.index_jet_s.clone()
-    }
-    #[getter]
-    fn index_jet_a(&self) -> Vec<usize> {
-        self.inner.index_jet_a.clone()
-    }
-    #[getter]
-    fn index_jet_b(&self) -> Vec<usize> {
-        self.inner.index_jet_b.clone()
-    }
-    #[getter]
-    fn index_lep_s(&self) -> Vec<usize> {
-        self.inner.index_lep_s.clone()
-    }
-    #[getter]
-    fn index_lep_a(&self) -> Vec<usize> {
-        self.inner.index_lep_a.clone()
-    }
-    #[getter]
-    fn index_lep_b(&self) -> Vec<usize> {
-        self.inner.index_lep_b.clone()
-    }
-
-    #[getter]
-    fn n_jet_isr(&self) -> usize {
-        self.inner.n_jet_isr
-    }
-    #[getter]
-    fn n_jet_s(&self) -> usize {
-        self.inner.n_jet_s
-    }
-    #[getter]
-    fn n_jet_a(&self) -> usize {
-        self.inner.n_jet_a
-    }
-    #[getter]
-    fn n_jet_b(&self) -> usize {
-        self.inner.n_jet_b
-    }
-    #[getter]
-    fn n_bjet_isr(&self) -> usize {
-        self.inner.n_bjet_isr
-    }
-    #[getter]
-    fn n_bjet_s(&self) -> usize {
-        self.inner.n_bjet_s
-    }
-    #[getter]
-    fn n_bjet_a(&self) -> usize {
-        self.inner.n_bjet_a
-    }
-    #[getter]
-    fn n_bjet_b(&self) -> usize {
-        self.inner.n_bjet_b
-    }
-    #[getter]
-    fn n_lep_s(&self) -> usize {
-        self.inner.n_lep_s
-    }
-    #[getter]
-    fn n_lep_a(&self) -> usize {
-        self.inner.n_lep_a
-    }
-    #[getter]
-    fn n_lep_b(&self) -> usize {
-        self.inner.n_lep_b
-    }
-
-    #[getter]
-    fn eta_cm(&self) -> f64 {
-        self.inner.eta_cm
-    }
-    #[getter]
-    fn phi_cm(&self) -> f64 {
-        self.inner.phi_cm
-    }
-    #[getter]
-    fn m_cm(&self) -> f64 {
-        self.inner.m_cm
-    }
-    #[getter]
-    fn cos_cm(&self) -> f64 {
-        self.inner.cos_cm
-    }
-    #[getter]
-    fn dphi_cm(&self) -> f64 {
-        self.inner.dphi_cm
-    }
-    #[getter]
-    fn p_s(&self) -> f64 {
-        self.inner.p_s
-    }
-    #[getter]
-    fn m_s(&self) -> f64 {
-        self.inner.m_s
-    }
-    #[getter]
-    fn cos_s(&self) -> f64 {
-        self.inner.cos_s
-    }
-    #[getter]
-    fn dphi_s(&self) -> f64 {
-        self.inner.dphi_s
-    }
-    #[getter]
-    fn dphi_si(&self) -> f64 {
-        self.inner.dphi_si
-    }
-    #[getter]
-    fn pt_s(&self) -> f64 {
-        self.inner.pt_s
-    }
-    #[getter]
-    fn eta_s(&self) -> f64 {
-        self.inner.eta_s
-    }
-    #[getter]
-    fn phi_s(&self) -> f64 {
-        self.inner.phi_s
-    }
-    #[getter]
-    fn pz_s(&self) -> f64 {
-        self.inner.pz_s
-    }
-    #[getter]
-    fn m_x2a(&self) -> f64 {
-        self.inner.m_x2a
-    }
-    #[getter]
-    fn m_x2b(&self) -> f64 {
-        self.inner.m_x2b
-    }
-    #[getter]
-    fn m_v(&self) -> f64 {
-        self.inner.m_v
-    }
-    #[getter]
-    fn m_va(&self) -> f64 {
-        self.inner.m_va
-    }
-    #[getter]
-    fn m_vb(&self) -> f64 {
-        self.inner.m_vb
-    }
-    #[getter]
-    fn m_ja(&self) -> f64 {
-        self.inner.m_ja
-    }
-    #[getter]
-    fn m_jb(&self) -> f64 {
-        self.inner.m_jb
-    }
-    #[getter]
-    fn m_la(&self) -> f64 {
-        self.inner.m_la
-    }
-    #[getter]
-    fn m_lb(&self) -> f64 {
-        self.inner.m_lb
-    }
-    #[getter]
-    fn cos_ja(&self) -> f64 {
-        self.inner.cos_ja
-    }
-    #[getter]
-    fn cos_jb(&self) -> f64 {
-        self.inner.cos_jb
-    }
-    #[getter]
-    fn cos_la(&self) -> f64 {
-        self.inner.cos_la
-    }
-    #[getter]
-    fn cos_lb(&self) -> f64 {
-        self.inner.cos_lb
-    }
-    #[getter]
-    fn p_isr(&self) -> f64 {
-        self.inner.p_isr
-    }
-    #[getter]
-    fn m_isr(&self) -> f64 {
-        self.inner.m_isr
-    }
-    #[getter]
-    fn r_isr_t(&self) -> f64 {
-        self.inner.r_isr_t
-    }
-    #[getter]
-    fn p_x2(&self) -> f64 {
-        self.inner.p_x2
-    }
-    #[getter]
-    fn p_x2_boost_t(&self) -> f64 {
-        self.inner.p_x2_boost_t
-    }
-    #[getter]
-    fn m_x2a_boost_t(&self) -> f64 {
-        self.inner.m_x2a_boost_t
-    }
-    #[getter]
-    fn m_x2b_boost_t(&self) -> f64 {
-        self.inner.m_x2b_boost_t
-    }
-    #[getter]
-    fn m_s_perp_cm0(&self) -> f64 {
-        self.inner.m_s_perp_cm0
-    }
-    #[getter]
-    fn m_a_perp_cm0(&self) -> f64 {
-        self.inner.m_a_perp_cm0
-    }
-    #[getter]
-    fn m_b_perp_cm0(&self) -> f64 {
-        self.inner.m_b_perp_cm0
-    }
-    #[getter]
-    fn m_q_perp_cm0(&self) -> f64 {
-        self.inner.m_q_perp_cm0
-    }
-    #[getter]
-    fn gamma_perp_cm0(&self) -> f64 {
-        self.inner.gamma_perp_cm0
-    }
-    #[getter]
-    fn m_s_cm0(&self) -> f64 {
-        self.inner.m_s_cm0
-    }
-    #[getter]
-    fn m_a_cm0(&self) -> f64 {
-        self.inner.m_a_cm0
-    }
-    #[getter]
-    fn m_b_cm0(&self) -> f64 {
-        self.inner.m_b_cm0
-    }
-    #[getter]
-    fn m_q_cm0(&self) -> f64 {
-        self.inner.m_q_cm0
-    }
-    #[getter]
-    fn gamma_cm0(&self) -> f64 {
-        self.inner.gamma_cm0
-    }
-    #[getter]
-    fn m_qv(&self) -> f64 {
-        self.inner.m_qv
-    }
-    #[getter]
-    fn gamma_v(&self) -> f64 {
-        self.inner.gamma_v
-    }
-    #[getter]
-    fn cos_decay_angle_s(&self) -> f64 {
-        self.inner.cos_decay_angle_s
-    }
-    #[getter]
-    fn cos_decay_angle_pa(&self) -> f64 {
-        self.inner.cos_decay_angle_pa
-    }
-    #[getter]
-    fn cos_decay_angle_pb(&self) -> f64 {
-        self.inner.cos_decay_angle_pb
-    }
-    #[getter]
-    fn e_lep_lab(&self) -> f64 {
-        self.inner.e_lep_lab
-    }
-    #[getter]
-    fn e_had_lab(&self) -> f64 {
-        self.inner.e_had_lab
-    }
-    #[getter]
-    fn e_l(&self) -> f64 {
-        self.inner.e_l
-    }
-    #[getter]
-    fn e_j(&self) -> f64 {
-        self.inner.e_j
-    }
-    #[getter]
-    fn e_l_boost_t(&self) -> f64 {
-        self.inner.e_l_boost_t
-    }
-    #[getter]
-    fn e_j_boost_t(&self) -> f64 {
-        self.inner.e_j_boost_t
-    }
-
-    fn all_finite(&self) -> bool {
-        self.inner.all_finite()
-    }
-
-    #[pyo3(signature = (pretty = false))]
-    fn to_json(&self, pretty: bool) -> PyResult<String> {
-        let res = if pretty {
-            serde_json::to_string_pretty(&self.inner)
-        } else {
-            serde_json::to_string(&self.inner)
-        };
-        res.map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let s = serde_json::to_string(&self.inner)
-            .map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))?;
-        json_str_to_py(py, &s)
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        if let Ok(o) = other.extract::<PyRef<'_, PyJetsLepsIsrEvent>>() {
-            Ok(self.inner == o.inner)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "JetsLepsIsrEvent(pt_isr={:.4}, r_isr={:.5}, m_perp={:.4}, gamma_t={:.5}, n_jet_isr={}, n_jet_s={}, n_lep_s={})",
-            self.inner.pt_isr,
-            self.inner.r_isr,
-            self.inner.m_perp,
-            self.inner.gamma_t,
-            self.inner.n_jet_isr,
-            self.inner.n_jet_s,
-            self.inner.n_lep_s,
-        )
-    }
-}
-
-/// Single-event output of the leptonic `Leps_ISR` ISR-recoil RJR solver.
-#[pyclass(module = "hep_rjr._hep_rjr", name = "LepsIsrEvent", frozen)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct PyLepsIsrEvent {
-    pub inner: LepsIsrOutput,
-}
-
-impl From<LepsIsrOutput> for PyLepsIsrEvent {
-    fn from(inner: LepsIsrOutput) -> Self {
-        Self { inner }
-    }
-}
-
-#[pymethods]
-impl PyLepsIsrEvent {
-    #[getter]
-    fn pt_isr(&self) -> f64 {
-        self.inner.pt_isr
-    }
-    #[getter]
-    fn r_isr(&self) -> f64 {
-        self.inner.r_isr
-    }
-    #[getter]
-    fn m_perp(&self) -> f64 {
-        self.inner.m_perp
-    }
-    #[getter]
-    fn gamma_t(&self) -> f64 {
-        self.inner.gamma_t
-    }
-    #[getter]
-    fn pt_cm(&self) -> f64 {
-        self.inner.pt_cm
-    }
-    #[getter]
-    fn pz_cm(&self) -> f64 {
-        self.inner.pz_cm
-    }
-    #[getter]
-    fn dphi_cm_i(&self) -> f64 {
-        self.inner.dphi_cm_i
-    }
-    #[getter]
-    fn dphi_met_v(&self) -> f64 {
-        self.inner.dphi_met_v
-    }
-    #[getter]
-    fn m_s(&self) -> f64 {
-        self.inner.m_s
-    }
-    #[getter]
-    fn m_pa(&self) -> f64 {
-        self.inner.m_pa
-    }
-    #[getter]
-    fn m_pb(&self) -> f64 {
-        self.inner.m_pb
-    }
-    #[getter]
-    fn m_va(&self) -> f64 {
-        self.inner.m_va
-    }
-    #[getter]
-    fn m_vb(&self) -> f64 {
-        self.inner.m_vb
-    }
-    #[getter]
-    fn m_a_ratio(&self) -> f64 {
-        self.inner.m_a_ratio
-    }
-    #[getter]
-    fn m_b_ratio(&self) -> f64 {
-        self.inner.m_b_ratio
-    }
-    #[getter]
-    fn m_qv(&self) -> f64 {
-        self.inner.m_qv
-    }
-    #[getter]
-    fn gamma_v(&self) -> f64 {
-        self.inner.gamma_v
-    }
-    #[getter]
-    fn m_perp0(&self) -> f64 {
-        self.inner.m_perp0
-    }
-    #[getter]
-    fn gamma_t0(&self) -> f64 {
-        self.inner.gamma_t0
-    }
-    #[getter]
-    fn index_lep_a(&self) -> Vec<usize> {
-        self.inner.index_lep_a.clone()
-    }
-    #[getter]
-    fn index_lep_b(&self) -> Vec<usize> {
-        self.inner.index_lep_b.clone()
-    }
-    #[getter]
-    fn b_side_is_a(&self) -> bool {
-        self.inner.b_side_is_a
-    }
-    #[getter]
-    fn n_lep_a(&self) -> usize {
-        self.inner.n_lep_a
-    }
-    #[getter]
-    fn n_lep_b(&self) -> usize {
-        self.inner.n_lep_b
-    }
-
-    fn all_finite(&self) -> bool {
-        self.inner.all_finite()
-    }
-
-    #[pyo3(signature = (pretty = false))]
-    fn to_json(&self, pretty: bool) -> PyResult<String> {
-        let res = if pretty {
-            serde_json::to_string_pretty(&self.inner)
-        } else {
-            serde_json::to_string(&self.inner)
-        };
-        res.map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let s = serde_json::to_string(&self.inner)
-            .map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))?;
-        json_str_to_py(py, &s)
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        if let Ok(o) = other.extract::<PyRef<'_, PyLepsIsrEvent>>() {
-            Ok(self.inner == o.inner)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "LepsIsrEvent(pt_isr={:.4}, r_isr={:.5}, m_perp={:.4}, gamma_t={:.5}, n_lep_a={}, n_lep_b={})",
-            self.inner.pt_isr,
-            self.inner.r_isr,
-            self.inner.m_perp,
-            self.inner.gamma_t,
-            self.inner.n_lep_a,
-            self.inner.n_lep_b,
-        )
-    }
+/// Extracts one event; `cartesian` applies to the jets, the leptons, and the MET.
+fn extract_event(
+    jets: &Bound<'_, PyAny>,
+    leptons: &Bound<'_, PyAny>,
+    met: &Bound<'_, PyAny>,
+    cartesian: bool,
+    jet_is_btag: Option<&Bound<'_, PyAny>>,
+) -> PyResult<EventInput> {
+    let jets = extract_four_vectors(jets, cartesian, "jets")?;
+    let leptons = extract_four_vectors(leptons, cartesian, "leptons")?;
+    let met = extract_met(met, cartesian, "met")?;
+    let jet_is_btag = extract_btag_flags(jet_is_btag, jets.len())?;
+    Ok(EventInput {
+        jets,
+        jet_is_btag,
+        leptons,
+        met,
+    })
 }
 
 /// Five-phase "inside-the-box" introspection trace for `JetsLeps_ISR`,
@@ -577,56 +46,57 @@ pub struct PyEventTrace {
 }
 
 impl PyEventTrace {
-    fn resolve_node_id(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<usize> {
-        if let Ok(name) = obj.extract::<String>() {
-            self.inner
-                .phase3_frame_tree
-                .node_by_name(&name)
-                .map(|n| n.id)
-                .ok_or_else(|| {
-                    unknown_id_err(format!("{arg_name}: unknown frame node name {name:?}"))
-                })
-        } else if let Ok(id) = obj.extract::<usize>() {
-            if id < self.inner.phase3_frame_tree.nodes.len() {
-                Ok(id)
-            } else {
-                Err(unknown_id_err(format!(
-                    "{arg_name}: frame node id {id} out of range (count={})",
-                    self.inner.phase3_frame_tree.nodes.len()
-                )))
-            }
-        } else {
-            Err(PyTypeError::new_err(format!(
-                "{arg_name}: expected int node ID or str node name"
-            )))
-        }
+    /// Traces `event` for its best candidate, or for a forced one.
+    fn solve(
+        py: Python<'_>,
+        event: &EventInput,
+        candidate: Option<CandidateOverride>,
+        options: TraceOptions,
+    ) -> PyResult<Self> {
+        let inner = py
+            .detach(|| match candidate {
+                Some(candidate) => solve_with_override_ref(event.as_ref(), candidate, options),
+                None => solve_traced_ref(event.as_ref(), options),
+            })
+            .map_err(rjr_err_to_py)?;
+        Ok(Self { inner, options })
     }
 
+    /// Solves the traced event again for a forced candidate.
     fn re_solve_with_override(
         &self,
         py: Python<'_>,
-        cand: CandidateOverride,
+        candidate: CandidateOverride,
         include_inner_trials: Option<bool>,
-    ) -> PyResult<PyEventTrace> {
-        let p0 = &self.inner.phase0_inputs;
-        let jets: Vec<FourVector> = p0.jets.iter().map(|j| j.raw).collect();
-        let btags: Vec<bool> = p0.jets.iter().map(|j| j.is_btag).collect();
-        let leps: Vec<FourVector> = p0.leptons.iter().map(|l| l.raw).collect();
-        let met = p0.met;
-        let opts = TraceOptions::new()
-            .with_inner_trials(include_inner_trials.unwrap_or(self.options.include_inner_trials))
-            .with_max_outer_candidates(self.options.max_outer_candidates)
-            .with_max_trials(self.options.max_trials);
-        let trace = py
-            .detach(|| {
-                let input = EventInputRef::with_btags(&jets, &btags, &leps, met);
-                solve_with_override_ref(input, cand, opts)
-            })
-            .map_err(rjr_err_to_py)?;
-        Ok(PyEventTrace {
-            inner: trace,
-            options: opts,
-        })
+    ) -> PyResult<Self> {
+        let inputs = &self.inner.phase0_inputs;
+        let event = EventInput {
+            jets: inputs.jets.iter().map(|jet| jet.raw).collect(),
+            jet_is_btag: inputs.jets.iter().map(|jet| jet.is_btag).collect(),
+            leptons: inputs.leptons.iter().map(|lepton| lepton.raw).collect(),
+            met: inputs.met,
+        };
+        let options = self
+            .options
+            .with_inner_trials(include_inner_trials.unwrap_or(self.options.include_inner_trials));
+        Self::solve(py, &event, Some(candidate), options)
+    }
+
+    fn resolve_node_id(&self, obj: &Bound<'_, PyAny>, arg_name: &str) -> PyResult<usize> {
+        let tree = &self.inner.phase3_frame_tree;
+        match obj.extract::<NameOrId>() {
+            Ok(NameOrId::Name(name)) => tree.node_by_name(&name).map(|n| n.id).ok_or_else(|| {
+                unknown_id_err(format!("{arg_name}: unknown frame node name {name:?}"))
+            }),
+            Ok(NameOrId::Id(id)) if id < tree.nodes.len() => Ok(id),
+            Ok(NameOrId::Id(id)) => Err(unknown_id_err(format!(
+                "{arg_name}: frame node id {id} out of range (count={})",
+                tree.nodes.len()
+            ))),
+            Err(_) => Err(PyTypeError::new_err(format!(
+                "{arg_name}: expected int node ID or str node name"
+            ))),
+        }
     }
 }
 
@@ -717,8 +187,7 @@ impl PyEventTrace {
     }
 
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let s = self.inner.to_json_string().map_err(rjr_err_to_py)?;
-        json_str_to_py(py, &s)
+        json_str_to_py(py, &self.to_json(false)?)
     }
 
     fn four_vector_in(
@@ -745,49 +214,36 @@ impl PyEventTrace {
     }
 
     fn winner_candidate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let cand = self
-            .inner
-            .phase1_search
+        let search = &self.inner.phase1_search;
+        let winner = search
             .candidate_by_rank(0)
-            .or_else(|| {
-                self.inner
-                    .phase1_search
-                    .candidates
-                    .iter()
-                    .find(|c| c.is_winner)
-            })
-            .or_else(|| self.inner.phase1_search.candidates.first())
+            .or_else(|| search.candidates.iter().find(|c| c.is_winner))
+            .or_else(|| search.candidates.first())
             .ok_or_else(|| rjr_value_err("EventTrace has no recorded candidates"))?;
-        let s = serde_json::to_string(cand)
-            .map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))?;
-        json_str_to_py(py, &s)
+        json_str_to_py(py, &serde_json::to_string(winner).map_err(json_error)?)
     }
 
     fn candidate_by_rank(&self, py: Python<'_>, rank: usize) -> PyResult<Option<Py<PyAny>>> {
-        let Some(cand) = self.inner.phase1_search.candidate_by_rank(rank) else {
-            return Ok(None);
-        };
-        let s = serde_json::to_string(cand)
-            .map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))?;
-        Ok(Some(json_str_to_py(py, &s)?))
+        self.inner
+            .phase1_search
+            .candidate_by_rank(rank)
+            .map(|c| json_str_to_py(py, &serde_json::to_string(c).map_err(json_error)?))
+            .transpose()
     }
 
     fn candidates(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let s = serde_json::to_string(&self.inner.phase1_search.candidates)
-            .map_err(|e| rjr_value_err(format!("JSON serialization failed: {e}")))?;
-        json_str_to_py(py, &s)
+        let candidates = &self.inner.phase1_search.candidates;
+        json_str_to_py(py, &serde_json::to_string(candidates).map_err(json_error)?)
     }
 
     fn observables(&self) -> PyJetsLepsIsrEvent {
-        PyJetsLepsIsrEvent {
-            inner: self.inner.phase4_observables.output.clone(),
-        }
+        self.inner.phase4_observables.output.clone().into()
     }
 
     fn edge_boost(&self, node_id_or_name: &Bound<'_, PyAny>) -> PyResult<(PyVec3, f64)> {
         let node_id = self.resolve_node_id(node_id_or_name, "node_id_or_name")?;
         let node = &self.inner.phase3_frame_tree.nodes[node_id];
-        Ok((PyVec3::from(node.boost_from_parent), node.gamma_from_parent))
+        Ok((node.boost_from_parent.into(), node.gamma_from_parent))
     }
 
     #[pyo3(signature = (rank, *, include_inner_trials = None))]
@@ -863,11 +319,6 @@ impl PyEventTrace {
         let out = &self.inner.phase4_observables.output;
 
         let n_bjet = p0.jets.iter().filter(|j| j.is_btag).count();
-        let branch = match p2.split_branch {
-            SplitBranch::BranchA => "BranchA",
-            SplitBranch::BranchB => "BranchB",
-            SplitBranch::BranchC => "BranchC",
-        };
         let status = if p1.is_overridden {
             " [OVERRIDDEN]"
         } else {
@@ -920,7 +371,9 @@ impl PyEventTrace {
         let _ = writeln!(
             s,
             "  Phase 2 (InvSplit): branch={}, M_I={:.3} GeV, y_V={:+.4}",
-            branch, p2.m_i, p2.y_v
+            self.split_branch(),
+            p2.m_i,
+            p2.y_v
         );
         let _ = writeln!(
             s,
@@ -1006,19 +459,10 @@ impl PyJetsLepsIsrSolver {
         cartesian: bool,
         jet_is_btag: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyJetsLepsIsrEvent> {
-        let jet_vecs = extract_four_vectors(jets, cartesian, "jets")?;
-        let lep_vecs = extract_four_vectors(leptons, cartesian, "leptons")?;
-        let met_vec = extract_met(met, cartesian, "met")?;
-        let btags = extract_btag_flags(jet_is_btag, jet_vecs.len())?;
-
-        let solver = &mut self.inner;
-        let out = py
-            .detach(|| {
-                let input = EventInputRef::with_btags(&jet_vecs, &btags, &lep_vecs, met_vec);
-                solver.solve_ref(input)
-            })
-            .map_err(rjr_err_to_py)?;
-        Ok(PyJetsLepsIsrEvent { inner: out })
+        let event = extract_event(jets, leptons, met, cartesian, jet_is_btag)?;
+        py.detach(|| self.inner.solve_ref(event.as_ref()))
+            .map(PyJetsLepsIsrEvent::from)
+            .map_err(rjr_err_to_py)
     }
 
     fn __repr__(&self) -> String {
@@ -1067,18 +511,10 @@ impl PyLepsIsrSolver {
         met: &Bound<'_, PyAny>,
         cartesian: bool,
     ) -> PyResult<PyLepsIsrEvent> {
-        let jet_vecs = extract_four_vectors(jets, cartesian, "jets")?;
-        let lep_vecs = extract_four_vectors(leptons, cartesian, "leptons")?;
-        let met_vec = extract_met(met, cartesian, "met")?;
-
-        let solver = &mut self.inner;
-        let out = py
-            .detach(|| {
-                let input = EventInputRef::new(&jet_vecs, &lep_vecs, met_vec);
-                solver.solve_ref(input)
-            })
-            .map_err(rjr_err_to_py)?;
-        Ok(PyLepsIsrEvent { inner: out })
+        let event = extract_event(jets, leptons, met, cartesian, None)?;
+        py.detach(|| self.inner.solve_ref(event.as_ref()))
+            .map(PyLepsIsrEvent::from)
+            .map_err(rjr_err_to_py)
     }
 
     fn __repr__(&self) -> String {
@@ -1097,21 +533,7 @@ pub fn jets_leps_isr_event(
     jet_is_btag: Option<&Bound<'_, PyAny>>,
     max_trials: Option<u128>,
 ) -> PyResult<PyJetsLepsIsrEvent> {
-    let jet_vecs = extract_four_vectors(jets, cartesian, "jets")?;
-    let lep_vecs = extract_four_vectors(leptons, cartesian, "leptons")?;
-    let met_vec = extract_met(met, cartesian, "met")?;
-    let btags = extract_btag_flags(jet_is_btag, jet_vecs.len())?;
-
-    let out = py
-        .detach(|| {
-            let input = EventInputRef::with_btags(&jet_vecs, &btags, &lep_vecs, met_vec);
-            match max_trials {
-                Some(cap) => JetsLepsIsrSolver::with_max_trials(cap).solve_ref(input),
-                None => jets_leps_isr::solve_ref(input),
-            }
-        })
-        .map_err(rjr_err_to_py)?;
-    Ok(PyJetsLepsIsrEvent { inner: out })
+    PyJetsLepsIsrSolver::new(max_trials).solve(py, jets, leptons, met, cartesian, jet_is_btag)
 }
 
 #[pyfunction]
@@ -1124,20 +546,7 @@ pub fn leps_isr_event(
     cartesian: bool,
     max_trials: Option<u128>,
 ) -> PyResult<PyLepsIsrEvent> {
-    let jet_vecs = extract_four_vectors(jets, cartesian, "jets")?;
-    let lep_vecs = extract_four_vectors(leptons, cartesian, "leptons")?;
-    let met_vec = extract_met(met, cartesian, "met")?;
-
-    let out = py
-        .detach(|| {
-            let input = EventInputRef::new(&jet_vecs, &lep_vecs, met_vec);
-            match max_trials {
-                Some(cap) => LepsIsrSolver::with_max_trials(cap).solve_ref(input),
-                None => leps_isr::solve_ref(input),
-            }
-        })
-        .map_err(rjr_err_to_py)?;
-    Ok(PyLepsIsrEvent { inner: out })
+    PyLepsIsrSolver::new(max_trials).solve(py, jets, leptons, met, cartesian)
 }
 
 #[pyfunction]
@@ -1164,25 +573,12 @@ pub fn trace_jets_leps_isr(
     max_outer_candidates: Option<usize>,
     max_trials: Option<u128>,
 ) -> PyResult<PyEventTrace> {
-    let jet_vecs = extract_four_vectors(jets, cartesian, "jets")?;
-    let lep_vecs = extract_four_vectors(leptons, cartesian, "leptons")?;
-    let met_vec = extract_met(met, cartesian, "met")?;
-    let btags = extract_btag_flags(jet_is_btag, jet_vecs.len())?;
-
-    let opts = TraceOptions::new()
+    let event = extract_event(jets, leptons, met, cartesian, jet_is_btag)?;
+    let options = TraceOptions::new()
         .with_inner_trials(include_inner_trials)
         .with_max_outer_candidates(max_outer_candidates)
         .with_max_trials(max_trials);
-    let trace = py
-        .detach(|| {
-            let input = EventInputRef::with_btags(&jet_vecs, &btags, &lep_vecs, met_vec);
-            solve_traced_ref(input, opts)
-        })
-        .map_err(rjr_err_to_py)?;
-    Ok(PyEventTrace {
-        inner: trace,
-        options: opts,
-    })
+    PyEventTrace::solve(py, &event, None, options)
 }
 
 #[pyfunction]
@@ -1215,30 +611,17 @@ pub fn override_jets_leps_isr(
     max_outer_candidates: Option<usize>,
     max_trials: Option<u128>,
 ) -> PyResult<PyEventTrace> {
-    let jet_vecs = extract_four_vectors(jets, cartesian, "jets")?;
-    let lep_vecs = extract_four_vectors(leptons, cartesian, "leptons")?;
-    let met_vec = extract_met(met, cartesian, "met")?;
-    let btags = extract_btag_flags(jet_is_btag, jet_vecs.len())?;
-
-    let cand = CandidateOverride {
+    let event = extract_event(jets, leptons, met, cartesian, jet_is_btag)?;
+    let candidate = CandidateOverride {
         isr_mask,
         lep_mask,
         sjet_mask,
     };
-    let opts = TraceOptions::new()
+    let options = TraceOptions::new()
         .with_inner_trials(include_inner_trials)
         .with_max_outer_candidates(max_outer_candidates)
         .with_max_trials(max_trials);
-    let trace = py
-        .detach(|| {
-            let input = EventInputRef::with_btags(&jet_vecs, &btags, &lep_vecs, met_vec);
-            solve_with_override_ref(input, cand, opts)
-        })
-        .map_err(rjr_err_to_py)?;
-    Ok(PyEventTrace {
-        inner: trace,
-        options: opts,
-    })
+    PyEventTrace::solve(py, &event, Some(candidate), options)
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

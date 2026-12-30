@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use crate::convert::{
     extract_charge, extract_four_vector, extract_four_vectors, extract_met, extract_offsets,
     extract_vec3_cartesian, is_mapping, iter_mapping_items, json_str_to_py, rjr_err_to_py,
-    rjr_value_err, unknown_id_err, FloatInput, FloatSlice, Offsets, PyCharge, PyFourVector, PyVec3,
+    rjr_value_err, unknown_id_err, FloatInput, FloatSlice, PyCharge, PyFourVector, PyVec3, Slice1,
 };
 use crate::topologies::{
     PyDiTopDileptonicHandles, PyDiTopSemileptonicHandles, PyGluinoPairHandles,
@@ -2606,7 +2606,7 @@ struct VisColSlice<'a> {
 
 struct CombColInput<'py> {
     gid: GroupId,
-    off: Offsets<'py>,
+    off: Slice1<'py, usize>,
     c0: FloatInput<'py>,
     c1: FloatInput<'py>,
     c2: FloatInput<'py>,
@@ -3038,7 +3038,7 @@ impl PyLabTree {
 
     fn extract_overrides(&self, overrides: &Bound<'_, PyAny>) -> PyResult<Vec<JigsawOverride>> {
         let mut out = Vec::new();
-        if is_mapping(overrides)? {
+        if is_mapping(overrides) {
             for (k, v) in iter_mapping_items(overrides, "overrides")? {
                 let jid = self.resolve_jigsaw(&k, "overrides key")?;
                 let code = v.extract::<usize>()?;
@@ -3192,7 +3192,7 @@ impl PyLabTree {
         observables: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<(String, BatchObs)>> {
         let mut out = Vec::new();
-        if is_mapping(observables)? {
+        if is_mapping(observables) {
             for (k, v) in iter_mapping_items(observables, "observables")? {
                 let col_name = k
                     .extract::<String>()
@@ -4056,7 +4056,7 @@ impl PyLabTree {
 
         // Columnar Mapping input: delegate container unwrapping to hep_rjr Python helper,
         // then run GIL-free Rayon evaluation directly over zero-copy NumPy buffers.
-        if is_mapping(events)? {
+        if is_mapping(events) {
             let pkg = py.import("hep_rjr")?;
             let helper = pkg.getattr("_extract_lab_tree_columnar")?;
             let topo = self.topology(py)?;
@@ -4115,10 +4115,10 @@ impl PyLabTree {
                 let c1 = FloatInput::extract(&a1, "combinatoric.c1")?;
                 let c2 = FloatInput::extract(&a2, "combinatoric.c2")?;
                 let c3 = FloatInput::extract(&a3, "combinatoric.c3")?;
-                if off.events() != n_events {
+                if off.len() - 1 != n_events {
                     return Err(rjr_value_err(format!(
                         "combinatoric group {gid_u} event count ({}) does not match n_events ({n_events})",
-                        off.events()
+                        off.len() - 1
                     )));
                 }
                 let n_vals = c0.len();
@@ -4216,7 +4216,7 @@ impl PyLabTree {
             let item = item?;
             if let Ok(py_ev) = item.extract::<PyRef<'_, PyEventData>>() {
                 ev_list.push(py_ev.resolve_for_tree(&self.inner)?);
-            } else if is_mapping(&item)? {
+            } else if is_mapping(&item) {
                 ev_list.push(self.build_event_from_mapping(&item, cartesian)?);
             } else {
                 return Err(PyTypeError::new_err(

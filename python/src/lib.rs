@@ -10,6 +10,7 @@ mod batch;
 mod convert;
 mod engine;
 mod gen;
+mod outputs;
 mod single;
 mod topologies;
 
