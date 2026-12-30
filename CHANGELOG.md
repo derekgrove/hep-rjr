@@ -4,7 +4,12 @@ All notable changes to `hep-rjr` (both the Rust crate and the Python package) ar
 
 ## [Unreleased]
 
-Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagnostics`. The public API is unchanged, and results on finite input are bit-identical to 0.3.0.
+## [0.4.0] - 2026-12-29
+
+### Added
+- **`t = 0` (`JetsLeps_ISR`) S-frame energy observables & Python Cartesian collection flags:** Exposed `e_lep_lab`, `e_had_lab`, `e_l`, `e_j`, `e_l_boost_t`, and `e_j_boost_t` on `JetsLepsIsrOutput`, `JetsLepsIsrColumns`, and Python `jets_leps_isr`, plus `cartesian=True` / `cartesian_met=True` flags on Python ISR runners.
+
+Internal simplification of the Rust core, the Python bindings and `hep_rjr.diagnostics`. Results on finite input are bit-identical to 0.3.0.
 
 ### Changed
 - **Faster ISR solvers:** `jets_leps_isr` scans each hemisphere assignment and its mirror image once instead of twice (1.2x to 2.5x faster, growing with multiplicity). The parallel columnar runners solve runs of rows per task (about 1.9x faster).

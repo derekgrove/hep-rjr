@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-latest]
         toolchain: ["1.88", "stable"]
     runs-on: ${{ matrix.os }}
     steps:
