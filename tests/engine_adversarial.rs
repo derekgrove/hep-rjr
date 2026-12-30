@@ -1473,7 +1473,11 @@ fn queries_of_unknown_generator_frames_are_errors() {
 
 #[cfg(feature = "serde")]
 mod json {
-    use super::{EventData, FourVector, LabTree, Vec3};
+    use super::{
+        fingerprint, isr_event, leps_event, EventData, FourVector, LabTree, SolvedTree, Vec3,
+        FRAME_QUERIES, PAIR_QUERIES,
+    };
+    use hep_rjr::engine::TreeSpec;
     use serde_json::{json, Value};
 
     /// Every node of `value`, as the path of keys and indices leading to it.
@@ -1681,5 +1685,96 @@ mod json {
         let split_j = edited.jigsaw(h.comb_split_j).unwrap();
         assert_eq!(split_j.required_tags_for_child(), [0, 0]);
         assert_eq!(edited.execution_order(), tree.execution_order());
+    }
+
+    /// Calls `check` with the text of every version of `valid` that has one damaged node.
+    fn for_each_damage(valid: &Value, mut check: impl FnMut(&str, &[Value])) {
+        for path in paths(valid) {
+            for mutation in mutations(node(&mut valid.clone(), &path)) {
+                let mut damaged = valid.clone();
+                *node(&mut damaged, &path) = mutation;
+                check(&damaged.to_string(), &path);
+            }
+        }
+    }
+
+    /// A damaged specification is an error or describes a tree, which then has the
+    /// same specification again and can be solved.
+    #[test]
+    fn damaged_tree_specs_are_rejected_or_describe_a_tree() {
+        let (tree, h) = LabTree::leps_isr();
+        let event = leps_event(&h);
+        let spec = tree.to_spec().unwrap().to_json_string().unwrap();
+        let (mut accepted, mut rejected) = (0, 0);
+        for_each_damage(&serde_json::from_str(&spec).unwrap(), |damaged, path| {
+            let built = TreeSpec::from_json_str(damaged).and_then(|spec| spec.build());
+            let Ok(built) = built else {
+                rejected += 1;
+                return;
+            };
+            accepted += 1;
+            let described = built.to_spec().unwrap();
+            let again = described.build().unwrap().to_spec().unwrap();
+            assert_eq!(again, described, "{path:?}");
+            let _ = built.analyze(&event);
+        });
+        assert!(accepted > 50 && rejected > 300, "{accepted}, {rejected}");
+    }
+
+    #[test]
+    fn truncated_json_is_an_error() {
+        let (tree, h) = LabTree::jets_leps_isr();
+        let solved = tree.analyze(&isr_event(&h, |p| p)).unwrap();
+        let tree_json = tree.to_json_string().unwrap();
+        let spec_json = tree.to_spec().unwrap().to_json_string().unwrap();
+        for end in (0..tree_json.len()).step_by(211) {
+            assert!(LabTree::from_json_str(&tree_json[..end]).is_err());
+        }
+        for end in (0..spec_json.len()).step_by(53) {
+            assert!(TreeSpec::from_json_str(&spec_json[..end]).is_err());
+        }
+
+        // Complete, all of them give back what was written.
+        let loaded = LabTree::from_json_str(&tree_json).unwrap();
+        let again = loaded.analyze(&isr_event(&h, |p| p)).unwrap();
+        assert_eq!(fingerprint(&again), fingerprint(&solved));
+        let respecified = TreeSpec::from_json_str(&spec_json)
+            .unwrap()
+            .build()
+            .unwrap();
+        let again = respecified.analyze(&isr_event(&h, |p| p)).unwrap();
+        assert_eq!(again.frames().len(), solved.frames().len());
+        for frame in solved.frames() {
+            let p = again.four_vector(respecified.frame_by_name(&frame.name).unwrap_or(frame.id));
+            assert_eq!(p.unwrap(), solved.four_vector(frame.id).unwrap());
+        }
+    }
+
+    /// A solved event is stored as plain data without validation. Queries of a
+    /// damaged one may fail or give nonsense, but they end and do not panic.
+    #[test]
+    fn queries_of_a_damaged_solved_event_do_not_panic() {
+        let (tree, h) = LabTree::leps_isr();
+        let solved = tree.analyze(&leps_event(&h)).unwrap();
+        let valid = serde_json::to_value(&solved).unwrap();
+        let mut loaded = 0;
+        for_each_damage(&valid, |damaged, _| {
+            let Ok(solved) = serde_json::from_str::<SolvedTree>(damaged) else {
+                return;
+            };
+            loaded += 1;
+            for i in 0..=solved.frames().len() {
+                let frame = super::FrameId(i);
+                for query in FRAME_QUERIES {
+                    let _ = query(&solved, frame);
+                }
+                for query in PAIR_QUERIES {
+                    let _ = query(&solved, frame, h.la);
+                    let _ = query(&solved, h.x2b, frame);
+                }
+                let _ = solved.assembled_element_frame(frame, h.comb_l, 1);
+            }
+        });
+        assert!(loaded > 500, "{loaded}");
     }
 }
