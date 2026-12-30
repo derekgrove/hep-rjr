@@ -14,12 +14,14 @@
 //!   [`crate::engine::EventData`] for truth-vs-reconstruction resolution and
 //!   combinatoric efficiency studies.
 
+mod event;
+mod generate;
+mod mapping;
 mod phase_space;
 mod rng;
 mod tree;
 
+pub use event::GeneratedEvent;
+pub use mapping::{CombinatoricTruthAssignment, EventMapping, MappedEvent};
 pub use rng::{MomentumSpec, SeededRng};
-pub use tree::{
-    CombinatoricTruthAssignment, EventMapping, GenFrameId, GenFrameInfo, GenFrameKind, GenTree,
-    GenTreeBuilder, GeneratedEvent, MappedEvent,
-};
+pub use tree::{GenFrameId, GenFrameInfo, GenFrameKind, GenTree, GenTreeBuilder};
