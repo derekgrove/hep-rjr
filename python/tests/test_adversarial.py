@@ -932,6 +932,53 @@ class TestLabTreeBatch(AdversarialTestCase):
             self.assertEqual([len(column) for column in result.values()], [0, 0, 0, 0])
 
 
+class TestEngineWorkspace(unittest.TestCase):
+    EVENT = {
+        "visible": {"Va": (50.0, 0.3, 0.1, 5.0), "Vb": (40.0, -0.5, 2.5, 5.0)},
+        "invisible_met": {"INV": (60.0, 1.0)},
+    }
+
+    def test_a_workspace_in_use_raises_a_catchable_error(self):
+        errors = []
+
+        def split_in_half(context):
+            # The outer analyze_with call still holds the workspace here.
+            try:
+                tree.analyze_with(workspace, **self.EVENT)
+            except Exception as error:
+                errors.append(error)
+            half = 0.5 * context.parent()
+            return [half, half]
+
+        builder = hep_rjr.TreeBuilder("LAB")
+        parent = builder.add_decay_frame("X", builder.lab_frame)
+        group = builder.add_invisible_group("INV")
+        for side in "ab":
+            decay = builder.add_decay_frame(f"X{side}", parent)
+            builder.add_visible_frame(f"V{side}", decay)
+            builder.add_frame_to_group(group, builder.add_invisible_frame(f"I{side}", decay))
+        builder.add_set_mass_inv_jigsaw("MASS", group)
+        rapidity = builder.add_set_rapidity_inv_jigsaw("RAPIDITY", group)
+        builder.add_inv_visible_frame(rapidity, parent, 0)
+        split = builder.add_invisible_jigsaw("HALF", group, 2, 2, split_in_half)
+        for slot, side in enumerate("ab"):
+            builder.add_inv_visible_frame(split, f"V{side}", slot)
+            builder.add_inv_invisible_frame(split, f"I{side}", slot)
+        tree = builder.build()
+        workspace = tree.new_workspace()
+        solved = tree.analyze_with(workspace, **self.EVENT)
+        self.assertGreater(len(errors), 0)
+        for error in errors:
+            self.assertIsInstance(error, RuntimeError)
+        # The workspace stays usable.
+        again = tree.analyze_with(workspace, **self.EVENT)
+        self.assertEqual(again.mass("X"), solved.mass("X"))
+
+    def test_workspaces_come_from_a_tree(self):
+        with self.assertRaisesRegex(TypeError, "cannot create"):
+            hep_rjr.EngineWorkspace()
+
+
 class TestPickling(AdversarialTestCase):
     def test_lab_tree(self):
         event = ({"ISR": (80.0, 0.1, 0.2, 5.0)}, {"COMB_L": [(30.0, 0.1, 1.2, 0.1), (25.0, 0.4, -2.0, 0.1)]})

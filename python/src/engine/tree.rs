@@ -717,7 +717,7 @@ impl PyLabTree {
             combinatoric_tags,
         };
         let event = self.extract_event(args, event, cartesian)?;
-        let mut workspace = workspace.borrow_mut();
+        let mut workspace = workspace.try_borrow_mut()?;
         let workspace = &mut workspace.inner;
         let solved = py.detach(|| self.inner.analyze_with(workspace, &event));
         Ok(self.solved(solved.map_err(rjr_err_to_py)?))
