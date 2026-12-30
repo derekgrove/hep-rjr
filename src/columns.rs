@@ -21,6 +21,8 @@
 //! via the `*_lenient` / `*_with_policy` runners using
 //! [`BatchErrorPolicy::MarkInvalid`].
 
+use core::ops::Range;
+
 use hep_columns::vectors::{Momentum, Particles, Transverse};
 use hep_columns::{Float, Jagged, JaggedSlice};
 #[cfg(feature = "rayon")]
@@ -103,1057 +105,646 @@ pub enum BatchErrorPolicy {
 // Columnar output containers
 // ---------------------------------------------------------------------------
 
-/// Columnar output table for a batch of `JetsLeps_ISR` events.
-///
-/// Every flat vector has length `self.len()`, and every [`Jagged<i32>`] index
-/// column has `self.len()` events (`offsets.len() == self.len() + 1`).
-///
-/// Rows with `valid[i] == false` (for example `Njet == 0` events, empty-`S`
-/// events where all jets are assigned to `ISR` with `Nlep == 0`, events
-/// excluded by a caller-supplied mask, or failing events under
-/// [`BatchErrorPolicy::MarkInvalid`]) carry `f64::NAN` in float columns,
-/// `false` in boolean columns, `0` in count columns, and empty slices in
-/// jagged index columns.
-///
-/// [`PartialEq`] and [`Eq`] compare every floating-point column bit-for-bit via
-/// [`f64::to_bits`] (and all non-float columns by `==`), so two bitwise-identical
-/// tables containing `NaN` in invalid rows compare equal.
-#[derive(Debug, Clone, Default)]
-pub struct JetsLepsIsrColumns {
-    /// `true` if event `i` was reconstructed; `false` if skipped or marked invalid.
-    pub valid: Vec<bool>,
+/// One output column: how it stores an observable of the row output and an invalid row.
+trait Column {
+    type Observable;
 
-    // ---- Primary kinematics ----
-    /// Transverse momentum of `S` in `CM` (`PTISR`).
-    pub pt_isr: Vec<f64>,
-    /// ISR recoil ratio (`RISR`).
-    pub r_isr: Vec<f64>,
-    /// Perpendicular-boosted parent mass estimator (`Mperp`).
-    pub m_perp: Vec<f64>,
-    /// Inverse Lorentz-boost estimator (`gammaT`).
-    pub gamma_t: Vec<f64>,
-    /// Lab transverse momentum of `CM` (`PTCM`).
-    pub pt_cm: Vec<f64>,
-    /// Lab longitudinal momentum of `CM` (`PzCM`).
-    pub pz_cm: Vec<f64>,
-    /// Azimuthal angle in `CM` between `CM` boost and visible children (`dphiCMI`).
-    pub dphi_cm_i: Vec<f64>,
-    /// Azimuthal separation between visible `S` leaves and `MET` (`dphiMET_V`).
-    pub dphi_met_v: Vec<f64>,
-    /// Lab leptonic energy fraction $E_{\text{lep}} / (E_{\text{lep}} + E_{\text{jet},S})$ (`lephad_E_ratio`).
-    pub lephad_e_ratio: Vec<f64>,
-    /// Lab total lepton energy $\sum_\ell E_\ell^{\text{lab}}$ (`E_lep_lab`).
-    pub e_lep_lab: Vec<f64>,
-    /// Lab total `S`-system jet energy $\sum_{j \in S} E_j^{\text{lab}}$ (`E_had_lab`).
-    pub e_had_lab: Vec<f64>,
-    /// Total lepton energy in the `S` rest frame `(La + Lb)_S.E` (`EL`).
-    pub e_l: Vec<f64>,
-    /// Total `S`-jet energy in the `S` rest frame `(Ja + Jb)_S.E` (`EJ`).
-    pub e_j: Vec<f64>,
-    /// Total lepton energy in the parallel-boost-removed `S` frame (`EL_BoostT`).
-    pub e_l_boost_t: Vec<f64>,
-    /// Total `S`-jet energy in the parallel-boost-removed `S` frame (`EJ_BoostT`).
-    pub e_j_boost_t: Vec<f64>,
-
-    // ---- Extended t = 0 kinematics ----
-    /// Invariant mass of `S` (`MS`).
-    pub m_s: Vec<f64>,
-    /// Reconstructed mass of relabeled hemisphere parent `X2a` (`MX2a`).
-    pub m_x2a: Vec<f64>,
-    /// Reconstructed mass of relabeled hemisphere parent `X2b` (`MX2b`).
-    pub m_x2b: Vec<f64>,
-    /// Invariant mass of visible leaves in relabeled hemisphere `a` (`MVa`).
-    pub m_va: Vec<f64>,
-    /// Invariant mass of visible leaves in relabeled hemisphere `b` (`MVb`).
-    pub m_vb: Vec<f64>,
-    /// Mass of relabeled jet frame `Ja` (`MJa`).
-    pub m_ja: Vec<f64>,
-    /// Mass of relabeled jet frame `Jb` (`MJb`).
-    pub m_jb: Vec<f64>,
-    /// Mass of relabeled lepton frame `La` (`MLa`).
-    pub m_la: Vec<f64>,
-    /// Mass of relabeled lepton frame `Lb` (`MLb`).
-    pub m_lb: Vec<f64>,
-    /// Mass of `ISR` frame (`MISR`).
-    pub m_isr: Vec<f64>,
-    /// 3-momentum magnitude of `S` in `CM` (`PISR`).
-    pub p_isr: Vec<f64>,
-    /// Momentum magnitude of `S` in `CM` (`PS`).
-    pub p_s: Vec<f64>,
-    /// Cosine decay angle of `CM` (`cosCM`).
-    pub cos_cm: Vec<f64>,
-    /// Cosine decay angle of `S` (`cosS`).
-    pub cos_s: Vec<f64>,
-    /// Transverse decay angle of `CM` (`dphiCM`).
-    pub dphi_cm: Vec<f64>,
-    /// Transverse decay angle of `S` (`dphiS`).
-    pub dphi_s: Vec<f64>,
-    /// Azimuthal angle between `S` boost and `S` visible children (`dphiSI`).
-    pub dphi_si: Vec<f64>,
-
-    // ---- Boolean flags ----
-    /// `true` if `Njet_S == 0` or the leading `S`-side jet has `pT < 45 GeV` (`leadSjet_Pt45`).
-    pub lead_sjet_pt45: Vec<bool>,
-    /// `true` if raw side `b` had strictly larger visible mass than raw side `a` (`BSideIsA`).
-    pub b_side_is_a: Vec<bool>,
-
-    // ---- Object multiplicities ----
-    /// Number of jets assigned to `ISR` (`Njet_ISR`).
-    pub n_jet_isr: Vec<u32>,
-    /// Number of jets assigned to `S` (`Njet_S`).
-    pub n_jet_s: Vec<u32>,
-    /// Number of jets assigned to relabeled hemisphere `a` (`Njet_a`).
-    pub n_jet_a: Vec<u32>,
-    /// Number of jets assigned to relabeled hemisphere `b` (`Njet_b`).
-    pub n_jet_b: Vec<u32>,
-    /// Number of medium b-tagged jets assigned to `ISR` (`Nbjet_ISR`).
-    pub n_bjet_isr: Vec<u32>,
-    /// Number of medium b-tagged jets assigned to `S` (`Nbjet_S`).
-    pub n_bjet_s: Vec<u32>,
-    /// Number of medium b-tagged jets assigned to relabeled hemisphere `a` (`Nbjet_a`).
-    pub n_bjet_a: Vec<u32>,
-    /// Number of medium b-tagged jets assigned to relabeled hemisphere `b` (`Nbjet_b`).
-    pub n_bjet_b: Vec<u32>,
-    /// Number of leptons assigned to `S` (`Nlep_S`).
-    pub n_lep_s: Vec<u32>,
-    /// Number of leptons assigned to relabeled hemisphere `a` (`Nlep_a`).
-    pub n_lep_a: Vec<u32>,
-    /// Number of leptons assigned to relabeled hemisphere `b` (`Nlep_b`).
-    pub n_lep_b: Vec<u32>,
-
-    // ---- Jagged object index columns ----
-    /// Input jet indices assigned to `ISR` (`index_jet_ISR`).
-    pub index_jet_isr: Jagged<i32>,
-    /// Input jet indices assigned to `S` (`index_jet_S`).
-    pub index_jet_s: Jagged<i32>,
-    /// Input jet indices assigned to relabeled hemisphere `a` (`index_jet_a`).
-    pub index_jet_a: Jagged<i32>,
-    /// Input jet indices assigned to relabeled hemisphere `b` (`index_jet_b`).
-    pub index_jet_b: Jagged<i32>,
-    /// Input lepton indices assigned to `S` (`index_lep_S`).
-    pub index_lep_s: Jagged<i32>,
-    /// Input lepton indices assigned to relabeled hemisphere `a` (`index_lep_a`).
-    pub index_lep_a: Jagged<i32>,
-    /// Input lepton indices assigned to relabeled hemisphere `b` (`index_lep_b`).
-    pub index_lep_b: Jagged<i32>,
+    fn with_capacity(events: usize) -> Self;
+    fn push_value(&mut self, value: &Self::Observable);
+    fn push_missing(&mut self);
+    #[cfg(feature = "rayon")]
+    fn append(&mut self, other: Self);
+    /// Equality that compares floating-point values bit for bit.
+    fn bits_eq(&self, other: &Self) -> bool;
 }
 
-impl JetsLepsIsrColumns {
-    /// Allocates an empty table pre-sized for `capacity` events.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        let mut out = Self {
-            valid: Vec::with_capacity(capacity),
-            pt_isr: Vec::with_capacity(capacity),
-            r_isr: Vec::with_capacity(capacity),
-            m_perp: Vec::with_capacity(capacity),
-            gamma_t: Vec::with_capacity(capacity),
-            pt_cm: Vec::with_capacity(capacity),
-            pz_cm: Vec::with_capacity(capacity),
-            dphi_cm_i: Vec::with_capacity(capacity),
-            dphi_met_v: Vec::with_capacity(capacity),
-            lephad_e_ratio: Vec::with_capacity(capacity),
-            e_lep_lab: Vec::with_capacity(capacity),
-            e_had_lab: Vec::with_capacity(capacity),
-            e_l: Vec::with_capacity(capacity),
-            e_j: Vec::with_capacity(capacity),
-            e_l_boost_t: Vec::with_capacity(capacity),
-            e_j_boost_t: Vec::with_capacity(capacity),
-            m_s: Vec::with_capacity(capacity),
-            m_x2a: Vec::with_capacity(capacity),
-            m_x2b: Vec::with_capacity(capacity),
-            m_va: Vec::with_capacity(capacity),
-            m_vb: Vec::with_capacity(capacity),
-            m_ja: Vec::with_capacity(capacity),
-            m_jb: Vec::with_capacity(capacity),
-            m_la: Vec::with_capacity(capacity),
-            m_lb: Vec::with_capacity(capacity),
-            m_isr: Vec::with_capacity(capacity),
-            p_isr: Vec::with_capacity(capacity),
-            p_s: Vec::with_capacity(capacity),
-            cos_cm: Vec::with_capacity(capacity),
-            cos_s: Vec::with_capacity(capacity),
-            dphi_cm: Vec::with_capacity(capacity),
-            dphi_s: Vec::with_capacity(capacity),
-            dphi_si: Vec::with_capacity(capacity),
-            lead_sjet_pt45: Vec::with_capacity(capacity),
-            b_side_is_a: Vec::with_capacity(capacity),
-            n_jet_isr: Vec::with_capacity(capacity),
-            n_jet_s: Vec::with_capacity(capacity),
-            n_jet_a: Vec::with_capacity(capacity),
-            n_jet_b: Vec::with_capacity(capacity),
-            n_bjet_isr: Vec::with_capacity(capacity),
-            n_bjet_s: Vec::with_capacity(capacity),
-            n_bjet_a: Vec::with_capacity(capacity),
-            n_bjet_b: Vec::with_capacity(capacity),
-            n_lep_s: Vec::with_capacity(capacity),
-            n_lep_a: Vec::with_capacity(capacity),
-            n_lep_b: Vec::with_capacity(capacity),
-            index_jet_isr: jagged_with_event_capacity(capacity),
-            index_jet_s: jagged_with_event_capacity(capacity),
-            index_jet_a: jagged_with_event_capacity(capacity),
-            index_jet_b: jagged_with_event_capacity(capacity),
-            index_lep_s: jagged_with_event_capacity(capacity),
-            index_lep_a: jagged_with_event_capacity(capacity),
-            index_lep_b: jagged_with_event_capacity(capacity),
-        };
-        // Ensure zero-event invariant offsets == [0] holds from construction.
-        debug_assert_eq!(out.index_jet_isr.offsets.len(), 1);
-        let _ = &mut out;
-        out
-    }
+macro_rules! flat_column {
+    ($Stored:ty, $Observable:ty, $missing:expr, $to_bits:expr) => {
+        impl Column for Vec<$Stored> {
+            type Observable = $Observable;
 
-    /// Number of event rows stored in this columnar table.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.valid.len()
-    }
+            fn with_capacity(events: usize) -> Self {
+                Vec::with_capacity(events)
+            }
 
-    /// Returns `true` if the table contains zero event rows.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.valid.is_empty()
-    }
+            fn push_value(&mut self, value: &$Observable) {
+                self.push(*value as $Stored);
+            }
 
-    /// Number of event rows with `valid[i] == true`.
-    #[inline]
-    #[must_use]
-    pub fn valid_count(&self) -> usize {
-        self.valid.iter().filter(|&&v| v).count()
-    }
+            fn push_missing(&mut self) {
+                self.push($missing);
+            }
 
-    /// Transposes a slice of per-event optional [`JetsLepsIsrOutput`] results
-    /// into columnar storage.
-    #[must_use]
-    pub fn from_outputs(outputs: &[Option<JetsLepsIsrOutput>]) -> Self {
-        let mut cols = Self::with_capacity(outputs.len());
-        for opt in outputs {
-            match opt {
-                Some(out) => cols.push_valid(out),
-                None => cols.push_invalid(),
+            #[cfg(feature = "rayon")]
+            fn append(&mut self, other: Self) {
+                self.extend_from_slice(&other);
+            }
+
+            fn bits_eq(&self, other: &Self) -> bool {
+                self.iter().map($to_bits).eq(other.iter().map($to_bits))
             }
         }
-        cols
-    }
-
-    fn push_valid(&mut self, out: &JetsLepsIsrOutput) {
-        self.valid.push(true);
-        self.pt_isr.push(out.pt_isr);
-        self.r_isr.push(out.r_isr);
-        self.m_perp.push(out.m_perp);
-        self.gamma_t.push(out.gamma_t);
-        self.pt_cm.push(out.pt_cm);
-        self.pz_cm.push(out.pz_cm);
-        self.dphi_cm_i.push(out.dphi_cm_i);
-        self.dphi_met_v.push(out.dphi_met_v);
-        self.lephad_e_ratio.push(out.lephad_e_ratio);
-        self.e_lep_lab.push(out.e_lep_lab);
-        self.e_had_lab.push(out.e_had_lab);
-        self.e_l.push(out.e_l);
-        self.e_j.push(out.e_j);
-        self.e_l_boost_t.push(out.e_l_boost_t);
-        self.e_j_boost_t.push(out.e_j_boost_t);
-
-        self.m_s.push(out.m_s);
-        self.m_x2a.push(out.m_x2a);
-        self.m_x2b.push(out.m_x2b);
-        self.m_va.push(out.m_va);
-        self.m_vb.push(out.m_vb);
-        self.m_ja.push(out.m_ja);
-        self.m_jb.push(out.m_jb);
-        self.m_la.push(out.m_la);
-        self.m_lb.push(out.m_lb);
-        self.m_isr.push(out.m_isr);
-        self.p_isr.push(out.p_isr);
-        self.p_s.push(out.p_s);
-        self.cos_cm.push(out.cos_cm);
-        self.cos_s.push(out.cos_s);
-        self.dphi_cm.push(out.dphi_cm);
-        self.dphi_s.push(out.dphi_s);
-        self.dphi_si.push(out.dphi_si);
-
-        self.lead_sjet_pt45.push(out.lead_sjet_pt45);
-        self.b_side_is_a.push(out.b_side_is_a);
-
-        self.n_jet_isr.push(out.n_jet_isr as u32);
-        self.n_jet_s.push(out.n_jet_s as u32);
-        self.n_jet_a.push(out.n_jet_a as u32);
-        self.n_jet_b.push(out.n_jet_b as u32);
-        self.n_bjet_isr.push(out.n_bjet_isr as u32);
-        self.n_bjet_s.push(out.n_bjet_s as u32);
-        self.n_bjet_a.push(out.n_bjet_a as u32);
-        self.n_bjet_b.push(out.n_bjet_b as u32);
-        self.n_lep_s.push(out.n_lep_s as u32);
-        self.n_lep_a.push(out.n_lep_a as u32);
-        self.n_lep_b.push(out.n_lep_b as u32);
-
-        push_indices(&mut self.index_jet_isr, &out.index_jet_isr);
-        push_indices(&mut self.index_jet_s, &out.index_jet_s);
-        push_indices(&mut self.index_jet_a, &out.index_jet_a);
-        push_indices(&mut self.index_jet_b, &out.index_jet_b);
-        push_indices(&mut self.index_lep_s, &out.index_lep_s);
-        push_indices(&mut self.index_lep_a, &out.index_lep_a);
-        push_indices(&mut self.index_lep_b, &out.index_lep_b);
-    }
-
-    fn push_invalid(&mut self) {
-        self.valid.push(false);
-        self.pt_isr.push(f64::NAN);
-        self.r_isr.push(f64::NAN);
-        self.m_perp.push(f64::NAN);
-        self.gamma_t.push(f64::NAN);
-        self.pt_cm.push(f64::NAN);
-        self.pz_cm.push(f64::NAN);
-        self.dphi_cm_i.push(f64::NAN);
-        self.dphi_met_v.push(f64::NAN);
-        self.lephad_e_ratio.push(f64::NAN);
-        self.e_lep_lab.push(f64::NAN);
-        self.e_had_lab.push(f64::NAN);
-        self.e_l.push(f64::NAN);
-        self.e_j.push(f64::NAN);
-        self.e_l_boost_t.push(f64::NAN);
-        self.e_j_boost_t.push(f64::NAN);
-
-        self.m_s.push(f64::NAN);
-        self.m_x2a.push(f64::NAN);
-        self.m_x2b.push(f64::NAN);
-        self.m_va.push(f64::NAN);
-        self.m_vb.push(f64::NAN);
-        self.m_ja.push(f64::NAN);
-        self.m_jb.push(f64::NAN);
-        self.m_la.push(f64::NAN);
-        self.m_lb.push(f64::NAN);
-        self.m_isr.push(f64::NAN);
-        self.p_isr.push(f64::NAN);
-        self.p_s.push(f64::NAN);
-        self.cos_cm.push(f64::NAN);
-        self.cos_s.push(f64::NAN);
-        self.dphi_cm.push(f64::NAN);
-        self.dphi_s.push(f64::NAN);
-        self.dphi_si.push(f64::NAN);
-
-        self.lead_sjet_pt45.push(false);
-        self.b_side_is_a.push(false);
-
-        self.n_jet_isr.push(0);
-        self.n_jet_s.push(0);
-        self.n_jet_a.push(0);
-        self.n_jet_b.push(0);
-        self.n_bjet_isr.push(0);
-        self.n_bjet_s.push(0);
-        self.n_bjet_a.push(0);
-        self.n_bjet_b.push(0);
-        self.n_lep_s.push(0);
-        self.n_lep_a.push(0);
-        self.n_lep_b.push(0);
-
-        push_empty_indices(&mut self.index_jet_isr);
-        push_empty_indices(&mut self.index_jet_s);
-        push_empty_indices(&mut self.index_jet_a);
-        push_empty_indices(&mut self.index_jet_b);
-        push_empty_indices(&mut self.index_lep_s);
-        push_empty_indices(&mut self.index_lep_a);
-        push_empty_indices(&mut self.index_lep_b);
-    }
+    };
 }
 
-#[inline]
-fn bits_eq(a: &[f64], b: &[f64]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-}
+flat_column!(f64, f64, f64::NAN, |v| v.to_bits());
+flat_column!(bool, bool, false, |v| *v);
+flat_column!(u32, usize, 0, |v| *v);
 
-impl PartialEq for JetsLepsIsrColumns {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            valid,
-            pt_isr,
-            r_isr,
-            m_perp,
-            gamma_t,
-            pt_cm,
-            pz_cm,
-            dphi_cm_i,
-            dphi_met_v,
-            lephad_e_ratio,
-            e_lep_lab,
-            e_had_lab,
-            e_l,
-            e_j,
-            e_l_boost_t,
-            e_j_boost_t,
-            m_s,
-            m_x2a,
-            m_x2b,
-            m_va,
-            m_vb,
-            m_ja,
-            m_jb,
-            m_la,
-            m_lb,
-            m_isr,
-            p_isr,
-            p_s,
-            cos_cm,
-            cos_s,
-            dphi_cm,
-            dphi_s,
-            dphi_si,
-            lead_sjet_pt45,
-            b_side_is_a,
-            n_jet_isr,
-            n_jet_s,
-            n_jet_a,
-            n_jet_b,
-            n_bjet_isr,
-            n_bjet_s,
-            n_bjet_a,
-            n_bjet_b,
-            n_lep_s,
-            n_lep_a,
-            n_lep_b,
-            index_jet_isr,
-            index_jet_s,
-            index_jet_a,
-            index_jet_b,
-            index_lep_s,
-            index_lep_a,
-            index_lep_b,
-        } = self;
+impl Column for Jagged<i32> {
+    type Observable = Vec<usize>;
 
-        valid == &other.valid
-            && bits_eq(pt_isr, &other.pt_isr)
-            && bits_eq(r_isr, &other.r_isr)
-            && bits_eq(m_perp, &other.m_perp)
-            && bits_eq(gamma_t, &other.gamma_t)
-            && bits_eq(pt_cm, &other.pt_cm)
-            && bits_eq(pz_cm, &other.pz_cm)
-            && bits_eq(dphi_cm_i, &other.dphi_cm_i)
-            && bits_eq(dphi_met_v, &other.dphi_met_v)
-            && bits_eq(lephad_e_ratio, &other.lephad_e_ratio)
-            && bits_eq(e_lep_lab, &other.e_lep_lab)
-            && bits_eq(e_had_lab, &other.e_had_lab)
-            && bits_eq(e_l, &other.e_l)
-            && bits_eq(e_j, &other.e_j)
-            && bits_eq(e_l_boost_t, &other.e_l_boost_t)
-            && bits_eq(e_j_boost_t, &other.e_j_boost_t)
-            && bits_eq(m_s, &other.m_s)
-            && bits_eq(m_x2a, &other.m_x2a)
-            && bits_eq(m_x2b, &other.m_x2b)
-            && bits_eq(m_va, &other.m_va)
-            && bits_eq(m_vb, &other.m_vb)
-            && bits_eq(m_ja, &other.m_ja)
-            && bits_eq(m_jb, &other.m_jb)
-            && bits_eq(m_la, &other.m_la)
-            && bits_eq(m_lb, &other.m_lb)
-            && bits_eq(m_isr, &other.m_isr)
-            && bits_eq(p_isr, &other.p_isr)
-            && bits_eq(p_s, &other.p_s)
-            && bits_eq(cos_cm, &other.cos_cm)
-            && bits_eq(cos_s, &other.cos_s)
-            && bits_eq(dphi_cm, &other.dphi_cm)
-            && bits_eq(dphi_s, &other.dphi_s)
-            && bits_eq(dphi_si, &other.dphi_si)
-            && lead_sjet_pt45 == &other.lead_sjet_pt45
-            && b_side_is_a == &other.b_side_is_a
-            && n_jet_isr == &other.n_jet_isr
-            && n_jet_s == &other.n_jet_s
-            && n_jet_a == &other.n_jet_a
-            && n_jet_b == &other.n_jet_b
-            && n_bjet_isr == &other.n_bjet_isr
-            && n_bjet_s == &other.n_bjet_s
-            && n_bjet_a == &other.n_bjet_a
-            && n_bjet_b == &other.n_bjet_b
-            && n_lep_s == &other.n_lep_s
-            && n_lep_a == &other.n_lep_a
-            && n_lep_b == &other.n_lep_b
-            && index_jet_isr == &other.index_jet_isr
-            && index_jet_s == &other.index_jet_s
-            && index_jet_a == &other.index_jet_a
-            && index_jet_b == &other.index_jet_b
-            && index_lep_s == &other.index_lep_s
-            && index_lep_a == &other.index_lep_a
-            && index_lep_b == &other.index_lep_b
-    }
-}
-
-impl Eq for JetsLepsIsrColumns {}
-
-/// Columnar output table for a batch of `Leps_ISR` events.
-///
-/// Rows with `valid[i] == false` (for example `Njet == 0` or `Nlep < 2` events,
-/// masked-out events, or failing events under [`BatchErrorPolicy::MarkInvalid`])
-/// carry `f64::NAN` in float columns, `false` in `b_side_is_a`, `0` in count
-/// columns, and empty slices in `index_lep_a` / `index_lep_b`.
-///
-/// [`PartialEq`] and [`Eq`] compare every floating-point column bit-for-bit via
-/// [`f64::to_bits`] (and all non-float columns by `==`), so two bitwise-identical
-/// tables containing `NaN` in invalid rows compare equal.
-#[derive(Debug, Clone, Default)]
-pub struct LepsIsrColumns {
-    /// `true` if event `i` was reconstructed; `false` if skipped or marked invalid.
-    pub valid: Vec<bool>,
-
-    // ---- Scalar observables (*_LEP) ----
-    /// Transverse momentum of `S` in `CM` (`PTISR_LEP`).
-    pub pt_isr: Vec<f64>,
-    /// ISR recoil ratio (`RISR_LEP`).
-    pub r_isr: Vec<f64>,
-    /// Parallel-boost-removed parent mass estimator (`Mperp_LEP`).
-    pub m_perp: Vec<f64>,
-    /// Inverse Lorentz-boost estimator (`gammaT_LEP`).
-    pub gamma_t: Vec<f64>,
-    /// Lab transverse momentum of `CM` (`PTCM_LEP`).
-    pub pt_cm: Vec<f64>,
-    /// Lab longitudinal momentum of `CM` (`PzCM_LEP`).
-    pub pz_cm: Vec<f64>,
-    /// Azimuthal angle in `CM` between `CM` boost and visible children (`dphiCMI_LEP`).
-    pub dphi_cm_i: Vec<f64>,
-    /// Azimuthal separation between visible `S` leaves and `MET` (`dphiMET_V_LEP`).
-    pub dphi_met_v: Vec<f64>,
-    /// Lab invariant mass of `S` (`MS_LEP`).
-    pub m_s: Vec<f64>,
-    /// Reconstructed parent mass of relabeled hemisphere `a` (`MPa_LEP`).
-    pub m_pa: Vec<f64>,
-    /// Reconstructed parent mass of relabeled hemisphere `b` (`MPb_LEP`).
-    pub m_pb: Vec<f64>,
-    /// Reconstructed visible mass of relabeled hemisphere `a` (`MVa_LEP`).
-    pub m_va: Vec<f64>,
-    /// Reconstructed visible mass of relabeled hemisphere `b` (`MVb_LEP`).
-    pub m_vb: Vec<f64>,
-    /// Ratio `m_va / m_pa` (`MaRatio_LEP`).
-    pub m_a_ratio: Vec<f64>,
-    /// Ratio `m_vb / m_pb` (`MbRatio_LEP`).
-    pub m_b_ratio: Vec<f64>,
-    /// Visible quadratic mass $\sqrt{(M_{La}^2 + M_{Lb}^2) / 2}$ (`MQV_LEP`).
-    pub m_qv: Vec<f64>,
-    /// $2 M_{QV} / M_{S,S0}$ (`gammaV_LEP`).
-    pub gamma_v: Vec<f64>,
-    /// Massless parallel-boost-removed parent mass estimator (`Mperp0_LEP`).
-    pub m_perp0: Vec<f64>,
-    /// Massless parallel-boost-removed inverse Lorentz-boost estimator (`gammaT0_LEP`).
-    pub gamma_t0: Vec<f64>,
-
-    // ---- Flags & counts ----
-    /// `true` if raw `Lb` had strictly larger mass than raw `La` (`BSideIsA`).
-    pub b_side_is_a: Vec<bool>,
-    /// Number of leptons assigned to relabeled hemisphere `a` (`Nlep_a_LEP`).
-    pub n_lep_a: Vec<u32>,
-    /// Number of leptons assigned to relabeled hemisphere `b` (`Nlep_b_LEP`).
-    pub n_lep_b: Vec<u32>,
-
-    // ---- Jagged index lists ----
-    /// Input lepton indices assigned to relabeled hemisphere `a` (`index_lep_a_LEP`).
-    pub index_lep_a: Jagged<i32>,
-    /// Input lepton indices assigned to relabeled hemisphere `b` (`index_lep_b_LEP`).
-    pub index_lep_b: Jagged<i32>,
-}
-
-impl LepsIsrColumns {
-    /// Allocates an empty table pre-sized for `capacity` events.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            valid: Vec::with_capacity(capacity),
-            pt_isr: Vec::with_capacity(capacity),
-            r_isr: Vec::with_capacity(capacity),
-            m_perp: Vec::with_capacity(capacity),
-            gamma_t: Vec::with_capacity(capacity),
-            pt_cm: Vec::with_capacity(capacity),
-            pz_cm: Vec::with_capacity(capacity),
-            dphi_cm_i: Vec::with_capacity(capacity),
-            dphi_met_v: Vec::with_capacity(capacity),
-            m_s: Vec::with_capacity(capacity),
-            m_pa: Vec::with_capacity(capacity),
-            m_pb: Vec::with_capacity(capacity),
-            m_va: Vec::with_capacity(capacity),
-            m_vb: Vec::with_capacity(capacity),
-            m_a_ratio: Vec::with_capacity(capacity),
-            m_b_ratio: Vec::with_capacity(capacity),
-            m_qv: Vec::with_capacity(capacity),
-            gamma_v: Vec::with_capacity(capacity),
-            m_perp0: Vec::with_capacity(capacity),
-            gamma_t0: Vec::with_capacity(capacity),
-            b_side_is_a: Vec::with_capacity(capacity),
-            n_lep_a: Vec::with_capacity(capacity),
-            n_lep_b: Vec::with_capacity(capacity),
-            index_lep_a: jagged_with_event_capacity(capacity),
-            index_lep_b: jagged_with_event_capacity(capacity),
+    fn with_capacity(events: usize) -> Self {
+        let mut offsets = Vec::with_capacity(events + 1);
+        offsets.push(0);
+        Jagged {
+            offsets,
+            values: Vec::new(),
         }
     }
 
-    /// Number of event rows stored in this columnar table.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.valid.len()
+    fn push_value(&mut self, indices: &Vec<usize>) {
+        self.values
+            .extend(indices.iter().map(|&index| index as i32));
+        self.offsets.push(self.values.len());
     }
 
-    /// Returns `true` if the table contains zero event rows.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.valid.is_empty()
+    fn push_missing(&mut self) {
+        self.offsets.push(self.values.len());
     }
 
-    /// Number of event rows with `valid[i] == true`.
-    #[inline]
-    #[must_use]
-    pub fn valid_count(&self) -> usize {
-        self.valid.iter().filter(|&&v| v).count()
+    #[cfg(feature = "rayon")]
+    fn append(&mut self, other: Self) {
+        let shift = self.values.len();
+        self.values.extend_from_slice(&other.values);
+        self.offsets
+            .extend(other.offsets[1..].iter().map(|offset| offset + shift));
     }
 
-    /// Transposes a slice of per-event optional [`LepsIsrOutput`] results
-    /// into columnar storage.
-    #[must_use]
-    pub fn from_outputs(outputs: &[Option<LepsIsrOutput>]) -> Self {
-        let mut cols = Self::with_capacity(outputs.len());
-        for opt in outputs {
-            match opt {
-                Some(out) => cols.push_valid(out),
-                None => cols.push_invalid(),
+    fn bits_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+/// A columnar table filled row by row from per-event outputs.
+trait Table: Sized {
+    type Output;
+
+    fn with_rows(capacity: usize) -> Self;
+    fn push_valid(&mut self, output: &Self::Output);
+    fn push_invalid(&mut self);
+    #[cfg(feature = "rayon")]
+    fn append(&mut self, other: Self);
+}
+
+/// Declares the columnar table of a row output struct in ordinary struct syntax. Every column
+/// except `valid` is named after the output field it stores.
+macro_rules! table_of {
+    (
+        $Output:ident =>
+        $(#[$struct_meta:meta])*
+        pub struct $Columns:ident {
+            $(#[$valid_meta:meta])*
+            pub valid: Vec<bool>,
+            $($(#[$meta:meta])* pub $column:ident: $Type:ty,)*
+        }
+    ) => {
+        $(#[$struct_meta])*
+        #[derive(Debug, Clone, Default)]
+        pub struct $Columns {
+            $(#[$valid_meta])*
+            pub valid: Vec<bool>,
+            $($(#[$meta])* pub $column: $Type,)*
+        }
+
+        impl $Columns {
+            /// Allocates an empty table pre-sized for `capacity` events.
+            #[must_use]
+            pub fn with_capacity(capacity: usize) -> Self {
+                Self::with_rows(capacity)
+            }
+
+            /// Number of event rows stored in this columnar table.
+            #[inline]
+            #[must_use]
+            pub fn len(&self) -> usize {
+                self.valid.len()
+            }
+
+            /// Returns `true` if the table contains zero event rows.
+            #[inline]
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                self.valid.is_empty()
+            }
+
+            /// Number of event rows with `valid[i] == true`.
+            #[inline]
+            #[must_use]
+            pub fn valid_count(&self) -> usize {
+                self.valid.iter().filter(|&&v| v).count()
+            }
+
+            #[doc = concat!(
+                "Transposes a slice of per-event optional [`", stringify!($Output), "`] results\n",
+                "into columnar storage."
+            )]
+            #[must_use]
+            pub fn from_outputs(outputs: &[Option<$Output>]) -> Self {
+                let mut columns = Self::with_rows(outputs.len());
+                for output in outputs {
+                    match output {
+                        Some(output) => columns.push_valid(output),
+                        None => columns.push_invalid(),
+                    }
+                }
+                columns
             }
         }
-        cols
-    }
 
-    fn push_valid(&mut self, out: &LepsIsrOutput) {
-        self.valid.push(true);
-        self.pt_isr.push(out.pt_isr);
-        self.r_isr.push(out.r_isr);
-        self.m_perp.push(out.m_perp);
-        self.gamma_t.push(out.gamma_t);
-        self.pt_cm.push(out.pt_cm);
-        self.pz_cm.push(out.pz_cm);
-        self.dphi_cm_i.push(out.dphi_cm_i);
-        self.dphi_met_v.push(out.dphi_met_v);
-        self.m_s.push(out.m_s);
-        self.m_pa.push(out.m_pa);
-        self.m_pb.push(out.m_pb);
-        self.m_va.push(out.m_va);
-        self.m_vb.push(out.m_vb);
-        self.m_a_ratio.push(out.m_a_ratio);
-        self.m_b_ratio.push(out.m_b_ratio);
-        self.m_qv.push(out.m_qv);
-        self.gamma_v.push(out.gamma_v);
-        self.m_perp0.push(out.m_perp0);
-        self.gamma_t0.push(out.gamma_t0);
-        self.b_side_is_a.push(out.b_side_is_a);
-        self.n_lep_a.push(out.n_lep_a as u32);
-        self.n_lep_b.push(out.n_lep_b as u32);
-        push_indices(&mut self.index_lep_a, &out.index_lep_a);
-        push_indices(&mut self.index_lep_b, &out.index_lep_b);
-    }
+        impl Table for $Columns {
+            type Output = $Output;
 
-    fn push_invalid(&mut self) {
-        self.valid.push(false);
-        self.pt_isr.push(f64::NAN);
-        self.r_isr.push(f64::NAN);
-        self.m_perp.push(f64::NAN);
-        self.gamma_t.push(f64::NAN);
-        self.pt_cm.push(f64::NAN);
-        self.pz_cm.push(f64::NAN);
-        self.dphi_cm_i.push(f64::NAN);
-        self.dphi_met_v.push(f64::NAN);
-        self.m_s.push(f64::NAN);
-        self.m_pa.push(f64::NAN);
-        self.m_pb.push(f64::NAN);
-        self.m_va.push(f64::NAN);
-        self.m_vb.push(f64::NAN);
-        self.m_a_ratio.push(f64::NAN);
-        self.m_b_ratio.push(f64::NAN);
-        self.m_qv.push(f64::NAN);
-        self.gamma_v.push(f64::NAN);
-        self.m_perp0.push(f64::NAN);
-        self.gamma_t0.push(f64::NAN);
-        self.b_side_is_a.push(false);
-        self.n_lep_a.push(0);
-        self.n_lep_b.push(0);
-        push_empty_indices(&mut self.index_lep_a);
-        push_empty_indices(&mut self.index_lep_b);
+            fn with_rows(capacity: usize) -> Self {
+                Self {
+                    valid: Vec::with_capacity(capacity),
+                    $($column: Column::with_capacity(capacity),)*
+                }
+            }
+
+            fn push_valid(&mut self, output: &$Output) {
+                self.valid.push(true);
+                $(self.$column.push_value(&output.$column);)*
+            }
+
+            fn push_invalid(&mut self) {
+                self.valid.push(false);
+                $(self.$column.push_missing();)*
+            }
+
+            #[cfg(feature = "rayon")]
+            fn append(&mut self, other: Self) {
+                self.valid.extend(other.valid);
+                $(Column::append(&mut self.$column, other.$column);)*
+            }
+        }
+
+        impl PartialEq for $Columns {
+            fn eq(&self, other: &Self) -> bool {
+                self.valid == other.valid $(&& self.$column.bits_eq(&other.$column))*
+            }
+        }
+
+        impl Eq for $Columns {}
+    };
+}
+
+table_of! {
+    JetsLepsIsrOutput =>
+    /// Columnar output table for a batch of `JetsLeps_ISR` events.
+    ///
+    /// Every flat vector has length `self.len()`, and every [`Jagged<i32>`] index
+    /// column has `self.len()` events (`offsets.len() == self.len() + 1`).
+    ///
+    /// Rows with `valid[i] == false` (for example `Njet == 0` events, empty-`S`
+    /// events where all jets are assigned to `ISR` with `Nlep == 0`, events
+    /// excluded by a caller-supplied mask, or failing events under
+    /// [`BatchErrorPolicy::MarkInvalid`]) carry `f64::NAN` in float columns,
+    /// `false` in boolean columns, `0` in count columns, and empty slices in
+    /// jagged index columns.
+    ///
+    /// [`PartialEq`] and [`Eq`] compare every floating-point column bit-for-bit via
+    /// [`f64::to_bits`] (and all non-float columns by `==`), so two bitwise-identical
+    /// tables containing `NaN` in invalid rows compare equal.
+    pub struct JetsLepsIsrColumns {
+        /// `true` if event `i` was reconstructed; `false` if skipped or marked invalid.
+        pub valid: Vec<bool>,
+
+        // ---- Primary kinematics ----
+        /// Transverse momentum of `S` in `CM` (`PTISR`).
+        pub pt_isr: Vec<f64>,
+        /// ISR recoil ratio (`RISR`).
+        pub r_isr: Vec<f64>,
+        /// Perpendicular-boosted parent mass estimator (`Mperp`).
+        pub m_perp: Vec<f64>,
+        /// Inverse Lorentz-boost estimator (`gammaT`).
+        pub gamma_t: Vec<f64>,
+        /// Lab transverse momentum of `CM` (`PTCM`).
+        pub pt_cm: Vec<f64>,
+        /// Lab longitudinal momentum of `CM` (`PzCM`).
+        pub pz_cm: Vec<f64>,
+        /// Azimuthal angle in `CM` between `CM` boost and visible children (`dphiCMI`).
+        pub dphi_cm_i: Vec<f64>,
+        /// Azimuthal separation between visible `S` leaves and `MET` (`dphiMET_V`).
+        pub dphi_met_v: Vec<f64>,
+        /// Lab leptonic energy fraction $E_{\text{lep}} / (E_{\text{lep}} + E_{\text{jet},S})$ (`lephad_E_ratio`).
+        pub lephad_e_ratio: Vec<f64>,
+        /// Lab total lepton energy $\sum_\ell E_\ell^{\text{lab}}$ (`E_lep_lab`).
+        pub e_lep_lab: Vec<f64>,
+        /// Lab total `S`-system jet energy $\sum_{j \in S} E_j^{\text{lab}}$ (`E_had_lab`).
+        pub e_had_lab: Vec<f64>,
+        /// Total lepton energy in the `S` rest frame `(La + Lb)_S.E` (`EL`).
+        pub e_l: Vec<f64>,
+        /// Total `S`-jet energy in the `S` rest frame `(Ja + Jb)_S.E` (`EJ`).
+        pub e_j: Vec<f64>,
+        /// Total lepton energy in the parallel-boost-removed `S` frame (`EL_BoostT`).
+        pub e_l_boost_t: Vec<f64>,
+        /// Total `S`-jet energy in the parallel-boost-removed `S` frame (`EJ_BoostT`).
+        pub e_j_boost_t: Vec<f64>,
+
+        // ---- Extended t = 0 kinematics ----
+        /// Invariant mass of `S` (`MS`).
+        pub m_s: Vec<f64>,
+        /// Reconstructed mass of relabeled hemisphere parent `X2a` (`MX2a`).
+        pub m_x2a: Vec<f64>,
+        /// Reconstructed mass of relabeled hemisphere parent `X2b` (`MX2b`).
+        pub m_x2b: Vec<f64>,
+        /// Invariant mass of visible leaves in relabeled hemisphere `a` (`MVa`).
+        pub m_va: Vec<f64>,
+        /// Invariant mass of visible leaves in relabeled hemisphere `b` (`MVb`).
+        pub m_vb: Vec<f64>,
+        /// Mass of relabeled jet frame `Ja` (`MJa`).
+        pub m_ja: Vec<f64>,
+        /// Mass of relabeled jet frame `Jb` (`MJb`).
+        pub m_jb: Vec<f64>,
+        /// Mass of relabeled lepton frame `La` (`MLa`).
+        pub m_la: Vec<f64>,
+        /// Mass of relabeled lepton frame `Lb` (`MLb`).
+        pub m_lb: Vec<f64>,
+        /// Mass of `ISR` frame (`MISR`).
+        pub m_isr: Vec<f64>,
+        /// 3-momentum magnitude of `S` in `CM` (`PISR`).
+        pub p_isr: Vec<f64>,
+        /// Momentum magnitude of `S` in `CM` (`PS`).
+        pub p_s: Vec<f64>,
+        /// Cosine decay angle of `CM` (`cosCM`).
+        pub cos_cm: Vec<f64>,
+        /// Cosine decay angle of `S` (`cosS`).
+        pub cos_s: Vec<f64>,
+        /// Transverse decay angle of `CM` (`dphiCM`).
+        pub dphi_cm: Vec<f64>,
+        /// Transverse decay angle of `S` (`dphiS`).
+        pub dphi_s: Vec<f64>,
+        /// Azimuthal angle between `S` boost and `S` visible children (`dphiSI`).
+        pub dphi_si: Vec<f64>,
+
+        // ---- Boolean flags ----
+        /// `true` if `Njet_S == 0` or the leading `S`-side jet has `pT < 45 GeV` (`leadSjet_Pt45`).
+        pub lead_sjet_pt45: Vec<bool>,
+        /// `true` if raw side `b` had strictly larger visible mass than raw side `a` (`BSideIsA`).
+        pub b_side_is_a: Vec<bool>,
+
+        // ---- Object multiplicities ----
+        /// Number of jets assigned to `ISR` (`Njet_ISR`).
+        pub n_jet_isr: Vec<u32>,
+        /// Number of jets assigned to `S` (`Njet_S`).
+        pub n_jet_s: Vec<u32>,
+        /// Number of jets assigned to relabeled hemisphere `a` (`Njet_a`).
+        pub n_jet_a: Vec<u32>,
+        /// Number of jets assigned to relabeled hemisphere `b` (`Njet_b`).
+        pub n_jet_b: Vec<u32>,
+        /// Number of medium b-tagged jets assigned to `ISR` (`Nbjet_ISR`).
+        pub n_bjet_isr: Vec<u32>,
+        /// Number of medium b-tagged jets assigned to `S` (`Nbjet_S`).
+        pub n_bjet_s: Vec<u32>,
+        /// Number of medium b-tagged jets assigned to relabeled hemisphere `a` (`Nbjet_a`).
+        pub n_bjet_a: Vec<u32>,
+        /// Number of medium b-tagged jets assigned to relabeled hemisphere `b` (`Nbjet_b`).
+        pub n_bjet_b: Vec<u32>,
+        /// Number of leptons assigned to `S` (`Nlep_S`).
+        pub n_lep_s: Vec<u32>,
+        /// Number of leptons assigned to relabeled hemisphere `a` (`Nlep_a`).
+        pub n_lep_a: Vec<u32>,
+        /// Number of leptons assigned to relabeled hemisphere `b` (`Nlep_b`).
+        pub n_lep_b: Vec<u32>,
+
+        // ---- Jagged object index columns ----
+        /// Input jet indices assigned to `ISR` (`index_jet_ISR`).
+        pub index_jet_isr: Jagged<i32>,
+        /// Input jet indices assigned to `S` (`index_jet_S`).
+        pub index_jet_s: Jagged<i32>,
+        /// Input jet indices assigned to relabeled hemisphere `a` (`index_jet_a`).
+        pub index_jet_a: Jagged<i32>,
+        /// Input jet indices assigned to relabeled hemisphere `b` (`index_jet_b`).
+        pub index_jet_b: Jagged<i32>,
+        /// Input lepton indices assigned to `S` (`index_lep_S`).
+        pub index_lep_s: Jagged<i32>,
+        /// Input lepton indices assigned to relabeled hemisphere `a` (`index_lep_a`).
+        pub index_lep_a: Jagged<i32>,
+        /// Input lepton indices assigned to relabeled hemisphere `b` (`index_lep_b`).
+        pub index_lep_b: Jagged<i32>,
     }
 }
 
-impl PartialEq for LepsIsrColumns {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            valid,
-            pt_isr,
-            r_isr,
-            m_perp,
-            gamma_t,
-            pt_cm,
-            pz_cm,
-            dphi_cm_i,
-            dphi_met_v,
-            m_s,
-            m_pa,
-            m_pb,
-            m_va,
-            m_vb,
-            m_a_ratio,
-            m_b_ratio,
-            m_qv,
-            gamma_v,
-            m_perp0,
-            gamma_t0,
-            b_side_is_a,
-            n_lep_a,
-            n_lep_b,
-            index_lep_a,
-            index_lep_b,
-        } = self;
+table_of! {
+    LepsIsrOutput =>
+    /// Columnar output table for a batch of `Leps_ISR` events.
+    ///
+    /// Rows with `valid[i] == false` (for example `Njet == 0` or `Nlep < 2` events,
+    /// masked-out events, or failing events under [`BatchErrorPolicy::MarkInvalid`])
+    /// carry `f64::NAN` in float columns, `false` in `b_side_is_a`, `0` in count
+    /// columns, and empty slices in `index_lep_a` / `index_lep_b`.
+    ///
+    /// [`PartialEq`] and [`Eq`] compare every floating-point column bit-for-bit via
+    /// [`f64::to_bits`] (and all non-float columns by `==`), so two bitwise-identical
+    /// tables containing `NaN` in invalid rows compare equal.
+    pub struct LepsIsrColumns {
+        /// `true` if event `i` was reconstructed; `false` if skipped or marked invalid.
+        pub valid: Vec<bool>,
 
-        valid == &other.valid
-            && bits_eq(pt_isr, &other.pt_isr)
-            && bits_eq(r_isr, &other.r_isr)
-            && bits_eq(m_perp, &other.m_perp)
-            && bits_eq(gamma_t, &other.gamma_t)
-            && bits_eq(pt_cm, &other.pt_cm)
-            && bits_eq(pz_cm, &other.pz_cm)
-            && bits_eq(dphi_cm_i, &other.dphi_cm_i)
-            && bits_eq(dphi_met_v, &other.dphi_met_v)
-            && bits_eq(m_s, &other.m_s)
-            && bits_eq(m_pa, &other.m_pa)
-            && bits_eq(m_pb, &other.m_pb)
-            && bits_eq(m_va, &other.m_va)
-            && bits_eq(m_vb, &other.m_vb)
-            && bits_eq(m_a_ratio, &other.m_a_ratio)
-            && bits_eq(m_b_ratio, &other.m_b_ratio)
-            && bits_eq(m_qv, &other.m_qv)
-            && bits_eq(gamma_v, &other.gamma_v)
-            && bits_eq(m_perp0, &other.m_perp0)
-            && bits_eq(gamma_t0, &other.gamma_t0)
-            && b_side_is_a == &other.b_side_is_a
-            && n_lep_a == &other.n_lep_a
-            && n_lep_b == &other.n_lep_b
-            && index_lep_a == &other.index_lep_a
-            && index_lep_b == &other.index_lep_b
+        // ---- Scalar observables (*_LEP) ----
+        /// Transverse momentum of `S` in `CM` (`PTISR_LEP`).
+        pub pt_isr: Vec<f64>,
+        /// ISR recoil ratio (`RISR_LEP`).
+        pub r_isr: Vec<f64>,
+        /// Parallel-boost-removed parent mass estimator (`Mperp_LEP`).
+        pub m_perp: Vec<f64>,
+        /// Inverse Lorentz-boost estimator (`gammaT_LEP`).
+        pub gamma_t: Vec<f64>,
+        /// Lab transverse momentum of `CM` (`PTCM_LEP`).
+        pub pt_cm: Vec<f64>,
+        /// Lab longitudinal momentum of `CM` (`PzCM_LEP`).
+        pub pz_cm: Vec<f64>,
+        /// Azimuthal angle in `CM` between `CM` boost and visible children (`dphiCMI_LEP`).
+        pub dphi_cm_i: Vec<f64>,
+        /// Azimuthal separation between visible `S` leaves and `MET` (`dphiMET_V_LEP`).
+        pub dphi_met_v: Vec<f64>,
+        /// Lab invariant mass of `S` (`MS_LEP`).
+        pub m_s: Vec<f64>,
+        /// Reconstructed parent mass of relabeled hemisphere `a` (`MPa_LEP`).
+        pub m_pa: Vec<f64>,
+        /// Reconstructed parent mass of relabeled hemisphere `b` (`MPb_LEP`).
+        pub m_pb: Vec<f64>,
+        /// Reconstructed visible mass of relabeled hemisphere `a` (`MVa_LEP`).
+        pub m_va: Vec<f64>,
+        /// Reconstructed visible mass of relabeled hemisphere `b` (`MVb_LEP`).
+        pub m_vb: Vec<f64>,
+        /// Ratio `m_va / m_pa` (`MaRatio_LEP`).
+        pub m_a_ratio: Vec<f64>,
+        /// Ratio `m_vb / m_pb` (`MbRatio_LEP`).
+        pub m_b_ratio: Vec<f64>,
+        /// Visible quadratic mass $\sqrt{(M_{La}^2 + M_{Lb}^2) / 2}$ (`MQV_LEP`).
+        pub m_qv: Vec<f64>,
+        /// $2 M_{QV} / M_{S,S0}$ (`gammaV_LEP`).
+        pub gamma_v: Vec<f64>,
+        /// Massless parallel-boost-removed parent mass estimator (`Mperp0_LEP`).
+        pub m_perp0: Vec<f64>,
+        /// Massless parallel-boost-removed inverse Lorentz-boost estimator (`gammaT0_LEP`).
+        pub gamma_t0: Vec<f64>,
+
+        // ---- Flags & counts ----
+        /// `true` if raw `Lb` had strictly larger mass than raw `La` (`BSideIsA`).
+        pub b_side_is_a: Vec<bool>,
+        /// Number of leptons assigned to relabeled hemisphere `a` (`Nlep_a_LEP`).
+        pub n_lep_a: Vec<u32>,
+        /// Number of leptons assigned to relabeled hemisphere `b` (`Nlep_b_LEP`).
+        pub n_lep_b: Vec<u32>,
+
+        // ---- Jagged index lists ----
+        /// Input lepton indices assigned to relabeled hemisphere `a` (`index_lep_a_LEP`).
+        pub index_lep_a: Jagged<i32>,
+        /// Input lepton indices assigned to relabeled hemisphere `b` (`index_lep_b_LEP`).
+        pub index_lep_b: Jagged<i32>,
     }
 }
-
-impl Eq for LepsIsrColumns {}
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Batch evaluation
 // ---------------------------------------------------------------------------
 
-fn jagged_with_event_capacity(events: usize) -> Jagged<i32> {
-    let mut offsets = Vec::with_capacity(events + 1);
-    offsets.push(0);
-    Jagged {
-        offsets,
-        values: Vec::new(),
+/// A row solver that can run over a columnar batch.
+trait Topology: Default {
+    type Output: Default;
+    type Columns: Table<Output = Self::Output> + Send;
+
+    /// Rows with fewer leptons (or without jets) cannot form the topology and are skipped.
+    const MIN_LEPTONS: usize;
+
+    /// Solves one event into `out`, returning `false` if its solution leaves `S` empty.
+    fn solve_row(
+        &mut self,
+        input: EventInputRef<'_>,
+        out: &mut Self::Output,
+    ) -> Result<bool, RjrError>;
+}
+
+impl Topology for JetsLepsIsrSolver {
+    type Output = JetsLepsIsrOutput;
+    type Columns = JetsLepsIsrColumns;
+    const MIN_LEPTONS: usize = 0;
+
+    fn solve_row(
+        &mut self,
+        input: EventInputRef<'_>,
+        out: &mut JetsLepsIsrOutput,
+    ) -> Result<bool, RjrError> {
+        self.solve_ref_into_opt(input, out)
     }
 }
 
-#[inline]
-fn push_indices(jagged: &mut Jagged<i32>, indices: &[usize]) {
-    jagged.values.extend(indices.iter().map(|&idx| idx as i32));
-    jagged.offsets.push(jagged.values.len());
-}
+impl Topology for LepsIsrSolver {
+    type Output = LepsIsrOutput;
+    type Columns = LepsIsrColumns;
+    const MIN_LEPTONS: usize = 2;
 
-#[inline]
-fn push_empty_indices(jagged: &mut Jagged<i32>) {
-    jagged.offsets.push(jagged.values.len());
-}
-
-#[inline]
-fn fill_event_four_vectors<F: Float>(
-    particles: Particles<'_, F>,
-    event: usize,
-    buf: &mut Vec<FourVector>,
-) {
-    buf.clear();
-    let pts = particles.pt().event(event);
-    let etas = particles.eta().event(event);
-    let phis = particles.phi().event(event);
-    let masses = particles.mass().map(|m| m.event(event));
-    buf.reserve(pts.len());
-    for i in 0..pts.len() {
-        let m = masses.map_or(0.0, |ms| ms[i].to_f64());
-        buf.push(FourVector::from_pt_eta_phi_m(
-            pts[i].to_f64(),
-            etas[i].to_f64(),
-            phis[i].to_f64(),
-            m,
-        ));
+    fn solve_row(
+        &mut self,
+        input: EventInputRef<'_>,
+        out: &mut LepsIsrOutput,
+    ) -> Result<bool, RjrError> {
+        self.solve_ref_into(input, out).map(|()| true)
     }
+}
+
+/// Solver and row buffers reused from event to event.
+#[derive(Default)]
+struct Scratch<T: Topology> {
+    solver: T,
+    jets: Vec<FourVector>,
+    leptons: Vec<FourVector>,
+    out: T::Output,
 }
 
 #[derive(Clone, Copy)]
-enum MetColumn<'a, F: Float> {
-    Polar { pt: &'a [F], phi: &'a [F] },
+enum Met<'a, F: Float> {
+    /// `(met_pt, met_phi)` columns.
+    Polar(&'a [F], &'a [F]),
     Transverse(&'a [Transverse]),
 }
 
-impl<F: Float> MetColumn<'_, F> {
-    #[inline]
-    fn get_vec3(self, event: usize) -> Vec3 {
+impl<F: Float> Met<'_, F> {
+    fn event(self, event: usize) -> Vec3 {
         match self {
-            Self::Polar { pt, phi } => Vec3::from_pt_phi(pt[event].to_f64(), phi[event].to_f64()),
-            Self::Transverse(v) => Vec3::from(v[event]),
+            Self::Polar(pt, phi) => Vec3::from_pt_phi(pt[event].to_f64(), phi[event].to_f64()),
+            Self::Transverse(met) => Vec3::from(met[event]),
         }
     }
 }
 
-fn validate_batch_shapes<F: Float>(
-    jets: Particles<'_, F>,
-    jet_is_btag: Option<JaggedSlice<'_, bool>>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-) -> Result<usize, RjrError> {
-    let n_events = jets.events();
-    if leptons.events() != n_events {
-        return Err(RjrError::ShapeMismatch {
-            message: format!(
-                "leptons event count ({}) does not match jets event count ({n_events})",
-                leptons.events()
-            ),
-        });
-    }
-    match met {
-        MetColumn::Polar { pt, phi } => {
-            if pt.len() != n_events {
-                return Err(RjrError::ShapeMismatch {
-                    message: format!(
-                        "met_pt length ({}) does not match jets event count ({n_events})",
-                        pt.len()
-                    ),
-                });
-            }
-            if phi.len() != n_events {
-                return Err(RjrError::ShapeMismatch {
-                    message: format!(
-                        "met_phi length ({}) does not match jets event count ({n_events})",
-                        phi.len()
-                    ),
-                });
-            }
-        }
-        MetColumn::Transverse(v) => {
-            if v.len() != n_events {
-                return Err(RjrError::ShapeMismatch {
-                    message: format!(
-                        "met length ({}) does not match jets event count ({n_events})",
-                        v.len()
-                    ),
-                });
-            }
+/// Borrowed inputs and options of one columnar batch. By default there are no b-tags, no mask,
+/// and the first failing event aborts the batch.
+#[derive(Clone, Copy)]
+struct Batch<'a, F: Float> {
+    jets: Particles<'a, F>,
+    leptons: Particles<'a, F>,
+    met: Met<'a, F>,
+    jet_is_btag: Option<JaggedSlice<'a, bool>>,
+    mask: Option<&'a [bool]>,
+    policy: BatchErrorPolicy,
+}
+
+impl<'a, F: Float> Batch<'a, F> {
+    fn new(jets: Particles<'a, F>, leptons: Particles<'a, F>, met: Met<'a, F>) -> Self {
+        Self {
+            jets,
+            leptons,
+            met,
+            jet_is_btag: None,
+            mask: None,
+            policy: BatchErrorPolicy::FailFast,
         }
     }
-    if let Some(m) = mask {
-        if m.len() != n_events {
-            return Err(RjrError::ShapeMismatch {
-                message: format!(
-                    "event mask length ({}) does not match jets event count ({n_events})",
-                    m.len()
-                ),
-            });
+
+    fn btags(self, jet_is_btag: Option<JaggedSlice<'a, bool>>) -> Self {
+        Self {
+            jet_is_btag,
+            ..self
         }
     }
-    if let Some(btags) = jet_is_btag {
-        if btags.events() != n_events {
-            return Err(RjrError::ShapeMismatch {
-                message: format!(
-                    "jet_is_btag event count ({}) does not match jets event count ({n_events})",
-                    btags.events()
-                ),
-            });
+
+    fn mask(self, mask: Option<&'a [bool]>) -> Self {
+        Self { mask, ..self }
+    }
+
+    fn policy(self, policy: BatchErrorPolicy) -> Self {
+        Self { policy, ..self }
+    }
+
+    fn validate_shapes(&self) -> Result<(), RjrError> {
+        let n_events = self.jets.events();
+        let require_events = |what: &str, n: usize| {
+            if n == n_events {
+                return Ok(());
+            }
+            Err(RjrError::shape_mismatch(format!(
+                "{what} ({n}) does not match jets event count ({n_events})"
+            )))
+        };
+        require_events("leptons event count", self.leptons.events())?;
+        match self.met {
+            Met::Polar(pt, phi) => {
+                require_events("met_pt length", pt.len())?;
+                require_events("met_phi length", phi.len())?;
+            }
+            Met::Transverse(met) => require_events("met length", met.len())?,
         }
-        let jet_pt = jets.pt();
-        for ev in 0..n_events {
-            let nj = jet_pt.event(ev).len();
-            let nb = btags.event(ev).len();
-            if nb != nj {
-                return Err(RjrError::ShapeMismatch {
-                    message: format!(
+        if let Some(mask) = self.mask {
+            require_events("event mask length", mask.len())?;
+        }
+        if let Some(btags) = self.jet_is_btag {
+            require_events("jet_is_btag event count", btags.events())?;
+            for ev in 0..n_events {
+                let nj = self.jets.pt().event(ev).len();
+                let nb = btags.event(ev).len();
+                if nb != nj {
+                    return Err(RjrError::shape_mismatch(format!(
                         "jet_is_btag count ({nb}) does not match jet count ({nj}) at event {ev}"
-                    ),
-                });
+                    )));
+                }
             }
         }
+        Ok(())
     }
-    Ok(n_events)
-}
 
-#[derive(Default)]
-struct T0Scratch {
-    solver: JetsLepsIsrSolver,
-    jets: Vec<FourVector>,
-    leptons: Vec<FourVector>,
-    out: JetsLepsIsrOutput,
-}
+    fn solve<T: Topology>(&self) -> Result<T::Columns, RjrError> {
+        self.validate_shapes()?;
+        self.solve_rows::<T>(0..self.jets.events(), &mut Scratch::default())
+    }
 
-#[derive(Default)]
-struct T1Scratch {
-    solver: LepsIsrSolver,
-    jets: Vec<FourVector>,
-    leptons: Vec<FourVector>,
-    out: LepsIsrOutput,
-}
+    /// Solves short runs of rows in parallel and joins them in order, so results and the
+    /// reported error are identical to [`Self::solve`].
+    #[cfg(feature = "rayon")]
+    fn solve_par<T: Topology + Send>(&self) -> Result<T::Columns, RjrError>
+    where
+        T::Output: Send,
+    {
+        self.validate_shapes()?;
+        let n_events = self.jets.events();
+        let rows_per_task = (n_events / (8 * rayon::current_num_threads())).clamp(1, 256);
+        let parts: Vec<Result<T::Columns, RjrError>> = (0..n_events.div_ceil(rows_per_task))
+            .into_par_iter()
+            .map_init(Scratch::<T>::default, |scratch, task| {
+                let first = task * rows_per_task;
+                let last = (first + rows_per_task).min(n_events);
+                self.solve_rows(first..last, scratch)
+            })
+            .collect();
+        let mut columns = T::Columns::with_rows(n_events);
+        for part in parts {
+            columns.append(part?);
+        }
+        Ok(columns)
+    }
 
-fn solve_t0_event<F: Float>(
-    ev: usize,
-    jets: Particles<'_, F>,
-    jet_is_btag: Option<JaggedSlice<'_, bool>>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-    scratch: &mut T0Scratch,
-) -> Result<bool, RjrError> {
-    if let Some(m) = mask {
-        if !m[ev] {
+    fn solve_rows<T: Topology>(
+        &self,
+        events: Range<usize>,
+        scratch: &mut Scratch<T>,
+    ) -> Result<T::Columns, RjrError> {
+        let mut columns = T::Columns::with_rows(events.len());
+        for event in events {
+            match self.solve_event(event, scratch) {
+                Ok(true) => columns.push_valid(&scratch.out),
+                Err(err) if self.policy == BatchErrorPolicy::FailFast => {
+                    return Err(err.in_event(event))
+                }
+                Ok(false) | Err(_) => columns.push_invalid(),
+            }
+        }
+        Ok(columns)
+    }
+
+    /// Solves one event into `scratch.out`, returning `false` if the row is masked out or cannot
+    /// form the topology.
+    fn solve_event<T: Topology>(
+        &self,
+        event: usize,
+        scratch: &mut Scratch<T>,
+    ) -> Result<bool, RjrError> {
+        let is_masked_out = self.mask.is_some_and(|mask| !mask[event]);
+        if is_masked_out
+            || self.jets.pt().event(event).is_empty()
+            || self.leptons.pt().event(event).len() < T::MIN_LEPTONS
+        {
             return Ok(false);
         }
+        load_four_vectors(self.jets, event, &mut scratch.jets);
+        load_four_vectors(self.leptons, event, &mut scratch.leptons);
+        let btags = self.jet_is_btag.map_or(&[][..], |b| b.event(event));
+        let met = self.met.event(event);
+        let input = EventInputRef::with_btags(&scratch.jets, btags, &scratch.leptons, met);
+        scratch.solver.solve_row(input, &mut scratch.out)
     }
-    if jets.pt().event(ev).is_empty() {
-        return Ok(false);
-    }
-    fill_event_four_vectors(jets, ev, &mut scratch.jets);
-    fill_event_four_vectors(leptons, ev, &mut scratch.leptons);
-    let btags = jet_is_btag.map_or(&[][..], |b| b.event(ev));
-    let input = EventInputRef::with_btags(&scratch.jets, btags, &scratch.leptons, met.get_vec3(ev));
-    scratch.solver.solve_ref_into_opt(input, &mut scratch.out)
 }
 
-fn solve_t1_event<F: Float>(
-    ev: usize,
-    jets: Particles<'_, F>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-    scratch: &mut T1Scratch,
-) -> Result<bool, RjrError> {
-    if let Some(m) = mask {
-        if !m[ev] {
-            return Ok(false);
-        }
-    }
-    if leptons.pt().event(ev).len() < 2 || jets.pt().event(ev).is_empty() {
-        return Ok(false);
-    }
-    fill_event_four_vectors(jets, ev, &mut scratch.jets);
-    fill_event_four_vectors(leptons, ev, &mut scratch.leptons);
-    let input = EventInputRef::new(&scratch.jets, &scratch.leptons, met.get_vec3(ev));
-    scratch.solver.solve_ref_into(input, &mut scratch.out)?;
-    Ok(true)
-}
-
-fn run_t0_seq<F: Float>(
-    jets: Particles<'_, F>,
-    jet_is_btag: Option<JaggedSlice<'_, bool>>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-    policy: BatchErrorPolicy,
-) -> Result<JetsLepsIsrColumns, RjrError> {
-    let n_events = validate_batch_shapes(jets, jet_is_btag, leptons, met, mask)?;
-    let mut cols = JetsLepsIsrColumns::with_capacity(n_events);
-    let mut scratch = T0Scratch::default();
-    for ev in 0..n_events {
-        match solve_t0_event(ev, jets, jet_is_btag, leptons, met, mask, &mut scratch) {
-            Ok(true) => cols.push_valid(&scratch.out),
-            Ok(false) => cols.push_invalid(),
-            Err(err) => match policy {
-                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
-                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
-            },
-        }
-    }
-    Ok(cols)
-}
-
-#[cfg(feature = "rayon")]
-fn run_t0_par<F: Float>(
-    jets: Particles<'_, F>,
-    jet_is_btag: Option<JaggedSlice<'_, bool>>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-    policy: BatchErrorPolicy,
-) -> Result<JetsLepsIsrColumns, RjrError> {
-    let n_events = validate_batch_shapes(jets, jet_is_btag, leptons, met, mask)?;
-    let results: Vec<Result<Option<JetsLepsIsrOutput>, RjrError>> = (0..n_events)
-        .into_par_iter()
-        .map_init(T0Scratch::default, |scratch, ev| {
-            if solve_t0_event(ev, jets, jet_is_btag, leptons, met, mask, scratch)? {
-                Ok(Some(scratch.out.clone()))
-            } else {
-                Ok(None)
-            }
-        })
-        .collect();
-    let mut cols = JetsLepsIsrColumns::with_capacity(n_events);
-    for (ev, res) in results.into_iter().enumerate() {
-        match res {
-            Ok(Some(out)) => cols.push_valid(&out),
-            Ok(None) => cols.push_invalid(),
-            Err(err) => match policy {
-                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
-                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
-            },
-        }
-    }
-    Ok(cols)
-}
-
-fn run_t1_seq<F: Float>(
-    jets: Particles<'_, F>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-    policy: BatchErrorPolicy,
-) -> Result<LepsIsrColumns, RjrError> {
-    let n_events = validate_batch_shapes(jets, None, leptons, met, mask)?;
-    let mut cols = LepsIsrColumns::with_capacity(n_events);
-    let mut scratch = T1Scratch::default();
-    for ev in 0..n_events {
-        match solve_t1_event(ev, jets, leptons, met, mask, &mut scratch) {
-            Ok(true) => cols.push_valid(&scratch.out),
-            Ok(false) => cols.push_invalid(),
-            Err(err) => match policy {
-                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
-                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
-            },
-        }
-    }
-    Ok(cols)
-}
-
-#[cfg(feature = "rayon")]
-fn run_t1_par<F: Float>(
-    jets: Particles<'_, F>,
-    leptons: Particles<'_, F>,
-    met: MetColumn<'_, F>,
-    mask: Option<&[bool]>,
-    policy: BatchErrorPolicy,
-) -> Result<LepsIsrColumns, RjrError> {
-    let n_events = validate_batch_shapes(jets, None, leptons, met, mask)?;
-    let results: Vec<Result<Option<LepsIsrOutput>, RjrError>> = (0..n_events)
-        .into_par_iter()
-        .map_init(T1Scratch::default, |scratch, ev| {
-            if solve_t1_event(ev, jets, leptons, met, mask, scratch)? {
-                Ok(Some(scratch.out.clone()))
-            } else {
-                Ok(None)
-            }
-        })
-        .collect();
-    let mut cols = LepsIsrColumns::with_capacity(n_events);
-    for (ev, res) in results.into_iter().enumerate() {
-        match res {
-            Ok(Some(out)) => cols.push_valid(&out),
-            Ok(None) => cols.push_invalid(),
-            Err(err) => match policy {
-                BatchErrorPolicy::FailFast => return Err(err.in_event(ev)),
-                BatchErrorPolicy::MarkInvalid => cols.push_invalid(),
-            },
-        }
-    }
-    Ok(cols)
+fn load_four_vectors<F: Float>(
+    particles: Particles<'_, F>,
+    event: usize,
+    four_vectors: &mut Vec<FourVector>,
+) {
+    let pt = particles.pt().event(event);
+    let eta = particles.eta().event(event);
+    let phi = particles.phi().event(event);
+    let mass = particles.mass().map(|mass| mass.event(event));
+    four_vectors.clear();
+    four_vectors.extend((0..pt.len()).map(|i| {
+        FourVector::from_pt_eta_phi_m(
+            pt[i].to_f64(),
+            eta[i].to_f64(),
+            phi[i].to_f64(),
+            mass.map_or(0.0, |mass| mass[i].to_f64()),
+        )
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,17 +769,9 @@ pub fn solve_jets_leps_isr_columns<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .solve::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially, marking any
@@ -1205,17 +788,10 @@ pub fn solve_jets_leps_isr_columns_lenient<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::MarkInvalid,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .policy(BatchErrorPolicy::MarkInvalid)
+        .solve::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially with an
@@ -1234,17 +810,11 @@ pub fn solve_jets_leps_isr_columns_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        mask,
-        policy,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .mask(mask)
+        .policy(policy)
+        .solve::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially,
@@ -1261,17 +831,10 @@ pub fn solve_jets_leps_isr_columns_masked<F: Float>(
     met_phi: &[F],
     mask: &[bool],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        Some(mask),
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .mask(Some(mask))
+        .solve::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially
@@ -1286,14 +849,9 @@ pub fn solve_jets_leps_isr_columns_transverse<F: Float>(
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Transverse(met),
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Transverse(met))
+        .btags(jet_is_btag)
+        .solve::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events sequentially using
@@ -1311,14 +869,11 @@ pub fn solve_jets_leps_isr_columns_transverse_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_seq(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Transverse(met),
-        mask,
-        policy,
-    )
+    Batch::new(jets, leptons, Met::Transverse(met))
+        .btags(jet_is_btag)
+        .mask(mask)
+        .policy(policy)
+        .solve::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events in parallel
@@ -1339,17 +894,9 @@ pub fn solve_jets_leps_isr_columns_par<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .solve_par::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events in parallel using Rayon,
@@ -1369,17 +916,10 @@ pub fn solve_jets_leps_isr_columns_par_lenient<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::MarkInvalid,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .policy(BatchErrorPolicy::MarkInvalid)
+        .solve_par::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events in parallel using Rayon
@@ -1399,17 +939,11 @@ pub fn solve_jets_leps_isr_columns_par_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        mask,
-        policy,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .mask(mask)
+        .policy(policy)
+        .solve_par::<JetsLepsIsrSolver>()
 }
 
 /// Solves a masked columnar batch of `JetsLeps_ISR` events in
@@ -1427,17 +961,10 @@ pub fn solve_jets_leps_isr_columns_masked_par<F: Float>(
     met_phi: &[F],
     mask: &[bool],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        Some(mask),
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .btags(jet_is_btag)
+        .mask(Some(mask))
+        .solve_par::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events in parallel
@@ -1453,14 +980,9 @@ pub fn solve_jets_leps_isr_columns_transverse_par<F: Float>(
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Transverse(met),
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Transverse(met))
+        .btags(jet_is_btag)
+        .solve_par::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of `JetsLeps_ISR` events in parallel using
@@ -1479,14 +1001,11 @@ pub fn solve_jets_leps_isr_columns_transverse_par_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<JetsLepsIsrColumns, RjrError> {
-    run_t0_par(
-        jets,
-        jet_is_btag,
-        leptons,
-        MetColumn::Transverse(met),
-        mask,
-        policy,
-    )
+    Batch::new(jets, leptons, Met::Transverse(met))
+        .btags(jet_is_btag)
+        .mask(mask)
+        .policy(policy)
+        .solve_par::<JetsLepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events sequentially.
@@ -1505,16 +1024,7 @@ pub fn solve_leps_isr_columns<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi)).solve::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events sequentially, marking
@@ -1529,16 +1039,9 @@ pub fn solve_leps_isr_columns_lenient<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::MarkInvalid,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .policy(BatchErrorPolicy::MarkInvalid)
+        .solve::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events sequentially with an
@@ -1556,16 +1059,10 @@ pub fn solve_leps_isr_columns_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        mask,
-        policy,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .mask(mask)
+        .policy(policy)
+        .solve::<LepsIsrSolver>()
 }
 
 /// Solves a masked columnar batch of leptonic `Leps_ISR` events
@@ -1581,16 +1078,9 @@ pub fn solve_leps_isr_columns_masked<F: Float>(
     met_phi: &[F],
     mask: &[bool],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        Some(mask),
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .mask(Some(mask))
+        .solve::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events
@@ -1604,13 +1094,7 @@ pub fn solve_leps_isr_columns_transverse<F: Float>(
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(
-        jets,
-        leptons,
-        MetColumn::Transverse(met),
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Transverse(met)).solve::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events sequentially using
@@ -1627,7 +1111,10 @@ pub fn solve_leps_isr_columns_transverse_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_seq(jets, leptons, MetColumn::Transverse(met), mask, policy)
+    Batch::new(jets, leptons, Met::Transverse(met))
+        .mask(mask)
+        .policy(policy)
+        .solve::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events in
@@ -1647,16 +1134,7 @@ pub fn solve_leps_isr_columns_par<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi)).solve_par::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events in parallel using
@@ -1674,16 +1152,9 @@ pub fn solve_leps_isr_columns_par_lenient<F: Float>(
     met_pt: &[F],
     met_phi: &[F],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        None,
-        BatchErrorPolicy::MarkInvalid,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .policy(BatchErrorPolicy::MarkInvalid)
+        .solve_par::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events in parallel using
@@ -1702,16 +1173,10 @@ pub fn solve_leps_isr_columns_par_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        mask,
-        policy,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .mask(mask)
+        .policy(policy)
+        .solve_par::<LepsIsrSolver>()
 }
 
 /// Solves a masked columnar batch of leptonic `Leps_ISR` events in
@@ -1728,16 +1193,9 @@ pub fn solve_leps_isr_columns_masked_par<F: Float>(
     met_phi: &[F],
     mask: &[bool],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(
-        jets,
-        leptons,
-        MetColumn::Polar {
-            pt: met_pt,
-            phi: met_phi,
-        },
-        Some(mask),
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Polar(met_pt, met_phi))
+        .mask(Some(mask))
+        .solve_par::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events in
@@ -1752,13 +1210,7 @@ pub fn solve_leps_isr_columns_transverse_par<F: Float>(
     leptons: Particles<'_, F>,
     met: &[Transverse],
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(
-        jets,
-        leptons,
-        MetColumn::Transverse(met),
-        None,
-        BatchErrorPolicy::FailFast,
-    )
+    Batch::new(jets, leptons, Met::Transverse(met)).solve_par::<LepsIsrSolver>()
 }
 
 /// Solves a columnar batch of leptonic `Leps_ISR` events in parallel using
@@ -1776,7 +1228,10 @@ pub fn solve_leps_isr_columns_transverse_par_with_policy<F: Float>(
     mask: Option<&[bool]>,
     policy: BatchErrorPolicy,
 ) -> Result<LepsIsrColumns, RjrError> {
-    run_t1_par(jets, leptons, MetColumn::Transverse(met), mask, policy)
+    Batch::new(jets, leptons, Met::Transverse(met))
+        .mask(mask)
+        .policy(policy)
+        .solve_par::<LepsIsrSolver>()
 }
 
 #[cfg(test)]
